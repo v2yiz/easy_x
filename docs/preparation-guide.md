@@ -55,7 +55,7 @@
 
 ### 1.4 本项目对域名的规划与要求
 
-- **全模式使用同一 Zone 下的一级子域名**：所有模式都使用同一个 Zone 下的子域名（如 `node.example.com`、`cf.example.com`），根域名（apex）本身仅用于托管 Zone，不作为客户端节点域名。
+- **全模式使用同一 Zone 下的一级子域名**：所有模式都使用同一个 Zone 下的子域名（如 `node.example.com`、`cf.example.com`），根域名（apex）本身仅用于托管 Zone，不作为节点/直连/订阅/回源域名——`easy_x install` 会直接拒绝等于 Zone 顶点的域名（卸载按后缀作用域清理记录，顶点会把整个 Zone 算进作用域）。
 - **切勿提前在控制台手动添加同名子域名 DNS 记录**：`easy_x` 在创建/更新 DNS 记录时会检查记录归属注释（`easy_x-managed`），若存在非 `easy_x` 管理的同名记录将拒绝静默接管并报错中止。
 - **旧记录冲突清理**：若域名此前留有同名 A、AAAA 或 CNAME 记录，请在安装前先在 Cloudflare 控制台手动清理。
 

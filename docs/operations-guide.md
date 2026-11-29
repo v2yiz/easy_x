@@ -11,7 +11,7 @@
 ## 1. 软件更新与配置应用
 
 ### 1.1 更新 `easy_x` 代码
-通过 `bootstrap.sh` 即可安全拉取最新代码并原子更新 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`（不改动 `/etc/easy_x/state.json` 与云端资源）。更新时先把该 ref 克隆到同级临时目录（`git clone --depth 1 --branch <ref> -- <repo> <stage>`），再用目录交换原子替换安装目录，任一步失败都会恢复原目录；启动脚本同样写在目标目录内的临时文件后 `mv` 覆盖，退出时由 `EXIT` trap 清临时产物：
+通过 `bootstrap.sh` 即可拉取最新代码并原子更新 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`（不改动 `/etc/easy_x/state.json` 与云端资源）。更新时先把该 ref 克隆到同级临时目录（`git clone --depth 1 --branch <ref> -- <repo> <stage>`），再用目录交换原子替换安装目录；克隆/交换/写启动器任一步失败都会把原目录换回（备份保留到启动器写入成功后才删除）。信任假设：默认 `--ref main` 是可移动引用且**不校验签名**，需要可复现时请显式传 `--ref <tag>`。目标目录已存在且是别人的 git checkout（origin 不一致）或有未提交改动时，脚本**拒绝覆盖**。
 ```bash
 sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh)'
 ```
@@ -66,7 +66,7 @@ sudo easy_x apply-cloud
 主机初始化是独立阶段：`sudo easy_x init` 完成基础 apt 包、UFW 装前快照、IPv6/TCP 加速、Swap、SSH 端口迁移、Fail2ban 与 UFW 启用，复核通过后写入 `/var/lib/easy_x/host-init.json`；`easy_x install` 只部署节点并校验该标记（缺失或运行态不符时退出码 `4`，并提示 `sudo easy_x init`）。`uninstall` 与 `cleanup-partial` 只回滚节点侧，初始化产物（Swap、`/etc/sysctl.d/99-easy_x.conf`、Skyline/Zabbly/qdisc、SSH drop-in、Fail2ban jail、UFW 基线与装前快照、全部 apt 包、初始化标记）一律保留，因此卸载后可直接重跑 `install`。
 
 - **从 0.1.1 升级**：更新代码后先执行一次 `sudo easy_x init --tcp-acceleration <state.json 中的 tcp_acceleration>` 认领主机（幂等重放并写标记），再重启或续装；待重启的 Skyline 主机若在认领前重启，开机单元会因缺标记报错，认领后手动执行一次 `sudo easy_x tcp-resume` 即可。
-- **`--force` 的边界**：只能重放同一加速模式并按显式 `--ssh-port` 修复/迁移端口；不支持借 `init` 在 `skyline`/`bbr`/`default` 之间切换。已存在 easy_x SSH drop-in 时，`init` 必须显式传 `--ssh-port`（文案会给出期望端口）。
+- **`--force` 的边界**：只能重放同一加速模式并按显式 `--ssh-port` 修复/迁移端口；不支持借 `init` 在 `skyline`/`bbr`/`default` 之间切换。已存在 easy_x SSH drop-in 时，`init` 必须显式传 `--ssh-port`（文案会给出期望端口）。半途失败（例如 apt 或 sysctl 中途出错）会留下 UFW 装前快照但没有初始化标记；此时无参重跑 `init` **不会**默认回落 `skyline`，而是要求显式传 `--tcp-acceleration`。
 - **损坏的装前快照**：`--force` 重建前会把原始字节另存为 `ufw-preinstall.snapshot.json.invalid.bak`（`0600`），该备份不参与校验、不随卸载删除，需要时人工归档或移走。
 
 - **TCP 加速（默认 Skyline Speeder）**：`easy_x init` 默认 `--tcp-acceleration skyline`，安装 Skyline Speeder `v0.5.1` 并将拥塞控制切到 `skyline_cc`，同时把默认出口网卡的根队列替换为 `fq`（可逆队列才会替换，改动前快照保存在 `/var/lib/easy_x/qdisc-backups/`）。
@@ -118,7 +118,7 @@ sudo easy_x renew-cert
 ```bash
 sudo easy_x edit-sub --config-file /path/to/sub-config.json
 ```
-- **配置结构**：`allowedTokens` 为用户名到 Token 的映射，`nodes` 为外部聚合节点数组（仅支持 `vless`：`reality`/`tcp` 与 `tls`/`xhttp`；模板示例见 `src/easy_x/templates/aggregation.example.json`），CLI 会先加载 `state.json` 中的本地节点名并通过 `validate_subscription_config` 校验（阻止重名冲突与 SSRF 保留网段地址），发布成功后才持久化到 `state.json`。
+- **配置结构**：`allowedTokens` 为用户名到 Token 的映射，`nodes` 为外部聚合节点数组（仅支持 `vless`：`reality`/`tcp` 与 `tls`/`xhttp`；模板示例见 `src/easy_x/templates/aggregation.example.json`），CLI 会先加载 `state.json` 中的本地节点名并通过 `validate_subscription_config` 校验（阻止重名冲突；IPv4 字面量的 host 还会拦私网与保留网段，域名形式不做解析校验）。发布成功后才持久化到 `state.json`。
 - **熔断态与检查点**（仅模式 1）：`edit-sub` 会先读取 `/var/lib/easy_x/cdn-traffic.json`。检查点已完整落实（`enforced=true`）时，发布沿用其 `blocked` 目标——熔断期间编辑订阅**不会解除 CDN 阻断**，Caddy 仍返回 `503`，且不会额外重载 Xray；检查点未落实（`enforced=false`）时，会先完成订阅头、Xray、Caddy/订阅的双侧收敛并置 `enforced=true`，再保存新 `state.json`。任意一步失败都不会写入新 `state.json`，修复后重试同一份配置即可。模式 2 不读取也不服从该文件。若 `/var/lib/easy_x/cdn-traffic.json` 损坏导致读取失败，`edit-sub` 会拒绝执行，可按 §6.2 排查。
 - **CDN 优选地址配置**（全模式）：顶层添加 `"cdnEdgeAddress": "优选域名"`，发布后订阅产物即刻生效；移除该字段则恢复默认节点域名。
 - **可选节点与字段缺省**：节点加 `"optional": true` 时只出现在 `&node=all` 的 `*-all` 产物中，默认产物不含该节点；未写时缺省为 `port=443`、`udp=true`、`fp=chrome`。
@@ -143,7 +143,7 @@ sudo easy_x edit-sub --config-file /path/to/sub-config.json
 - 若 `blocked: true, enforced: true`：说明当月配额耗尽（或计数器读失败触发了保护性熔断），CDN 已熔断至次月（可继续使用直连节点）；若确认为瞬时读失败误触发且当月用量未达上限，可执行 `sudo easy_x apply --unblock` 解除本机阻断（已达配额上限时拒绝解除）。
 - 若 `enforced: false`：说明该目标尚未完整落实（`blocked` 与 `enforced` 组合指示方向：`true,false` 待完成阻断，`false,false` 待完成解封）。修复服务后执行 `sudo easy_x cdn-traffic-sync`、无参 `sudo easy_x apply` 或 `sudo easy_x edit-sub` 中任意一条即可幂等重放并落为 `enforced=true`。
 - **暂停 timer 跨月的现场**：若在暂停 `easy_x-cdn-traffic-guard.timer` 期间跨入新月份而未跑同步，`cdn-traffic.json` 仍是上月检查点，`edit-sub`、无参 `apply` 会按该既有检查点的 `blocked` 目标继承（`blocked=true` 时继续返回 `503`；`blocked=false`、包括未完成的解封时重放解封），直到 `cdn-traffic-sync` 跨月重建新周期，或显式执行 `sudo easy_x apply --unblock`（按解封目标重放）解除。
-- 若报 `cdn-traffic.json 无法读取或不是合法 JSON` 或 `mangle` 规则异常：需先暂停 `easy_x-cdn-traffic-guard.timer` 排查，确认计数器与 `/var/lib/easy_x/cdn-traffic.json` 一致后再恢复。
+- 若报 `cdn-traffic.json 无法读取或不是合法 JSON` 或 `mangle` 规则异常：需先暂停 `easy_x-cdn-traffic-guard.timer` 排查，确认计数器与 `/var/lib/easy_x/cdn-traffic.json` 一致后再恢复。检查点损坏时 `cdn-traffic-sync` 会把原文件移到 `/var/lib/easy_x/cdn-traffic.json.invalid`、按阻断处理并报错；`apply`（无参）同样按阻断重写，`apply --blocked` / `--unblock` 仍然可用，因此不会因为文件损坏而静默放行或无法手动干预。
 
 ---
 
@@ -154,7 +154,7 @@ sudo easy_x edit-sub --config-file /path/to/sub-config.json
 sudo easy_x uninstall
 ```
 - 先清理关联云端资源（DNS 记录、Transform Rule、CloudFront 分发与 ACM 证书），再按逆序回滚**节点侧**：probe-log（含 `easy_x-probe-log.service`）、mangle 链、维护定时器、Xray/Caddy 单元与二进制、本地证书 lineage、订阅产物与伪装站受管文件，并精确删除 easy_x 的 `443` UFW 规则。
-- **主机初始化不卸载**：Swap/fstab、`99-easy_x.conf` 与 IPv6/TCP 设置、Skyline/Zabbly 内核与 qdisc、SSH drop-in 与全部 SSH UFW 规则、Fail2ban jail 与服务、UFW enabled 状态与装前快照、全部 apt 包、`/var/lib/easy_x/host-init.json` 都会保留；卸载后可直接 `sudo easy_x install` 重新部署，无需（也不允许）重做初始化。
+- **主机初始化不卸载**：Swap/fstab、`99-easy_x.conf` 与 IPv6/TCP 设置、Skyline/Zabbly 内核与 qdisc、SSH drop-in 与全部 SSH UFW 规则、Fail2ban jail 与服务、UFW enabled 状态与装前快照、全部 apt 包、`/var/lib/easy_x/host-init.json` 都会保留；卸载后可直接 `sudo easy_x install` 重新部署，无需（也不允许）重做初始化。模式 1 的 `/var/lib/easy_x/cdn-traffic.json`（当月计量检查点）同样保留，同月重装会沿用已累计用量而不是从 0 重新计数。
 - `/var/www/easy_x/camouflage` 中用户自行放置的非受管文件会被保留。
 - **本机告警不阻塞卸载**：非关键步骤失败只作为告警输出（带步骤名），卸载仍会完成并删除 `state.json` / `cloudflare.token`；云资源删除具有幂等语义（已不存在的分发/证书/规则视为已删），所以云端失败时会保留状态文件，修复凭据或网络后重跑 `sudo easy_x uninstall` 即可收敛。
 - **告警处置**：`443` 规则删除、mangle、probe-log 属关键步骤，失败以退出码 `8` 中止并保留状态文件，修复后重跑即可；Xray/Caddy 单元、伪装站、证书 lineage、定时器属非关键告警，按告警中的步骤名手工复核。
@@ -165,8 +165,8 @@ sudo easy_x uninstall
 ```bash
 sudo easy_x purge-cloud --zone example.com --domain node.example.com --yes
 ```
-- **Cloudflare**：按四重归属校验（名称/类型/内容/注释前缀 `easy_x`）安全删除 DNS 记录；同时删除归属 `easy_x`（`ref` 前缀 + 表达式 host 落在作用域）的 Transform Rule。
-- **CloudFront / ACM**：当传入 AWS 凭据时，清理别名匹配目标作用域的 CloudFront 分发及其不再被占用的 ACM 证书；**未传 AWS 凭据时不会清理这两类资源，报告会把它们列为未清理项**。
+- **Cloudflare**：删除作用域内注释以 `easy_x` 开头的 DNS 记录（归属判定就是注释前缀 + 作用域名匹配）；同时删除归属 `easy_x`（`ref` 前缀 + 表达式 host 落在作用域）的 Transform Rule。模式 1 的最小令牌没有 Transform Rules 读权限，该步会记为「已跳过」并注明原因，不计为错误也不影响退出码。
+- **CloudFront / ACM**：当传入 AWS 凭据时，清理 `Comment` 精确等于 `easy_x-managed`、别名匹配目标作用域的 CloudFront 分发，以及带 `easy_x-managed=true` 标签（或随刚删除的分发一起释放）且不再被占用的 ACM 证书，包括 `FAILED` / `VALIDATION_TIMED_OUT` 等终态残留；**未传 AWS 凭据时不会清理这两类资源，报告会把它们列为未清理项**。用户自备的同域名证书不带标签，既不会被复用也不会被删除。
 - **续装锚点保护**：存在 `install-progress.json` 时拒绝执行（保护仍可续装的安装）；如确认放弃续装，按报错提示先删除 `/var/lib/easy_x/install-progress.json` 再重试。
 
 ---

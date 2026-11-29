@@ -36,15 +36,15 @@
 
 ## 2. 防火墙、端口与安全边界
 
-- **SSRF 与保留网段阻断**：所有服务端配置均从 `domain/constants.py` 单源读取 12 条 `PRIVATE_IPV4_CIDRS`（含回环、私网、CGNAT `100.64.0.0/10`、链路本地 `169.254.0.0/16`、多播与保留段，以及已弃用 6to4 中继任播段 `192.88.99.0/24`；不含 RFC 5737 测试网段）并强制定向路由阻断（外加 `::/0` 封禁全部 IPv6 出口），同时对外部聚合节点（`nodes`）强制执行相同 CIDR 与域内节点名冲突校验。
+- **SSRF 与保留网段阻断**：所有服务端配置均从 `domain/constants.py` 单源读取 12 条 `PRIVATE_IPV4_CIDRS`（含回环、私网、CGNAT `100.64.0.0/10`、链路本地 `169.254.0.0/16`、多播与保留段，以及已弃用 6to4 中继任播段 `192.88.99.0/24`；不含 RFC 5737 测试网段）并强制定向路由阻断（外加 `::/0` 封禁全部 IPv6 出口）。外部聚合节点（`nodes`）只对 **IPv4 字面量** 做同一 CIDR 校验并拒绝与本地节点名冲突；域名形式的 `host` 不做 DNS 解析校验（服务端不回拨该地址，风险面仅为把客户端导向内网）。
 - **密钥与状态隔离**：
   - 内存密钥统一包装为 `SecretStr`，`__str__` / `__repr__` / `__format__` 恒返回掩码；
-  - `State.to_json_dict(include_secrets=False)` 用于 `easy_x status` 输出，脱敏所有顶层密钥与 `allowedTokens`；
+  - `State.to_json_dict(include_secrets=False)` 用于 `easy_x status` 输出，脱敏所有 `SecretStr` 密钥、`allowedTokens`、`vless_uuid` / `vless_path` 以及外部聚合节点的 `uuid` / `path`；
   - `install-identity.json` 严格不含 `reality_private_key` 等运行密钥；
   - 所有命令行均禁止通过参数传入密钥，仅接受环境变量或隐藏交互输入（`getpass`）。
 - **核心下载与校验**：Caddy 固定 `2.11.9` 与内置 SHA-512；Xray Core 取官方 `latest` Release，解压前用随同 Release 发布的 `.dgst` 校验 SHA-256，写入后执行 `xray version` 自检。摘要与二进制同源（GitHub Release），因此该链路只提供传输完整性与版本自检，**不构成对上游发布链被攻破的防护**。
-- **云资源四重归属守卫**：Cloudflare DNS 更新与删除严格校验名称、类型、内容与注释前缀（`easy_x`），拒绝静默接管或误删非 `easy_x` 管理的现有记录。
-- **安装原子锁与阶段回滚**：写操作统一经 `flock` 文件锁（`/var/lib/easy_x/runtime-write.lock`）串行化；安装进度记录于 `/var/lib/easy_x/install-progress.json`，本地步骤失败时按逆序精准回滚（UFW 快照恢复、systemd、mangle、probe-log、伪装站受管清单、二进制文件）。非关键步骤失败只记为告警（不阻止清理），关键步骤失败会中止回滚并保留进度与身份文件供重试。
+- **云资源归属守卫**：Cloudflare DNS 更新与删除以记录注释前缀（`easy_x`）为唯一归属凭证，删除时还要求记录名落在本次卸载/清理的作用域内；CloudFront 分发要求 `Comment` 精确等于 `easy_x-managed`；ACM 证书要求 `easy_x-managed=true` 标签才会被复用与删除（用户自备的同域名证书只会在新签发时并存，不会被冒领或删除）。
+- **安装原子锁与阶段回滚**：写操作统一经 `flock` 文件锁（`/var/lib/easy_x/runtime-write.lock`）串行化；安装进度记录于 `/var/lib/easy_x/install-progress.json`，本地步骤失败时按逆序精准回滚（UFW 快照恢复、systemd、mangle、probe-log、伪装站受管清单、二进制文件）。非关键步骤失败只记为告警且不阻断后续清理；关键步骤失败会中止回滚并保留进度与身份文件供重试。失败信息同时列出未清理的步骤与已建云端资源；提交成功后的锚点删除在事务区外，删除失败不会回滚已完成安装。检查点文件（`cdn-traffic.json`）损坏时移到 `cdn-traffic.json.invalid` 并按阻断处理，不会因重新计数而静默解封。
 - **探测规则持久化**：`GFW_CHK` 的 iptables `LOG` 规则只存在于当前内核，因此安装/`apply` 会写入并启用 `easy_x-probe-log.service`（oneshot，`After=ufw.service`，执行 `easy_x probe-log-apply`），开机时幂等重建；卸载与安装回滚一并移除该单元。
 
 ---
@@ -94,10 +94,10 @@
 
 1. **模式解析**：加速模式由 `easy_x init` 解析并写入 `/var/lib/easy_x/host-init.json` 的 `tcp_acceleration`（真源），`install` 从标记取值写入 `state.json` 的快照字段供 `apply`/`status` 使用；`install` 不再接受 `--tcp-acceleration` / `--no-bbr` / `--ssh-port`。
 2. **单一 sysctl 来源**：`adapters/skyline.py` 与 `adapters/host_init.py` 共用 `/etc/sysctl.d/99-easy_x.conf`。`skyline` 模式下先由 `HostInitializer` 写入 IPv6 禁用项（`enable_bbr=False`），再由 `SkylineManager.apply_tcp_tuning()` 覆盖为 IPv6 + `fq` + 保守 TCP 参数（**不写** `tcp_congestion_control = bbr`），避免第二个文件按字典序被覆盖。
-3. **内核门控**：运行内核 `< 6.12` 时先配置 Zabbly 6.12+ LTS 内核（`adapters/zabbly.py` 校验 `/etc/os-release` 代号、GPG 主密钥指纹、`boot/vmlinuz-*zabbly*` 与 initrd；apt 失败回滚 sources/keyring 后重跑一次 `apt-get update`，临时密钥文件在 `finally` 中删除），写入 `/var/lib/easy_x/kernel-reboot-required` 并返回 `pending_reboot`；启用 UEFI Secure Boot 时直接拒绝。
+3. **内核门控**：运行内核 `< 6.12` 时先配置 Zabbly 6.12+ LTS 内核（`adapters/zabbly.py` 校验 `/etc/os-release` 代号、GPG 主密钥指纹、`boot/vmlinuz-*zabbly*` 与 initrd；apt 失败回滚 sources/keyring 后重跑一次 `apt-get update`，内核装好但镜像/initrd 验收失败时一并卸回 `linux-zabbly`，临时密钥文件在 `finally` 中删除，`update-grub` 的返回值会校验），写入 `/var/lib/easy_x/kernel-reboot-required` 并返回 `pending_reboot`；启用 UEFI Secure Boot 时直接拒绝。
 4. **物理队列**：`ensure_physical_fq()` 由 `ip -o -4 route show to default` 取默认出口网卡，用标准库 `json.loads` 解析 `tc -j qdisc`（不依赖 `jq`），仅在可逆无类队列且无 `tc` 过滤器时快照到 `/var/lib/easy_x/qdisc-backups/` 后替换为 `fq`，失败按快照回滚。快照只在文件不存在时写入，反复 `apply` 不会把「安装前队列」覆盖成 `fq`。
-5. **运行态验收**：`skyline-speederd.service` 与 `skyline-speeder-enable.service` 均 active、`net.ipv4.tcp_congestion_control = skyline_cc`、`net.core.default_qdisc = fq` 且物理队列判定为 `fq`；任一失败则停用服务、恢复 sysctl 并报错。`easy_x status` 输出 `skyline_status`（`active` / `pending_reboot` / `pending_activation` / `degraded`）。
-6. **回滚与卸载**：初始化不回退：`uninstall` 与 `cleanup-partial` 只按 `journal.APPLICATION_STEP_ORDER` 回滚应用步骤，Skyline 服务/内核/qdisc 快照/sysctl 文件一律保留；需要还原主机基线时由操作者按现场手工处理（`--force` 只重放初始化，不做反向恢复）。`SkylineManager.uninstall`（停服务 + 按快照恢复 qdisc + 清理痕迹）作为保留原语仍存在，但已不在 `uninstall`/`cleanup-partial` 路径上执行；需要还原加速栈时由操作者手工调用等价命令。
+5. **运行态验收**：`skyline-speederd.service` 与 `skyline-speeder-enable.service` 均 active、`net.ipv4.tcp_congestion_control = skyline_cc`、`net.core.default_qdisc = fq` 且物理队列判定为 `fq`；任一失败则停用服务，并把 `/etc/sysctl.d/99-easy_x.conf` **重写回 init 写入的三行 IPv6 禁用基线**（不删文件、不重开 IPv6）后报错。`easy_x status` 输出 `skyline_status`（`active` / `pending_reboot` / `pending_activation` / `degraded`）。
+6. **回滚与卸载**：初始化不回退：`uninstall` 与 `cleanup-partial` 只按 `journal.APPLICATION_STEP_ORDER` 回滚应用步骤，Skyline 服务/内核/qdisc 快照/sysctl 文件一律保留（`SkylineManager` 不提供删除主机基线的原语，也不在任何卸载路径上）；需要还原加速栈时由操作者按现场手工处理，`--force` 只重放初始化、不做反向恢复。
 7. **`apply` 短路自愈**：`.easy-x-installed` 存在且内核达标时，`apply` 只重放 sysctl/队列、拉起单元，健康才清理待重启标记并移除续装单元；不健康时回落一次 `install_and_enable`（幂等重装）以自愈，仍不健康则报错并保留待重启标记，不再无条件重跑安装。
 
 ---

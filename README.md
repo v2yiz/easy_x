@@ -41,7 +41,7 @@ Host *
 ```
 
 - **临时连接命令**：`ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=10 <用户>@<IP> -p <端口>`。
-- **会话防中断**：建议在 VPS 的 `tmux` 或 `screen` 中执行安装。安装过程中抛出的错误会先**自动回滚本机残留（包括 `install-progress.json` 与 `install-identity.json`）**；进程被强杀（未触发回滚）或**关键回滚步骤失败**时会保留续装锚点，此时**重跑同一条安装命令即按原节点身份续装**（`install-identity.json` 记录的拓扑实际使用域名与本次不一致会被拒绝，并提示先跑 `cleanup-partial`）。也可以直接 `sudo easy_x cleanup-partial --yes` 回滚本机残留（之后重装会生成新的 `vless_uuid`/节点路径），云端已建资源（DNS、Transform Rule、CloudFront、ACM）需另行 `sudo easy_x purge-cloud` 清理。
+- **会话防中断**：建议在 VPS 的 `tmux` 或 `screen` 中执行安装。安装过程中抛出的错误（包括基础 apt 包安装）会先**自动回滚本机残留（包括 `install-progress.json` 与 `install-identity.json`）**，失败信息会列出未能清理的步骤与已建云端资源；进程被强杀（未触发回滚）或**关键回滚步骤失败**时会保留续装锚点，此时**重跑同一条安装命令即按原节点身份续装**（`install-identity.json` 记录的拓扑实际使用域名与本次不一致会被拒绝，并提示先跑 `cleanup-partial`）。也可以直接 `sudo easy_x cleanup-partial --yes` 回滚本机残留（之后重装会生成新的 `vless_uuid`/节点路径），云端已建资源（DNS、Transform Rule、CloudFront、ACM）需另行 `sudo easy_x purge-cloud` 清理。
 
 ---
 
@@ -55,7 +55,7 @@ Host *
 | **2. Reality + CloudFlare** | `reality-cloudflare` | Xray Core | VLESS Reality + XHTTP | Cloudflare Token |
 
 > **核心约定**：
-> - **域名规划**：全模式只需 **1 个根域名**（托管于同一 Cloudflare Zone），自动创建或收敛所需子域名。
+> - **域名规划**：全模式只需 **1 个根域名**（托管于同一 Cloudflare Zone），自动创建或收敛所需子域名。节点域名、直连域名、订阅域名与回源域名必须是该 Zone 的一级子域名，**不能用 Zone 顶点本身**：卸载按后缀作用域清理记录，顶点域名会把整个 Zone 算进作用域。
 > - **架构与证书**：全模式 Let's Encrypt 证书统一走 DNS-01（模式 1 单 lineage `easy_x`，模式 2 拆分为 `easy_x` 与 `easy_x-cdn` 双 lineage 隔离）。两模式直连均采用 VLESS Reality（`xtls-rprx-vision`），非 Reality 握手回落至本机 `127.0.0.1:9443` 伪装站（支持在 `/var/www/easy_x/camouflage` 放入自定义静态站点，维护与卸载均保留用户文件）；两模式均采用单 `443` 合一架构，按 `X-Easy-X-Origin-Key` 精确分流。
 
 > [!WARNING]
@@ -71,9 +71,9 @@ Host *
 
 ```bash
 # 1) 自举 + 主机初始化（一次性；重复执行是幂等 no-op）
-bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh) init
-sudo bootstrap.sh init --tcp-acceleration bbr        # 例：改用 BBR
-sudo bootstrap.sh init --ssh-port 22222              # 例：同时迁移 SSH 端口
+sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh) init'
+sudo easy_x init --tcp-acceleration bbr        # 例：改用 BBR
+sudo easy_x init --ssh-port 22222              # 例：同时迁移 SSH 端口
 # 2) 安装节点（交互式；亦可用 --non-interactive + 环境变量）
 sudo easy_x install
 ```
@@ -99,7 +99,7 @@ sudo easy_x show --reveal-tokens
 
 - **Mihomo 内核客户端（全模式，推荐）**：**FlClash**（优先推荐）、**Clash Verge Rev**、**Clash Mi**（iOS 需外区 Apple ID）、**Clash Meta for Android**、**Bettbox**、**Stash** 等（内核建议 ≥ 1.19.9）。自动下发含分流规则的 Mihomo YAML 配置（iOS 自动适配低内存配置）。
 - **通用客户端（全模式）**：**Shadowrocket（小火箭，iOS 需外区 Apple ID）**、**v2rayN / v2rayNG** 等（默认下发通用 Base64 节点列表）。
-- **订阅自动识别与手动参数**：按客户端 `User-Agent` 自动分发 Base64 或 Mihomo 格式；也可追加 `&flag=clash|base64` 强制指定格式，或追加 `&node=all` 附带外部聚合节点。
+- **订阅自动识别与手动参数**：按客户端 `User-Agent` 自动分发 Base64 或 Mihomo 格式；也可追加 `&flag=clash|mihomo|yaml|base64|uri|v2ray` 强制指定格式（`flag` 另接受别名 `meta`、`stash`、`shadowrocket`），或追加 `&node=all` 附带外部聚合节点。
 - 下载链接、各系统安装与分流排障详见 [客户端使用指南](docs/client-guide.md)。
 
 ---
@@ -120,9 +120,13 @@ sudo easy_x show --reveal-tokens
 | `easy_x hellogfw` | 分析直连 TCP 443 主动探测日志；`--log-file <path>` 与 `-h` 免 root |
 | `easy_x cdn-traffic-sync` | （仅模式 1）采样 mangle 流量计数器并同步熔断状态 |
 | `easy_x update-core` | 重新下载校验核心（Xray 最新版 / Caddy `2.11.9`）并重启 |
+| `easy_x tcp-resume` | 重启进入 6.12+ 内核后完成 Skyline 安装并清理续装单元 |
+| `easy_x probe-log-apply` | 幂等重建 GFW 探测 LOG 规则（`easy_x-probe-log.service` 调用） |
 | `easy_x cleanup-partial` | 清理未完成安装留下的本机残留（已存在 `state.json` 时拒绝执行）；输出的云端残留清单需另用 `purge-cloud` 清理 |
 | `easy_x purge-cloud --zone <fqdn>` | 无本地状态时按域名或整个 Zone 清理 `easy_x` 归属云资源 |
 | `easy_x uninstall` | 清理关联云端资源并安全回滚本机服务、配置与防火墙 |
+
+> 未在上述表格列出的参数：`easy_x install` 支持 `--arch amd64|arm64`、`--camouflage studio|docs|login|status`、`--camouflage-seed <n>`（默认 `1`，同种子生成同一份伪装站）、`--verify-public`（安装末尾追加公网 403 探测快检）；`easy_x init` 与 `easy_x update-core` 支持 `--arch`。
 
 ---
 
@@ -130,7 +134,7 @@ sudo easy_x show --reveal-tokens
 
 - **防爆破与源站隔离**：Fail2ban 实时封禁 SSH 爆破；两模式均通过 `X-Easy-X-Origin-Key` 精确校验回源请求（模式 1 由 CloudFront 注入，模式 2 由 Cloudflare Transform Rule 注入），无头或错头请求静默回落伪装站。
 - **CloudFront 流量熔断（模式 1）**：内置 985 GiB 近似流量计量保护，超阈值自动熔断 CDN 访问（直连、订阅与伪装站不受影响），详见 [运维与排障指南](docs/operations-guide.md#6-cdn-流量保护985-gib-熔断仅模式-1)。
-- **SSRF 与保留网段阻断**：服务端显式路由拦截回环、私网、多播与保留段并强制 IPv4 解析，防止节点被用于内网探测。
+- **SSRF 与保留网段阻断**：服务端显式路由拦截回环、私网、多播与保留段并强制 IPv4 解析，防止节点被用于内网探测；外部聚合节点（`nodes`）的保留网段校验只覆盖 IPv4 字面量，域名形式不做解析校验。
 - **直连主动探测日志（全模式）**：以限速内核 LOG 规则（`10/min`、`burst 20`）记录 TCP 443 SYN 线索，按需用 `sudo easy_x hellogfw` 分析。启用该功能会写入 `/etc/systemd/journald.conf.d/99-easy_x-probe-retention.conf`（`MaxRetentionSec=30day`），**影响主机全部 journald 日志保留上限**。
 
 完整架构设计与实现细节请参阅 [系统架构与技术参考](docs/technical-reference.md)。
