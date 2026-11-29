@@ -1,17 +1,11 @@
 """Pure validation functions for every value that crosses an external boundary."""
 
-import base64
-import binascii
 import ipaddress
 import re
 from collections.abc import Collection, Mapping, Sequence
 from typing import Literal
 
 from easy_x.domain.constants import (
-    BASE64_RE,
-    MIERU_PASSWORD_RE,
-    MIERU_PORT_RANGE_RE,
-    MIERU_USERNAME_RE,
     PRIVATE_IPV4_CIDRS,
     REALITY_PUBLIC_KEY_RE,
     REALITY_SHORT_ID_RE,
@@ -25,7 +19,6 @@ from easy_x.domain.constants import (
 from easy_x.domain.errors import EasyXError, StateError, ValidationError
 from easy_x.domain.models import (
     ExternalNode,
-    MieruNode,
     SecretStr,
     SubscriptionConfig,
     VlessRealityNode,
@@ -73,37 +66,11 @@ _XHTTP_NODE_KEYS: frozenset[str] = frozenset(
     }
 )
 
-_MIERU_NODE_KEYS: frozenset[str] = frozenset(
-    {
-        "type",
-        "name",
-        "host",
-        "port",
-        "portRange",
-        "username",
-        "password",
-        "transport",
-        "multiplexing",
-        "trafficPattern",
-        "mtu",
-        "udp",
-        "optional",
-    }
-)
-
 _XHTTP_MODES_TYPED: dict[str, Literal["stream-up", "packet-up"]] = {
     "stream-up": "stream-up",
     "packet-up": "packet-up",
 }
 _XHTTP_METHODS_TYPED: dict[str, Literal["POST", "GET"]] = {"POST": "POST", "GET": "GET"}
-_MIERU_MULTIPLEXING_TYPED: dict[
-    str, Literal["MULTIPLEXING_OFF", "MULTIPLEXING_LOW", "MULTIPLEXING_MIDDLE", "MULTIPLEXING_HIGH"]
-] = {
-    "MULTIPLEXING_OFF": "MULTIPLEXING_OFF",
-    "MULTIPLEXING_LOW": "MULTIPLEXING_LOW",
-    "MULTIPLEXING_MIDDLE": "MULTIPLEXING_MIDDLE",
-    "MULTIPLEXING_HIGH": "MULTIPLEXING_HIGH",
-}
 
 _PRIVATE_NETWORKS: tuple[ipaddress.IPv4Network, ...] = tuple(
     ipaddress.IPv4Network(cidr) for cidr in PRIVATE_IPV4_CIDRS
@@ -248,32 +215,6 @@ def validate_fqdn(
     return candidate
 
 
-def validate_node_host(host: str) -> str:
-    """Validate a node host as a standard dotted IPv4 address or a multi-label domain."""
-    if ":" in host:
-        raise ValidationError("node host must not be an IPv6 literal")
-    if len(host) > 253:
-        raise ValidationError("node host must be at most 253 characters")
-    labels = host.split(".")
-    if len(labels) < 2:
-        raise ValidationError("node host must be a dotted IPv4 address or a multi-label domain")
-    validate_hostname_labels(labels, field_name="node host")
-    lowered = host.lower()
-    if any(lowered == name or lowered.endswith("." + name) for name in _FORBIDDEN_HOST_LABELS):
-        raise ValidationError("node host must not be a local hostname")
-    if not all(_is_ipv4_form_label(label) for label in labels):
-        return host
-    if len(labels) != 4 or any(len(label) > 1 and label[0] == "0" for label in labels):
-        raise ValidationError("node host must be a standard dotted IPv4 address")
-    try:
-        ipaddress.IPv4Address(host)
-    except ValueError:
-        raise ValidationError("node host is not a valid IPv4 address") from None
-    if is_ssrf_private_ipv4(host):
-        raise ValidationError("node host must not be a private or reserved IPv4 address")
-    return host
-
-
 def validate_local_node_name(value: str, *, field_name: str = "node_name") -> str:
     """Reject empty, over-long, unprintable or reserved proxy group/node names."""
     if not isinstance(value, str) or not value.strip():
@@ -407,8 +348,41 @@ def validate_subscription_config(
                 raise ValidationError("vless node must be reality/tcp or tls/xhttp")
             reject_unknown_keys(entry, allowed_keys, "vless node")
             name = _node_str(entry, "name")
-            host = validate_node_host(_node_str(entry, "host"))
-            port = _node_port(entry, default=443)
+            host = _node_str(entry, "host")
+            if ":" in host:
+                raise ValidationError("node host must not be an IPv6 literal")
+            if len(host) > 253:
+                raise ValidationError("node host must be at most 253 characters")
+            host_labels = host.split(".")
+            if len(host_labels) < 2:
+                raise ValidationError(
+                    "node host must be a dotted IPv4 address or a multi-label domain"
+                )
+            validate_hostname_labels(host_labels, field_name="node host")
+            lowered_host = host.lower()
+            if any(
+                lowered_host == local or lowered_host.endswith("." + local)
+                for local in _FORBIDDEN_HOST_LABELS
+            ):
+                raise ValidationError("node host must not be a local hostname")
+            if all(_is_ipv4_form_label(label) for label in host_labels):
+                if len(host_labels) != 4 or any(
+                    len(label) > 1 and label[0] == "0" for label in host_labels
+                ):
+                    raise ValidationError("node host must be a standard dotted IPv4 address")
+                try:
+                    ipaddress.IPv4Address(host)
+                except ValueError:
+                    raise ValidationError("node host is not a valid IPv4 address") from None
+                if is_ssrf_private_ipv4(host):
+                    raise ValidationError(
+                        "node host must not be a private or reserved IPv4 address"
+                    )
+            port = entry.get("port", 443)
+            if isinstance(port, bool) or not isinstance(port, int):
+                raise ValidationError("node field must be an integer: port")
+            if not 1 <= port <= 65535:
+                raise ValidationError("node port must be 1..65535")
             uuid = validate_uuid(_node_str(entry, "uuid"))
             sni = validate_fqdn(_node_str(entry, "sni"), field_name="sni")
             fingerprint = _node_optional_str(entry, "fp") or "chrome"
@@ -456,63 +430,8 @@ def validate_subscription_config(
                     udp=udp,
                     optional=optional,
                 )
-        if node_type == "mieru":
-            reject_unknown_keys(entry, _MIERU_NODE_KEYS, "mieru node")
-            port_value = entry.get("port")
-            range_value = entry.get("portRange")
-            if (port_value is None) == (range_value is None):
-                raise ValidationError("mieru node requires exactly one of port or portRange")
-            mieru_port = _node_port(entry, default=0) if port_value is not None else None
-            port_range = _node_str(entry, "portRange") if port_value is None else None
-            if port_range is not None:
-                match = MIERU_PORT_RANGE_RE.match(port_range)
-                if match is None:
-                    raise ValidationError("mieru portRange must look like <start>-<end>")
-                start_port, end_port = int(match.group(1)), int(match.group(2))
-                if not 1 <= start_port <= end_port <= 65535:
-                    raise ValidationError(
-                        "mieru portRange must satisfy 1 <= start <= end <= 65535"
-                    )
-            transport = _node_optional_str(entry, "transport") or "TCP"
-            if transport != "TCP":
-                raise ValidationError("mieru transport must be 'TCP'")
-            multiplexing = _MIERU_MULTIPLEXING_TYPED.get(
-                _node_optional_str(entry, "multiplexing") or "MULTIPLEXING_LOW"
-            )
-            if multiplexing is None:
-                raise ValidationError("mieru multiplexing is invalid")
-            mtu = _node_int(entry, "mtu", default=1400)
-            if not 1280 <= mtu <= 1500:
-                raise ValidationError("mieru mtu must be 1280..1500")
-            username = _node_str(entry, "username")
-            if not MIERU_USERNAME_RE.match(username):
-                raise ValidationError("mieru username is invalid")
-            password = _node_str(entry, "password")
-            if not MIERU_PASSWORD_RE.match(password):
-                raise ValidationError("mieru password is invalid")
-            traffic_pattern = _node_optional_str(entry, "trafficPattern")
-            if traffic_pattern is not None:
-                if BASE64_RE.match(traffic_pattern) is None or len(traffic_pattern) % 4 != 0:
-                    raise ValidationError("mieru trafficPattern must be base64")
-                try:
-                    base64.b64decode(traffic_pattern, validate=True)
-                except (binascii.Error, ValueError):
-                    raise ValidationError("mieru trafficPattern must be base64") from None
-            node = MieruNode(
-                name=_node_str(entry, "name"),
-                host=validate_node_host(_node_str(entry, "host")),
-                username=username,
-                password=SecretStr(password),
-                port=mieru_port,
-                port_range=port_range,
-                multiplexing=multiplexing,
-                traffic_pattern=traffic_pattern,
-                mtu=mtu,
-                udp=_node_bool(entry, "udp", default=True),
-                optional=_node_bool(entry, "optional", default=False),
-            )
         if node is None:
-            raise ValidationError("node type must be 'vless' or 'mieru'")
+            raise ValidationError(f"nodes[{index}] type must be 'vless'")
         lowered_name = node.name.lower()
         if len(node.name) > _LOCAL_NODE_NAME_MAX_LENGTH:
             raise ValidationError(f"nodes[{index}] name must be at most 64 characters")
@@ -566,20 +485,6 @@ def _node_bool(raw: Mapping[str, object], key: str, *, default: bool) -> bool:
     if not isinstance(value, bool):
         raise ValidationError(f"node field must be a boolean: {key}")
     return value
-
-
-def _node_int(raw: Mapping[str, object], key: str, *, default: int) -> int:
-    value = raw.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValidationError(f"node field must be an integer: {key}")
-    return value
-
-
-def _node_port(raw: Mapping[str, object], *, default: int) -> int:
-    port = _node_int(raw, "port", default=default)
-    if not 1 <= port <= 65535:
-        raise ValidationError("node port must be 1..65535")
-    return port
 
 
 def _has_control_characters(value: str) -> bool:

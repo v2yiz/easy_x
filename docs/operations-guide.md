@@ -111,9 +111,10 @@ sudo easy_x renew-cert
 ```bash
 sudo easy_x edit-sub --config-file /path/to/sub-config.json
 ```
-- **配置结构**：`allowedTokens` 为用户名到 Token 的映射，`nodes` 为外部聚合节点数组（模板示例见 `templates/aggregation.example.json`），CLI 会先加载 `state.json` 中的本地节点名并通过 `validate_subscription_config` 校验（阻止重名冲突与 SSRF 保留网段地址），发布成功后才持久化到 `state.json`。
+- **配置结构**：`allowedTokens` 为用户名到 Token 的映射，`nodes` 为外部聚合节点数组（仅支持 `vless`：`reality`/`tcp` 与 `tls`/`xhttp`；模板示例见 `templates/aggregation.example.json`），CLI 会先加载 `state.json` 中的本地节点名并通过 `validate_subscription_config` 校验（阻止重名冲突与 SSRF 保留网段地址），发布成功后才持久化到 `state.json`。
 - **熔断态与检查点**（仅模式 1）：`edit-sub` 会先读取 `/var/lib/easy_x/cdn-traffic.json`。检查点已完整落实（`enforced=true`）时，发布沿用其 `blocked` 目标——熔断期间编辑订阅**不会解除 CDN 阻断**，Caddy 仍返回 `503`，且不会额外重载 Xray；检查点未落实（`enforced=false`）时，会先完成订阅头、Xray、Caddy/订阅的双侧收敛并置 `enforced=true`，再保存新 `state.json`。任意一步失败都不会写入新 `state.json`，修复后重试同一份配置即可。模式 2 不读取也不服从该文件。若 `/var/lib/easy_x/cdn-traffic.json` 损坏导致读取失败，`edit-sub` 会拒绝执行，可按 §6.2 排查。
 - **CDN 优选地址配置**（全模式）：顶层添加 `"cdnEdgeAddress": "优选域名"`，发布后订阅产物即刻生效；移除该字段则恢复默认节点域名。
+- **可选节点与字段缺省**：节点加 `"optional": true` 时只出现在 `&node=all` 的 `*-all` 产物中，默认产物不含该节点；未写时缺省为 `port=443`、`udp=true`、`fp=chrome`。
 - **路径与鉴权**：Caddy 仅精确匹配 `/subscribe` 与 `/sub`，其余路径一律 `404`；非法 Token 返回 `403`。
 
 ---
@@ -199,4 +200,4 @@ easy_x hellogfw --help
 | **CloudFront 返回 503** | 触发了 985 GiB 流量熔断保护。运行 `sudo easy_x status` 确认配额，可手动切到直连节点。 |
 | **Reality 直连失败或静默回落伪装站** | 服务端开启了 2 分钟时间窗校验，客户端与服务端时钟偏差超过 2 分钟会回落伪装站。运行 `timedatectl status` 核对 VPS NTP 同步，并开启客户端设备自动校时。 |
 | **订阅下载返回 403 / 404** | 403 为 Token 错误；404 为路径错误（仅支持 `/subscribe` 与 `/sub`）。运行 `sudo easy_x show --reveal-tokens` 核对链接。 |
-| **订阅可下载但节点无法连接** | 1. 核对客户端内核版本与协议支持（Mihomo ≥ 1.19.9 / sing-box ≥ 1.14.0）；<br>2. 检查云安全组是否放通公网 `443`（全模式只需 `443`）；<br>3. 模式 2 确认 Cloudflare 面板 SSL/TLS 为 `Full (strict)`，并确认 `easy_x-managed` 请求头 Transform Rule 存在（缺少时回源请求会被伪装站接管）；<br>4. 若启用了 `cdnEdgeAddress`，用 `edit-sub` 临时移除以排除优选域名故障。 |
+| **订阅可下载但节点无法连接** | 1. 核对客户端内核版本与协议支持（Mihomo ≥ 1.19.9）；<br>2. 检查云安全组是否放通公网 `443`（全模式只需 `443`）；<br>3. 模式 2 确认 Cloudflare 面板 SSL/TLS 为 `Full (strict)`，并确认 `easy_x-managed` 请求头 Transform Rule 存在（缺少时回源请求会被伪装站接管）；<br>4. 若启用了 `cdnEdgeAddress`，用 `edit-sub` 临时移除以排除优选域名故障。 |

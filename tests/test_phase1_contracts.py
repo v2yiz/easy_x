@@ -2,21 +2,17 @@
 
 import dataclasses
 import json
-import re
 from pathlib import Path
 
 import pytest
 
 from easy_x.domain.constants import (
-    MIERU_PASSWORD_RE,
-    MIERU_USERNAME_RE,
     PRIVATE_IPV4_CIDRS,
 )
 from easy_x.domain.errors import StateError, ValidationError
 from easy_x.domain.models import (
     InstallIdentity,
     InstallProgress,
-    MieruNode,
     SecretStr,
     State,
     VlessRealityNode,
@@ -44,14 +40,12 @@ _PBK = "Uu2h2Xy0p8rZ1sK9z4mQ3nB7vC6xL5kA4jH3gF2dS1q"
 
 _OWNER_TOKEN = "owner-token-1234"
 _TOKEN_ALICE = "token-alice-1"
-_MIERU_PASSWORD = "mieru-pass-123"
 _ORIGIN_SECRET = "origin-secret-1234"
 _REALITY_PRIVATE_KEY = "reality-private-key-1"
 
 _SECRET_PLAINTEXTS = (
     _OWNER_TOKEN,
     _TOKEN_ALICE,
-    _MIERU_PASSWORD,
     _ORIGIN_SECRET,
     _REALITY_PRIVATE_KEY,
 )
@@ -96,23 +90,10 @@ def _subscription_payload() -> dict[str, object]:
         "udp": True,
         "optional": False,
     }
-    mieru_node: dict[str, object] = {
-        "type": "mieru",
-        "name": "mieru-node",
-        "host": "mieru.example.com",
-        "port": 8964,
-        "username": "mieru-user",
-        "password": _MIERU_PASSWORD,
-        "transport": "TCP",
-        "multiplexing": "MULTIPLEXING_LOW",
-        "mtu": 1400,
-        "udp": True,
-        "optional": False,
-    }
     return {
         "allowedTokens": {"alice": _TOKEN_ALICE},
         "cdnEdgeAddress": "edge.example.com",
-        "nodes": [reality_node, xhttp_node, mieru_node],
+        "nodes": [reality_node, xhttp_node],
     }
 
 
@@ -307,9 +288,7 @@ def test_state_masks_every_secret() -> None:
     assert config["allowedTokens"] == {"alice": "***"}
     nodes = config["nodes"]
     assert isinstance(nodes, list)
-    mieru_node = nodes[2]
-    assert isinstance(mieru_node, dict)
-    assert mieru_node["password"] == "***"
+    assert len(nodes) == 2
 
 
 def test_state_unmasked_round_trip_keeps_secret_values() -> None:
@@ -428,7 +407,7 @@ def test_validate_subscription_config_accepts_all_node_kinds() -> None:
     assert list(config.allowed_tokens) == ["alice"]
     assert config.allowed_tokens["alice"].reveal() == _TOKEN_ALICE
     assert config.cdn_edge_address == "edge.example.com"
-    assert [type(node) for node in config.nodes] == [VlessRealityNode, VlessXhttpNode, MieruNode]
+    assert [type(node) for node in config.nodes] == [VlessRealityNode, VlessXhttpNode]
 
 
 def test_validate_subscription_config_allows_absent_cdn_edge_address() -> None:
@@ -485,7 +464,7 @@ def test_validate_subscription_config_rejects_reserved_node_name() -> None:
 
 def test_validate_subscription_config_rejects_local_node_name_collision() -> None:
     with pytest.raises(ValidationError):
-        validate_subscription_config(_subscription_payload(), local_node_names=("mieru-node",))
+        validate_subscription_config(_subscription_payload(), local_node_names=("xhttp-node",))
 
 
 def test_validate_subscription_config_rejects_duplicate_node_names() -> None:
@@ -509,16 +488,13 @@ def test_validate_subscription_config_rejects_bad_cdn_edge_address() -> None:
         (0, "sid", "zz"),
         (0, "security", "tls"),
         (0, "bogus", 1),
+        (0, "port", True),
+        (0, "port", "443"),
+        (0, "port", 0),
+        (0, "port", 65536),
         (1, "mode", "packet-down"),
         (1, "xhttpUplinkHttpMethod", "PUT"),
         (1, "path", "edge"),
-        (2, "transport", "UDP"),
-        (2, "multiplexing", "MULTIPLEXING_EXTREME"),
-        (2, "mtu", 1200),
-        (2, "username", ""),
-        (2, "password", "short"),
-        (2, "portRange", "9000-9100"),
-        (2, "bogus", 1),
     ],
 )
 def test_validate_subscription_config_rejects_bad_nodes(
@@ -530,94 +506,15 @@ def test_validate_subscription_config_rejects_bad_nodes(
         validate_subscription_config(config)
 
 
-def test_validate_subscription_config_requires_mieru_port_choice() -> None:
-    config, node = _subscription_with_node(2)
+def test_validate_subscription_config_defaults_node_port() -> None:
+    config, node = _subscription_with_node(0)
     del node["port"]
-    with pytest.raises(ValidationError):
-        validate_subscription_config(config)
-
-
-def test_validate_subscription_config_error_hides_mieru_password() -> None:
-    config, node = _subscription_with_node(2)
-    node["password"] = "bad pass!"
-    with pytest.raises(ValidationError) as excinfo:
-        validate_subscription_config(config)
-    assert "bad pass!" not in str(excinfo.value)
-
-
-def test_validate_subscription_config_accepts_mieru_port_range() -> None:
-    config, node = _subscription_with_node(2)
-    del node["port"]
-    node["portRange"] = "9000-9100"
-    mieru = validate_subscription_config(config).nodes[2]
-    assert isinstance(mieru, MieruNode)
-    assert mieru.port is None
-    assert mieru.port_range == "9000-9100"
-
-
-def test_validate_subscription_config_ignores_explicit_null_port() -> None:
-    config, node = _subscription_with_node(2)
-    node["port"] = None
-    node["portRange"] = "9000-9100"
-    mieru = validate_subscription_config(config).nodes[2]
-    assert isinstance(mieru, MieruNode)
-    assert mieru.port is None
-    assert mieru.port_range == "9000-9100"
-
-
-@pytest.mark.parametrize(
-    "port_range",
-    ["9000", "9000-", "-9100", "9000~9100", "9100-9000", "0-100", "9000-70000"],
-)
-def test_validate_subscription_config_rejects_bad_port_range(port_range: str) -> None:
-    config, node = _subscription_with_node(2)
-    del node["port"]
-    node["portRange"] = port_range
-    with pytest.raises(ValidationError):
-        validate_subscription_config(config)
-
-
-def test_validate_subscription_config_rejects_null_port_pair() -> None:
-    config, node = _subscription_with_node(2)
-    node["port"] = None
-    node["portRange"] = None
-    with pytest.raises(ValidationError):
-        validate_subscription_config(config)
-
-
-def test_validate_subscription_config_accepts_base64_traffic_pattern() -> None:
-    config, node = _subscription_with_node(2)
-    node["trafficPattern"] = "dHJhZmZpYy1wYXR0ZXJu"
-    mieru = validate_subscription_config(config).nodes[2]
-    assert isinstance(mieru, MieruNode)
-    assert mieru.traffic_pattern == "dHJhZmZpYy1wYXR0ZXJu"
-
-
-@pytest.mark.parametrize("pattern", ["not base64!", "traffic pattern", "***"])
-def test_validate_subscription_config_rejects_bad_traffic_pattern(pattern: str) -> None:
-    config, node = _subscription_with_node(2)
-    node["trafficPattern"] = pattern
-    with pytest.raises(ValidationError):
-        validate_subscription_config(config)
-
-
-@pytest.mark.parametrize("missing", ["absent", "null"])
-def test_validate_subscription_config_defaults_mieru_transport(missing: str) -> None:
-    config, node = _subscription_with_node(2)
-    for key in ("transport", "multiplexing"):
-        if missing == "absent":
-            del node[key]
-        else:
-            node[key] = None
-    mieru = validate_subscription_config(config).nodes[2]
-    assert isinstance(mieru, MieruNode)
-    assert mieru.transport == "TCP"
-    assert mieru.multiplexing == "MULTIPLEXING_LOW"
+    assert validate_subscription_config(config).nodes[0].port == 443
 
 
 @pytest.mark.parametrize("host", ["2001:db8::1", "::1"])
 def test_validate_subscription_config_rejects_ipv6_node_host(host: str) -> None:
-    for index in (0, 2):
+    for index in (0, 1):
         config, node = _subscription_with_node(index)
         node["host"] = host
         with pytest.raises(ValidationError):
@@ -629,7 +526,7 @@ def test_validate_subscription_config_rejects_ipv6_node_host(host: str) -> None:
     ["bad_host.example.com", "bad host.example.com", "999.1.1.1", "-bad.example.com", ""],
 )
 def test_validate_subscription_config_rejects_bad_node_host(host: str) -> None:
-    for index in (0, 2):
+    for index in (0, 1):
         config, node = _subscription_with_node(index)
         node["host"] = host
         with pytest.raises(ValidationError):
@@ -955,45 +852,3 @@ def test_state_rejects_legacy_documents_with_a_locatable_error(
     with pytest.raises(StateError) as excinfo:
         State.from_json_dict(payload)
     assert field in str(excinfo.value)
-
-
-@pytest.mark.parametrize(
-    "username",
-    ["user 1", "user\t1", "usér", "用户", "user/1", "user+1"],
-)
-def test_mieru_username_rejects_inner_space_and_non_ascii(username: str) -> None:
-    config, node = _subscription_with_node(2)
-    node["username"] = username
-    with pytest.raises(ValidationError):
-        validate_subscription_config(config)
-
-
-@pytest.mark.parametrize(
-    "password",
-    [f"{_MIERU_PASSWORD} x", f"{_MIERU_PASSWORD}\tx", "pässwörd-1234567", "密码密码密码密码"],
-)
-def test_mieru_password_rejects_inner_space_and_non_ascii(password: str) -> None:
-    config, node = _subscription_with_node(2)
-    node["password"] = password
-    with pytest.raises(ValidationError):
-        validate_subscription_config(config)
-
-
-@pytest.mark.parametrize("pattern", [MIERU_USERNAME_RE, MIERU_PASSWORD_RE])
-def test_mieru_patterns_anchor_the_end_and_reject_a_trailing_newline(
-    pattern: re.Pattern[str],
-) -> None:
-    for candidate in ("user1\n", f"{_MIERU_PASSWORD}\n", "ab\n"):
-        assert pattern.match(candidate) is None
-    assert MIERU_USERNAME_RE.match("user1") is not None
-    assert MIERU_PASSWORD_RE.match(_MIERU_PASSWORD) is not None
-
-
-def test_mieru_fields_strip_surrounding_whitespace_before_the_charset_check() -> None:
-    config, node = _subscription_with_node(2)
-    node["username"] = "  user1\n"
-    node["password"] = f"\t{_MIERU_PASSWORD} "
-    mieru = validate_subscription_config(config).nodes[2]
-    assert isinstance(mieru, MieruNode)
-    assert mieru.username == "user1"
-    assert mieru.password.reveal() == _MIERU_PASSWORD

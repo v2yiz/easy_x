@@ -132,48 +132,7 @@ class VlessXhttpNode:
         }
 
 
-@dataclass(frozen=True)
-class MieruNode:
-    """External mieru node; its password is always a SecretStr."""
-
-    name: str
-    host: str
-    username: str
-    password: SecretStr
-    port: int | None = None
-    port_range: str | None = None
-    transport: Literal["TCP"] = "TCP"
-    multiplexing: Literal[
-        "MULTIPLEXING_OFF", "MULTIPLEXING_LOW", "MULTIPLEXING_MIDDLE", "MULTIPLEXING_HIGH"
-    ] = "MULTIPLEXING_LOW"
-    traffic_pattern: str | None = None
-    mtu: int = 1400
-    udp: bool = True
-    optional: bool = False
-
-    def to_json_dict(self, *, include_secrets: bool = True) -> dict[str, object]:
-        payload: dict[str, object] = {
-            "type": "mieru",
-            "name": self.name,
-            "host": self.host,
-            "username": self.username,
-            "password": self.password.reveal() if include_secrets else _MASK,
-            "transport": self.transport,
-            "multiplexing": self.multiplexing,
-            "mtu": self.mtu,
-            "udp": self.udp,
-            "optional": self.optional,
-        }
-        if self.port is not None:
-            payload["port"] = self.port
-        if self.port_range is not None:
-            payload["portRange"] = self.port_range
-        if self.traffic_pattern is not None:
-            payload["trafficPattern"] = self.traffic_pattern
-        return payload
-
-
-ExternalNode = VlessRealityNode | VlessXhttpNode | MieruNode
+ExternalNode = VlessRealityNode | VlessXhttpNode
 
 
 @dataclass(frozen=True)

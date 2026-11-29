@@ -8,14 +8,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from easy_x.domain.errors import ConfigError
-from easy_x.domain.models import MieruNode, State, VlessRealityNode, VlessXhttpNode
+from easy_x.domain.models import State, VlessRealityNode, VlessXhttpNode
 from easy_x.domain.topology import get_topology
 from easy_x.renderers._shared import (
     json_scalar,
     render_vless_mihomo_yaml,
     render_vless_uri,
-    uri_component,
-    yaml_bool,
 )
 from easy_x.renderers.xray_server import (
     build_mihomo_xray_cdn_yaml,
@@ -80,12 +78,7 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
     cdn = (build_xray_cdn_uri(state), build_mihomo_xray_cdn_yaml(state))
     products.append((False, state.cf_node_prefix, *cdn))
     for node in state.subscription_config.nodes:
-        if isinstance(node, MieruNode):
-            uri, block = (
-                _mieru_product(node, yaml_block=False),
-                _mieru_product(node, yaml_block=True),
-            )
-        elif isinstance(node, VlessRealityNode):
+        if isinstance(node, VlessRealityNode):
             uri, block = (
                 _reality_product(node, yaml_block=False),
                 _reality_product(node, yaml_block=True),
@@ -146,48 +139,6 @@ def _substitute_mihomo(
         if line != _GROUP_MARKER:
             output.append(line)
     return "\n".join(output) + "\n"
-
-
-def _mieru_product(node: MieruNode, *, yaml_block: bool) -> str:
-    """The ``mierus://`` share link or Mihomo block of one external mieru node."""
-    port = node.port_range if node.port_range is not None else node.port
-    if port is None or port == "":
-        raise ConfigError(f"mieru 节点 {node.name} 缺少端口")
-    if not yaml_block:
-        query = [
-            ("mtu", str(node.mtu)),
-            ("multiplexing", node.multiplexing),
-            ("port", str(port)),
-            ("profile", "default"),
-            ("protocol", node.transport),
-        ]
-        if node.traffic_pattern is not None:
-            query.append(("traffic-pattern", node.traffic_pattern))
-        pairs = "&".join(f"{key}={uri_component(value)}" for key, value in query)
-        return (
-            f"mierus://{uri_component(node.username)}:{uri_component(node.password.reveal())}"
-            f"@{node.host}?{pairs}#{uri_component(node.name)}"
-        )
-    lines = [
-        f"  - name: {json_scalar(node.name)}",
-        "    type: mieru",
-        f"    server: {json_scalar(node.host)}",
-    ]
-    if node.port_range is not None:
-        lines.append(f"    port-range: {json_scalar(node.port_range)}")
-    else:
-        lines.append(f"    port: {node.port}")
-    lines += [
-        f"    transport: {node.transport}",
-        f"    udp: {yaml_bool(node.udp)}",
-        f"    username: {json_scalar(node.username)}",
-        f"    password: {json_scalar(node.password.reveal())}",
-        f"    multiplexing: {node.multiplexing}",
-    ]
-    if node.traffic_pattern is not None:
-        lines.append(f"    traffic-pattern: {json_scalar(node.traffic_pattern)}")
-    lines.append("    ip-version: ipv4")
-    return "\n".join(lines)
 
 
 def _reality_product(node: VlessRealityNode, *, yaml_block: bool) -> str:

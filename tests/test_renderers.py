@@ -12,7 +12,6 @@ import pytest
 from easy_x.domain.constants import PRIVATE_IPV4_CIDRS, STATE_SCHEMA_VERSION
 from easy_x.domain.errors import ConfigError, ValidationError
 from easy_x.domain.models import (
-    MieruNode,
     SecretStr,
     State,
     SubscriptionConfig,
@@ -47,7 +46,6 @@ _PBK = "Uu2h2Xy0p8rZ1sK9z4mQ3nB7vC6xL5kA4jH3gF2dS1q"
 _OWNER_TOKEN = "owner-token-1234"
 _TOKEN_ALICE = "token-alice-1"
 _TOKEN_BOB = "zbiqp-wmzrt-6"
-_MIERU_PASSWORD = "mieru-pass-123"
 _ORIGIN_SECRET = "origin-secret-1234"
 _REALITY_PRIVATE_KEY = "reality-private-key-1"
 
@@ -83,14 +81,6 @@ def _subscription() -> SubscriptionConfig:
                 uuid=_UUID,
                 sni="x.example.com",
                 path="/xhttp",
-            ),
-            MieruNode(
-                name="mieru-ext",
-                host="m.example.com",
-                username="user1",
-                password=SecretStr(_MIERU_PASSWORD),
-                port=8964,
-                optional=True,
             ),
             VlessRealityNode(
                 name="legacy-ext",
@@ -470,14 +460,8 @@ def test_subscription_base64_order_and_external_contract() -> None:
     assert "packetEncoding=xudp" not in uris[4]
 
     all_uris = base64.b64decode(bundle.files["base64-all.txt"]).decode("utf-8").splitlines()
-    assert len(all_uris) == 7
-    assert all_uris[4].startswith("mierus://user1:")
-    assert "mtu=1400" in all_uris[4]
-    assert "multiplexing=MULTIPLEXING_LOW" in all_uris[4]
-    assert "port=8964" in all_uris[4]
-    assert "profile=default&protocol=TCP" in all_uris[4]
-    assert "#mieru-ext" in all_uris[4]
-    assert "#opt-reality-ext" in all_uris[6]
+    assert len(all_uris) == 6
+    assert "#opt-reality-ext" in all_uris[5]
 
 
 def test_subscription_mihomo_external_nodes() -> None:
@@ -492,13 +476,8 @@ def test_subscription_mihomo_external_nodes() -> None:
     assert '        - "reality-ext"' in mihomo
     assert "      support-x25519mlkem768: true" in mihomo
     assert "    network: xhttp" in mihomo
-    assert "    type: mieru" not in mihomo
     assert '  - name: "opt-reality-ext"' not in mihomo
     all_mihomo = bundle.files["mihomo-all.yaml"].decode("utf-8")
-    assert "    type: mieru" in all_mihomo
-    assert "    port: 8964" in all_mihomo
-    assert "    multiplexing: MULTIPLEXING_LOW" in all_mihomo
-    assert "    password: " in all_mihomo
     assert '  - name: "opt-reality-ext"' in all_mihomo
 
 

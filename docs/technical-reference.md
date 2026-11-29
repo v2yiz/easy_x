@@ -39,7 +39,7 @@
 - **SSRF 与保留网段阻断**：所有服务端配置均从 `domain/constants.py` 单源读取 12 条 `PRIVATE_IPV4_CIDRS`（含回环、私网、CGNAT `100.64.0.0/10`、链路本地 `169.254.0.0/16`、多播与保留段，以及已弃用 6to4 中继任播段 `192.88.99.0/24`；不含 RFC 5737 测试网段）并强制定向路由阻断（外加 `::/0` 封禁全部 IPv6 出口），同时对外部聚合节点（`nodes`）强制执行相同 CIDR 与域内节点名冲突校验。
 - **密钥与状态隔离**：
   - 内存密钥统一包装为 `SecretStr`，`__str__` / `__repr__` / `__format__` 恒返回掩码；
-  - `State.to_json_dict(include_secrets=False)` 用于 `easy_x status` 输出，脱敏所有顶层密钥、`allowedTokens` 与 `MieruNode.password`；
+  - `State.to_json_dict(include_secrets=False)` 用于 `easy_x status` 输出，脱敏所有顶层密钥与 `allowedTokens`；
   - `install-identity.json` 严格不含 `reality_private_key` 等运行密钥；
   - 所有命令行均禁止通过参数传入密钥，仅接受环境变量或隐藏交互输入（`getpass`）。
 - **核心下载与校验**：Caddy 固定 `2.11.9` 与内置 SHA-512；Xray Core 取官方 `latest` Release，解压前用随同 Release 发布的 `.dgst` 校验 SHA-256，写入后执行 `xray version` 自检。摘要与二进制同源（GitHub Release），因此该链路只提供传输完整性与版本自检，**不构成对上游发布链被攻破的防护**。

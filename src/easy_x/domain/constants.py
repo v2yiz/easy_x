@@ -47,10 +47,6 @@ UUID_RE = re.compile(r"^[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\Z")
 VLESS_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]\Z")
 REALITY_SHORT_ID_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}){1,8}\Z")
 SUB_DOWNLOAD_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
-MIERU_USERNAME_RE = re.compile(r"^[A-Za-z0-9._~-]{1,64}\Z")
-MIERU_PASSWORD_RE = re.compile(r"^[A-Za-z0-9._~-]{8,64}\Z")
-MIERU_PORT_RANGE_RE = re.compile(r"^([0-9]+)-([0-9]+)\Z")
-BASE64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}\Z")
 REALITY_PUBLIC_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}=?\Z")
 
 XRAY_RELEASE_BASE = "https://github.com/XTLS/Xray-core/releases/download"

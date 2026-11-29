@@ -27,10 +27,10 @@ from easy_x.domain.constants import (
 from easy_x.domain.errors import CloudApiError, ExternalCommandError
 from easy_x.domain.models import (
     InstallProgress,
-    MieruNode,
     SecretStr,
     State,
     SubscriptionConfig,
+    VlessXhttpNode,
 )
 from easy_x.domain.topology import ProtocolId
 from easy_x.paths import PathLayout
@@ -50,7 +50,6 @@ _TEMPLATES = _REPO_ROOT / "templates"
 _CF_TOKEN = "cf-token-abcdefghijklmnopqrst"
 _OWNER_TOKEN = "owner-token-1234"
 _ALICE_TOKEN = "alice-token-1234"
-_MIERU_PASSWORD = "mieru-pass-9137"
 _AWS_KEY = "AKIAVAPNELVJJ9335XY"
 _AWS_SECRET = "aws-secret-value-do-not-persist"
 _REALITY_PRIVATE_KEY = "A" * 43
@@ -647,12 +646,12 @@ def _subscription_config() -> SubscriptionConfig:
     return SubscriptionConfig(
         allowed_tokens={"alice": SecretStr(_ALICE_TOKEN), "owner": SecretStr(_OWNER_TOKEN)},
         nodes=(
-            MieruNode(
+            VlessXhttpNode(
                 name="extra",
                 host="extra.example.com",
-                username="mieru-user",
-                password=SecretStr(_MIERU_PASSWORD),
-                port=9000,
+                uuid=_VLESS_UUID,
+                sni="extra.example.com",
+                path="/xhttp",
             ),
         ),
     )
@@ -963,7 +962,6 @@ def test_status_json_masks_every_persisted_secret(tmp_path: Path) -> None:
         _ALICE_TOKEN,
         _REALITY_PRIVATE_KEY,
         _ORIGIN_SECRET,
-        _MIERU_PASSWORD,
     ):
         assert secret not in out
     payload = json.loads(out)
@@ -975,7 +973,7 @@ def test_status_json_masks_every_persisted_secret(tmp_path: Path) -> None:
         "alice": "***",
         "owner": "***",
     }
-    assert masked["subscription_config"]["nodes"][0]["password"] == "***"
+    assert masked["subscription_config"]["nodes"][0]["name"] == "extra"
 
 
 def test_show_masks_subscription_tokens_until_revealed(tmp_path: Path) -> None:
@@ -1125,6 +1123,18 @@ def test_edit_sub_rejects_a_local_node_name_collision(tmp_path: Path) -> None:
     code, _, err = _run(["edit-sub", "--config-file", str(config)], host=host)
     assert code == 2
     assert "local node" in err
+
+
+def test_edit_sub_accepts_the_shipped_aggregation_template(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    _seed_camouflage(host)
+    code, out, err = _run(
+        ["edit-sub", "--config-file", str(_TEMPLATES / "aggregation.example.json"), "--json"],
+        host=host,
+    )
+    assert code == 0, err
+    assert json.loads(out)["external_nodes"] == ["另一台 Reality 节点", "另一台 XHTTP 节点"]
 
 
 def test_renew_cert_renews_the_single_mode_one_lineage(tmp_path: Path) -> None:

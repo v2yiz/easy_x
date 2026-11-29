@@ -28,17 +28,6 @@
       "path": "/xhttp-0123456789abcdef",
       "mode": "stream-up",
       "fp": "chrome"
-    },
-    {
-      "type": "mieru",
-      "name": "备用 Mieru 节点",
-      "host": "mieru.example.com",
-      "portRange": "50000-50512",
-      "username": "replace-user",
-      "password": "replace-with-a-long-password",
-      "transport": "TCP",
-      "multiplexing": "MULTIPLEXING_LOW",
-      "optional": true
     }
   ]
 }

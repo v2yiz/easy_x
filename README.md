@@ -9,7 +9,7 @@
 ## 📚 详细文档
 
 - [前置准备手册](docs/preparation-guide.md)：Cloudflare API Token、AWS 访问密钥准备与域名规划
-- [客户端使用指南](docs/client-guide.md)：主流客户端（Mihomo / sing-box / Shadowrocket）配置导入与分流排障
+- [客户端使用指南](docs/client-guide.md)：主流客户端（Mihomo / Shadowrocket）配置导入与分流排障
 - [运维与排障指南](docs/operations-guide.md)：日常维护、配置同步、证书轮换、流量保护与卸载
 - [系统架构与技术参考](docs/technical-reference.md)：四层架构设计、双模式拓扑、安全边界与底层实现原理
 
@@ -102,7 +102,6 @@ sudo easy_x show --reveal-tokens
 
 - **Mihomo 内核客户端（全模式，推荐）**：**FlClash**（优先推荐）、**Clash Verge Rev**、**Clash Mi**（iOS 需外区 Apple ID）、**Clash Meta for Android**、**Bettbox**、**Stash** 等（内核建议 ≥ 1.19.9）。自动下发含分流规则的 Mihomo YAML 配置（iOS 自动适配低内存配置）。
 - **通用客户端（全模式）**：**Shadowrocket（小火箭，iOS 需外区 Apple ID）**、**v2rayN / v2rayNG** 等（默认下发通用 Base64 节点列表）。
-- **sing-box 官方客户端（全模式）**：**SFA / SFI / SFM / SFT / SFW / SFL**（内核需 ≥ 1.14.0，可直接导入 Base64 订阅）。
 - **订阅自动识别与手动参数**：按客户端 `User-Agent` 自动分发 Base64 或 Mihomo 格式；也可追加 `&flag=clash|base64` 强制指定格式，或追加 `&node=all` 附带外部聚合节点。
 - 下载链接、各系统安装与分流排障详见 [客户端使用指南](docs/client-guide.md)。
 

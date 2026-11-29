@@ -43,11 +43,6 @@ def as_sequence(value: object, *, label: str) -> Sequence[object]:
     raise ConfigError(f"{label} 必须是数组")
 
 
-def yaml_bool(value: bool) -> str:
-    """Render a JSON-style boolean literal for a Mihomo scalar."""
-    return "true" if value else "false"
-
-
 def render_vless_uri(
     *, uuid: str, host: str, port: int, name: str, query: Sequence[tuple[str, str]]
 ) -> str:
@@ -78,7 +73,7 @@ def render_vless_mihomo_yaml(
         f"    uuid: {json_scalar(uuid)}",
         f"    network: {network}",
         "    tls: true",
-        f"    udp: {yaml_bool(udp)}",
+        f"    udp: {'true' if udp else 'false'}",
         "    skip-cert-verify: false",
     ]
     if flow is not None:
