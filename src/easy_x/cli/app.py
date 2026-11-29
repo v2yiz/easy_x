@@ -44,7 +44,7 @@ from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.host_init import require_initialized
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.1.1"
+DEFAULT_VERSION = "0.2.0"
 _TOKEN_QUERY_RE = re.compile(r"(token=)[^&\s]+")
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
