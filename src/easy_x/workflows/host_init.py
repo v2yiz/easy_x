@@ -106,17 +106,9 @@ def run_init(
             and tcp_acceleration != marker.tcp_acceleration
         ):
             raise UserInputError("初始化标记已固定 TCP 加速模式，不支持通过 init 切换")
-        state_broken = False
-        try:
-            state = store.load_state() if store.state_exists() else None
-        except StateError:
-            state, state_broken = None, True
         configured = tcp_acceleration or (None if marker is None else marker.tcp_acceleration)
-        if configured is None and state is not None:
-            configured = state.tcp_acceleration  # type: ignore[assignment]
         if configured is None and (
             marker_broken
-            or state_broken
             or store.load_progress() is not None
             or container.fs.exists(paths.ufw_snapshot_file)
         ):
@@ -124,11 +116,6 @@ def run_init(
             raise UserInputError(_UNKNOWN_MODE_ERROR)
         mode: TcpAcceleration = configured if configured is not None else "skyline"
         validate_tcp_acceleration(mode)
-        if state is not None and marker is None and mode != state.tcp_acceleration:
-            raise StateError(
-                "初始化模式与 state.json 不一致；请核对 0.1.1 主机原配置，"
-                "不支持借 init 切换加速模式"
-            )
         if ssh_port is not None and (isinstance(ssh_port, bool) or not 1 <= ssh_port <= 65535):
             raise UserInputError("ssh_port 必须是 1..65535 的整数")
         effective_port = (
@@ -142,7 +129,7 @@ def run_init(
                     "（期望端口取自初始化标记）"
                 )
             raise UserInputError(
-                f"检测到 {drop_in}；请显式传入 --ssh-port <当前端口> 以认领或修复"
+                f"检测到 {drop_in}；请显式传入 --ssh-port <当前端口> 以修复"
             )
         if ssh_port is not None and ssh_port not in current_ssh_ports(container):
             container.host_init.assert_ssh_port_changeable()

@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 import platform
-import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
@@ -44,7 +43,6 @@ from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
 DEFAULT_VERSION = "0.2.1"
-_TOKEN_QUERY_RE = re.compile(r"(token=)[^&\s]+")
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -332,10 +330,7 @@ def _cmd_show(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
     info = lifecycle.get_show_info(container)
-    urls = {
-        username: url if args.reveal_tokens else _TOKEN_QUERY_RE.sub(r"\1***", url)
-        for username, url in info.subscription_urls.items()
-    }
+    urls = info.subscription_urls
     if args.json:
         _write_json(
             out,
@@ -719,8 +714,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     _add_json(sub.add_parser("status", help="查看部署状态"))
 
-    show_parser = _add_json(sub.add_parser("show", aliases=["subscription"], help="订阅与节点链接"))
-    show_parser.add_argument("--reveal-tokens", action="store_true")
+    _add_json(sub.add_parser("show", aliases=["subscription"], help="订阅与节点链接"))
 
     apply_parser = _add_json(sub.add_parser("apply", help="重建本地配置并验证"))
     apply_mode = apply_parser.add_mutually_exclusive_group()

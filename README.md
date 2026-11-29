@@ -63,7 +63,7 @@ sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/m
 ## 客户端导入
 
 ```bash
-sudo easy_x show --reveal-tokens
+sudo easy_x show
 ```
 
 复制输出的订阅链接导入客户端即可：推荐 **FlClash / Clash Verge Rev / Clash Mi**（Mihomo ≥ 1.19.9），也支持 **Shadowrocket / v2rayN** 等通用客户端。详情见 [客户端使用指南](docs/client-guide.md)。
@@ -77,7 +77,7 @@ sudo easy_x show --reveal-tokens
 | 命令 | 说明 |
 | :--- | :--- |
 | `easy_x status` | 查看服务状态、本月 CDN 流量与脱敏配置 |
-| `easy_x show` | 查看订阅链接与节点 URI（加 `--reveal-tokens` 显示明文） |
+| `easy_x show` | 查看订阅链接与节点 URI |
 | `easy_x apply` | 仅在本地重建代理与订阅配置 |
 | `easy_x apply-cloud` | 同步收敛 DNS、CloudFront 与 Transform Rule |
 | `easy_x renew-cert` | 续期 TLS 证书并重载 Caddy |

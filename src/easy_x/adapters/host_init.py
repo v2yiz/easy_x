@@ -150,8 +150,7 @@ class HostInitializer:
         ) else None
         if marker.ssh_port is None and drop_in is not None:
             raise ConfigError(
-                f"服务器初始化校验失败：检测到未登记的 SSH 端口配置 {self._sshd_dropin_file}；"
-                "请执行 sudo easy_x init --force --ssh-port <当前端口> 认领"
+                f"服务器初始化校验失败：检测到未登记的 SSH 端口配置 {self._sshd_dropin_file}"
             )
         drop_in_ports = {
             int(entry) for entry in _PORT_LINE_RE.findall(drop_in or "")

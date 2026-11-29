@@ -1029,19 +1029,15 @@ def test_status_json_masks_every_persisted_secret(tmp_path: Path) -> None:
     assert {node["uuid"] for node in masked["subscription_config"]["nodes"]} == {"***"}
 
 
-def test_show_masks_subscription_tokens_until_revealed(tmp_path: Path) -> None:
+def test_show_outputs_usable_subscription_urls_directly(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_mode1_state())
     code, out, err = _run(["show", "--json"], host=host)
     assert code == 0, err
     urls = json.loads(out)["subscription_urls"]
     assert set(urls) == {"alice", "owner"}
-    assert all(url.endswith("?token=***") for url in urls.values())
-    assert _ALICE_TOKEN not in out
-
-    revealed_code, revealed, revealed_err = _run(["show", "--reveal-tokens", "--json"], host=host)
-    assert revealed_code == 0, revealed_err
-    assert _ALICE_TOKEN in revealed
+    assert _ALICE_TOKEN in urls["alice"]
+    assert not any(url.endswith("?token=***") for url in urls.values())
 
 
 def test_show_alias_subscription_dispatches(tmp_path: Path) -> None:

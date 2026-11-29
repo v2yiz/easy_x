@@ -2393,17 +2393,6 @@ def test_install_rejects_an_undecodable_marker_and_force_can_rebuild_it(tmp_path
     }
 
 
-def test_init_requires_an_explicit_mode_when_state_is_corrupt(tmp_path: Path) -> None:
-    host = _Host(tmp_path)
-    host.paths.state_file.parent.mkdir(parents=True, exist_ok=True)
-    host.paths.state_file.write_text("{truncated", encoding="utf-8")
-
-    with pytest.raises(UserInputError, match="未显式指定 TCP 加速模式"):
-        host_init.run_init(host.container)
-
-    assert not host.paths.host_init_marker_file.exists()
-
-
 def test_require_initialized_reports_a_drifted_invariant_with_the_force_hint(
     tmp_path: Path,
 ) -> None:
@@ -2420,28 +2409,15 @@ def test_require_initialized_reports_a_drifted_invariant_with_the_force_hint(
     assert not host.paths.state_file.exists()
 
 
-def test_init_claims_a_host_installed_before_the_marker_existed(tmp_path: Path) -> None:
-    """A 0.1.1 host carries state.json and the ssh drop-in but no initialization marker."""
+def test_install_refuses_to_overwrite_an_installed_node(tmp_path: Path) -> None:
     host = _Host(tmp_path)
-    _install(host, ProtocolId.REALITY_CLOUDFLARE, ssh_port=22222)
-    state = host.state_store.load_state()
-    host.paths.host_init_marker_file.unlink()
+    _install(host, ProtocolId.REALITY_CLOUDFLARE)
+    before = host.paths.state_file.read_bytes()
 
     with pytest.raises(StateError, match="已存在 state.json"):
         install.run_install(host.container, _request(ProtocolId.REALITY_CLOUDFLARE))
-    with pytest.raises(UserInputError, match="以认领或修复"):
-        host_init.run_init(host.container)
 
-    claimed = host_init.run_init(host.container, ssh_port=22222)
-
-    assert claimed.status == "initialized"
-    assert claimed.marker.tcp_acceleration == state.tcp_acceleration
-    assert claimed.marker.ssh_port == 22222
-    assert host_init.require_initialized(host.container) == claimed.marker
-    assert host_init.run_init(host.container, ssh_port=22222).status == "already_initialized"
-    assert host.state_store.load_state().tcp_acceleration == state.tcp_acceleration
-    assert lifecycle.apply_local(host.container).written_files
-    assert 22 in host.runner.ufw_rules and 22222 in host.runner.ufw_rules
+    assert host.paths.state_file.read_bytes() == before
 
 
 def test_init_keeps_every_sshd_port_reachable_and_jails_the_migrated_one(

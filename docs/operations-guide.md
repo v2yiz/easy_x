@@ -46,7 +46,7 @@ sudo easy_x apply-cloud
 | :--- | :--- |
 | `sudo easy_x init [--tcp-acceleration skyline\|bbr\|default] [--ssh-port N]` | **主机初始化（一次性）**：基础 apt 包、Swap、IPv6/TCP 加速、SSH 端口、Fail2ban、UFW 基线与装前快照；成功后写 `/var/lib/easy_x/host-init.json`。重复执行是幂等 no-op（`status=already_initialized`，退出码 `0`） |
 | `sudo easy_x status` | 查看核心与 Caddy 服务状态、本月 CDN 流量、Skyline 状态（`skyline_status`）与脱敏后的 `state.json` |
-| `sudo easy_x show`（别名 `subscription`） | 查看订阅链接（默认脱敏为 `?token=***`，加 `--reveal-tokens` 显示明文）与节点 URI |
+| `sudo easy_x show`（别名 `subscription`） | 查看订阅链接与节点 URI |
 | `sudo easy_x apply` | **纯本机重建**：刷新核心配置、重载服务并发布订阅产物（不请求云端 API） |
 | `sudo easy_x apply-cloud` | **同步云端资源**：收敛 DNS 记录、CloudFront 分发与 Cloudflare Transform Rule |
 | `sudo easy_x edit-sub --config-file <path>` | 从 JSON 文件校验并发布用户 Token、外部聚合节点与 `cdnEdgeAddress` |
@@ -65,12 +65,11 @@ sudo easy_x apply-cloud
 
 主机初始化会在首次 `sudo easy_x install` 时自动完成（也可单独执行 `sudo easy_x init` 预先初始化或修复）：写入基础 apt 包、UFW 装前快照、IPv6/TCP 加速、Swap、SSH 端口迁移、Fail2ban 与 UFW 启用，复核通过后保存 `/var/lib/easy_x/host-init.json`；若主机已存在初始化标记，再次执行 `install` 会校验该标记与运行态不变量（漂移或参数冲突时拒绝）。`uninstall` 与 `cleanup-partial` 只回滚节点侧，初始化产物（Swap、`/etc/sysctl.d/99-easy_x.conf`、Skyline/Zabbly/qdisc、SSH drop-in、Fail2ban jail、UFW 基线与装前快照、全部 apt 包、初始化标记）一律保留，因此卸载后可直接重跑 `install`。
 
-- **从 0.1.1 升级**：更新代码后先执行一次 `sudo easy_x init --tcp-acceleration <state.json 中的 tcp_acceleration>` 认领主机（幂等重放并写标记），再重启或续装；待重启的 Skyline 主机若在认领前重启，开机单元会因缺标记报错，认领后手动执行一次 `sudo easy_x tcp-resume` 即可。
 - **半途初始化边界**：不支持借 `init` 在 `skyline`/`bbr`/`default` 之间切换。半途失败（例如 apt 或 sysctl 中途出错）会留下 UFW 装前快照但没有初始化标记；此时无参重跑 `install` / `init` **不会**默认回落 `skyline`，而是要求显式传 `--tcp-acceleration`。
 
 - **TCP 加速（默认 Skyline Speeder）**：首次 `install` / `init` 默认 `--tcp-acceleration skyline`，安装 Skyline Speeder `v0.5.1` 并将拥塞控制切到 `skyline_cc`，同时把默认出口网卡的根队列替换为 `fq`（可逆队列才会替换，改动前快照保存在 `/var/lib/easy_x/qdisc-backups/`）。
   - **内核低于 6.12**：先按 `/etc/os-release` 的发行版代号配置 Zabbly 6.12+ LTS 内核源（启用 UEFI Secure Boot 的主机会拒绝安装未签名内核），然后写入 `/var/lib/easy_x/kernel-reboot-required` 与 `easy_x-skyline-setup.service`。重启后执行 `sudo easy_x tcp-resume`（该单元也会在开机时自动执行）完成 Skyline 安装；若重启后内核仍低于 6.12，`tcp-resume` 直接报错而不会再次触发内核升级。
-  - **可选模式（仅在首次 `install`、`init` 或认领时给出）**：`--tcp-acceleration bbr` 保持 BBR + `fq`；`--tcp-acceleration default` 或 `--no-bbr` 只做 IPv6 禁用。`--no-bbr` 与显式 `skyline` / `bbr` 互斥，同时传入会以退出码 `2` 拒绝；模式写入标记后不再支持切换。
+  - **可选模式（仅在首次 `install` 或 `init` 时给出）**：`--tcp-acceleration bbr` 保持 BBR + `fq`；`--tcp-acceleration default` 或 `--no-bbr` 只做 IPv6 禁用。`--no-bbr` 与显式 `skyline` / `bbr` 互斥，同时传入会以退出码 `2` 拒绝；模式写入标记后不再支持切换。
   - **单一 sysctl 文件**：无论哪种模式，TCP 与 IPv6 设置都只写入 `/etc/sysctl.d/99-easy_x.conf`，避免多个 `99-*` 文件互相覆盖（`99-easy_x-tcp.conf` 会先于 `99-easy_x.conf` 被 `sysctl --system` 读取）。
 - **低配服务器**：内存小于标准阈值时自动按需在 `/etc/fstab` 配置 Swap，降低升级或证书操作时的内存压力。
 - **SSH 端口迁移**：若首次 `install` 或 `init` 时传入 `--ssh-port <port>`，会写入 `/etc/ssh/sshd_config.d/99-easy_x-port.conf`、通过 `sshd -t` 校验并 `systemctl reload ssh`，同时配置 UFW 与 Fail2ban（`/etc/fail2ban/jail.d/99-easy_x-sshd.conf`）。
@@ -89,7 +88,7 @@ sudo easy_x apply-cloud
 | :--- | :--- |
 | `easy_x-xray.service` | Xray Core 代理核心，配置位于 `/etc/easy_x/xray/config.json` |
 | `easy_x-caddy.service` | Caddy 订阅与回源/伪装站服务，配置位于 `/etc/easy_x/caddy/Caddyfile` |
-| `easy_x-cdn-traffic-guard.timer` | （仅模式 1）开机 15 秒后首次触发，之后每 15 秒触发 `easy_x-cdn-traffic-guard.service` 执行 `cdn-traffic-sync`（从 0.1.1 升级的现有主机需按 §6.1 手工补齐该行，详见 §6.1 注记） |
+| `easy_x-cdn-traffic-guard.timer` | （仅模式 1）开机 15 秒后首次触发，之后每 15 秒触发 `easy_x-cdn-traffic-guard.service` 执行 `cdn-traffic-sync` |
 | `easy_x-reboot.timer` | （可选）按 `--reboot-hour` 配置的每日定时重启任务 |
 
 - **查看日志**：`sudo journalctl -u easy_x-xray -u easy_x-caddy -u easy_x-cdn-traffic-guard -f`。
@@ -135,8 +134,6 @@ sudo easy_x edit-sub --config-file /path/to/sub-config.json
    - 发布阻断态订阅产物，拦截 CDN 路径并返回 `503`（直连 Reality 与伪装站不受影响）。
 4. **月度重置**：次月首日 UTC 零点进入新计费周期，`used_bytes` 归零并自动解除阻断。
 
-> **从 0.1.1 升级的模式 1 主机需手工补齐 timer**：旧版本写入的 `easy_x-cdn-traffic-guard.timer` 只有 `OnUnitActiveSec=15`（裸数字按秒解释），而 service 从未被激活过，按 systemd 语义该 timer 不会排期（计量与熔断静默失效）。`bootstrap.sh` 只更新代码、不重写单元，`install` 对已安装主机一律拒绝，因此升级后请在 `/etc/systemd/system/easy_x-cdn-traffic-guard.timer` 的 `[Timer]` 段补上 `OnBootSec=15s` 与 `AccuracySec=1s`（保留原有的 `OnUnitActiveSec=`、`Unit=` 与 `[Install]` 段），再执行 `systemctl daemon-reload && systemctl restart easy_x-cdn-traffic-guard.timer`；用 `systemctl list-timers easy_x-cdn-traffic-guard.timer` 确认 `NEXT` 不再为空。首次安装的主机无需此步（安装已直接写入上述内容）。
-
 ### 6.2 状态排查
 运行 `sudo easy_x status` 查看 `traffic_usage` 字段（`status --json` 中的 `traffic_usage.enforced` 与同步结果使用同一语义：**当前 `blocked` 目标是否已完整落实**）：
 - 若 `blocked: true, enforced: true`：说明当月配额耗尽（或计数器读失败触发了保护性熔断），CDN 已熔断至次月（可继续使用直连节点）；若确认为瞬时读失败误触发且当月用量未达上限，可执行 `sudo easy_x apply --unblock` 解除本机阻断（已达配额上限时拒绝解除）。
@@ -172,7 +169,7 @@ sudo easy_x purge-cloud --zone example.com --domain node.example.com --yes
 
 ## 8. 直连主动探测日志分析（全模式）
 
-两种模式在安装时都会写入 iptables `INPUT` 限速 `LOG` 规则（前缀 `GFW_CHK: `，`10/min`、`burst 20`，仅记录非回环接口 TCP `443` IPv4 SYN 包）并配置 journald 保留期 `MaxRetentionSec=30day`。规则只在当前内核生效，因此安装时会同时写入 `easy_x-probe-log.service`（oneshot，`After=ufw.service`，执行 `easy_x probe-log-apply`），**重启后自动重新插入规则**；旧版本安装的主机执行一次 `sudo easy_x apply` 即可补装该单元，卸载或回滚时一并移除。
+两种模式在安装时都会写入 iptables `INPUT` 限速 `LOG` 规则（前缀 `GFW_CHK: `，`10/min`、`burst 20`，仅记录非回环接口 TCP `443` IPv4 SYN 包）并配置 journald 保留期 `MaxRetentionSec=30day`。规则只在当前内核生效，因此安装时会同时写入 `easy_x-probe-log.service`（oneshot，`After=ufw.service`，执行 `easy_x probe-log-apply`），**重启后自动重新插入规则**；卸载或回滚时一并移除。
 
 ```bash
 # 默认时间窗（24 hours ago，需 root 读取 journalctl）
@@ -199,11 +196,10 @@ easy_x hellogfw --help
 | :--- | :--- |
 | **SSH 断开后无法重连** | 检查云厂商安全组是否放通 SSH 端口；检查是否因密码多次输错被 Fail2ban 临时封禁。 |
 | **安装中断留下本机残留** | 若尚未生成 `state.json`，运行 `sudo easy_x cleanup-partial --yes` 回滚本机步骤；输出里的云端残留（DNS/CloudFront/ACM/Transform Rule）需另外 `sudo easy_x purge-cloud` 清理。 |
-| **升级前的旧状态文件** | 本版本的 `state.json` 升为 `schema_version=2`，旧文件会被直接拒绝并报 `StateError`。无自动迁移：请先备份需要保留的外部节点配置，手动删除 `/etc/easy_x/state.json`，并在 Cloudflare 面板删除旧版本创建的 `easy_x-managed` Origin Rule（如有），再重新安装；否则旧规则会把橙云回源固定在已关闭的 `8443`，导致模式 2 返回 522。 |
 | **`uninstall` / `status` / `apply` 报 `invalid state document`** | `state.json` 被新契约拒绝，报错信息带违约字段名，按四类情形修正后重试：<br>① 外部节点 `path` 以 `/` 结尾或含空白/特殊字符：改为 `/xhttp-<随机串>` 这类无尾斜杠路径；<br>② 外部节点 `pbk` 不是合法 Reality 公钥：换成 43 字符 base64url 公钥；<br>③ `cdn_traffic_protection_gb <= 0`：改为正整数（默认 `985`）；<br>④ 节点名与本地节点冲突：重命名外部节点 `name`。`uninstall` 同样会读取 `state.json`，遇到拒绝时须先按提示修正再执行 `apply` / `uninstall`；若确定放弃本机状态文件，可先备份后删除 `/etc/easy_x/state.json`，再用 `sudo easy_x purge-cloud` 清理云端。 |
 | **命令报错 command not found** | 重新执行一次 `bootstrap.sh` 即可重建 `/usr/local/bin/easy_x` 启动脚本。 |
 | **CloudFront 返回 502** | 检查云安全组是否放行回源 `443`；运行 `sudo easy_x renew-cert` 检查源站证书是否有效。 |
 | **CloudFront 返回 503** | 触发了 985 GiB 流量熔断保护。运行 `sudo easy_x status` 确认配额，可手动切到直连节点。 |
 | **Reality 直连失败或静默回落伪装站** | 服务端开启了 2 分钟时间窗校验，客户端与服务端时钟偏差超过 2 分钟会回落伪装站。运行 `timedatectl status` 核对 VPS NTP 同步，并开启客户端设备自动校时。 |
-| **订阅下载返回 403 / 404** | 403 为 Token 错误；404 为路径错误（仅支持 `/subscribe` 与 `/sub`）。运行 `sudo easy_x show --reveal-tokens` 核对链接。 |
+| **订阅下载返回 403 / 404** | 403 为 Token 错误；404 为路径错误（仅支持 `/subscribe` 与 `/sub`）。运行 `sudo easy_x show` 核对链接。 |
 | **订阅可下载但节点无法连接** | 1. 核对客户端内核版本与协议支持（Mihomo ≥ 1.19.9）；<br>2. 检查云安全组是否放通公网 `443`（全模式只需 `443`）；<br>3. 模式 2 确认 Cloudflare 面板 SSL/TLS 为 `Full (strict)`，并确认 `easy_x-managed` 请求头 Transform Rule 存在（缺少时回源请求会被伪装站接管）；<br>4. 若启用了 `cdnEdgeAddress`，用 `edit-sub` 临时移除以排除优选域名故障。 |

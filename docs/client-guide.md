@@ -1,6 +1,6 @@
 # 客户端使用指南
 
-安装完成后在服务器运行 `sudo easy_x show --reveal-tokens`（或 `sudo easy_x subscription --reveal-tokens`）获取专属订阅链接，直接导入客户端即可使用。订阅链接会自动识别客户端类型并下发对应格式（亦可在链接末尾追加 `&flag=clash|base64` 强制指定）。
+安装完成后在服务器运行 `sudo easy_x show`（或 `sudo easy_x subscription`）获取专属订阅链接，直接导入客户端即可使用。订阅链接会自动识别客户端类型并下发对应格式（亦可在链接末尾追加 `&flag=clash|base64` 强制指定）。
 
 > **订阅固定输出 6 份产物**：`base64.txt` / `base64-all.txt` / `mihomo.yaml` / `mihomo-all.yaml` / `mihomo-ios.yaml` / `mihomo-ios-all.yaml`。客户端可选 Mihomo 系列（YAML）或导入 Base64 节点列表的通用客户端。
 
@@ -24,7 +24,7 @@
 
 ## 2. 导入与使用
 
-1. 复制 `sudo easy_x show --reveal-tokens` 输出的订阅链接，在客户端中新建远程订阅 / 远程配置（Remote Profile）并更新。
+1. 复制 `sudo easy_x show` 输出的订阅链接，在客户端中新建远程订阅 / 远程配置（Remote Profile）并更新。
 2. 日常保持**规则（Rule）模式**即可：大陆及局域网/公共 Wi-Fi 登录页自动直连，境外流量走 `PROXY` 分组。
 3. 两种模式都是双链路（直连 + CDN），`PROXY` 分组内同时包含直连节点与 CDN 节点，日常可按网络情况手动切换（无自动测速切流）。模式 1 的 CDN 节点是 **VLESS WebSocket**，模式 2 是 **VLESS XHTTP**（Mihomo 侧渲染为 `network: ws` 或 `network: xhttp` + `xhttp-opts`）。
 
