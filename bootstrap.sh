@@ -136,9 +136,16 @@ case "$bin_path" in
   *..*) die "--bin-path 不能包含 .." 2 ;;
 esac
 
-if [ -d "$install_dir" ] && [ -n "$(ls -A "$install_dir" 2>/dev/null)" ] \
-  && [ ! -d "$install_dir/.git" ]; then
-  die "$install_dir 非空且不是 git 仓库，请先手工清理" 2
+if [ -d "$install_dir" ] && [ -n "$(ls -A "$install_dir" 2>/dev/null)" ]; then
+  if [ ! -d "$install_dir/.git" ]; then
+    die "$install_dir 非空且不是 git 仓库，请先手工清理" 2
+  fi
+  # 指向既有 checkout 时不能直接换掉：未提交改动会随备份一起被删。
+  existing_origin="$(git -C "$install_dir" config --get remote.origin.url 2>/dev/null || true)"
+  [ "$existing_origin" = "$repo_url" ] \
+    || die "$install_dir 来自 ${existing_origin:-未知仓库}，与 $repo_url 不一致，拒绝覆盖" 2
+  [ -z "$(git -C "$install_dir" status --porcelain 2>/dev/null)" ] \
+    || die "$install_dir 有未提交改动，拒绝覆盖；请先提交或改用 --install-dir" 2
 fi
 
 parent_dir="$(dirname "$install_dir")"
@@ -158,7 +165,6 @@ if [ -e "$install_dir" ]; then
     die "更新 $install_dir 失败，已恢复原目录" 1
   fi
   stage_dir=""
-  rm -rf "$backup_dir"
 else
   mv "$stage_dir" "$install_dir"
   stage_dir=""
@@ -182,8 +188,18 @@ printf '%s\n' \
   "$launcher_bin_path" \
   'exec python3 -m easy_x "$@"' > "$temporary_bin"
 chmod 0755 "$temporary_bin"
-mv -f "$temporary_bin" "$bin_path"
+if ! mv -f "$temporary_bin" "$bin_path"; then
+  # 启动器没写成时把原安装目录换回去，不留下半更新状态。
+  if [ -d "$backup_dir" ]; then
+    rm -rf "$install_dir"
+    mv "$backup_dir" "$install_dir"
+  fi
+  die "写入 $bin_path 失败，已恢复原安装目录" 1
+fi
 temporary_bin=""
+if [ -d "$backup_dir" ]; then
+  rm -rf "$backup_dir"
+fi
 
 if [ "${#forward_args[@]}" -gt 0 ]; then
   exec "$bin_path" "${forward_args[@]}"

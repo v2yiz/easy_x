@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -80,6 +81,16 @@ def read_traffic_usage(container: ServiceContainer) -> TrafficUsage | None:
     )
 
 
+def quarantine_traffic_usage(container: ServiceContainer) -> None:
+    """Move an unreadable checkpoint aside so the guard can fail closed and rewrite it."""
+    path = container.paths.traffic_state_file
+    with suppress(OSError):
+        container.fs.write_atomic(
+            path.parent / f"{path.name}.invalid", container.fs.read_bytes(path), mode=0o600
+        )
+    container.fs.remove(path)
+
+
 def save_traffic_usage(container: ServiceContainer, usage: TrafficUsage) -> None:
     """Persist an updated traffic checkpoint inside the active write lock."""
     document = {
@@ -139,8 +150,24 @@ def sync_cdn_traffic(container: ServiceContainer, state: State) -> TrafficGuardO
     with container.lock.acquire(container.paths.runtime_write_lock):
         locked_state = StateStore(container.fs, container.paths).load_state()
         limit_bytes = limit_bytes_for(locked_state)
-        previous = read_traffic_usage(container)
         period = container.clock.now_utc().strftime("%Y-%m")
+        try:
+            previous: TrafficUsage | None = read_traffic_usage(container)
+            corrupt = False
+        except StateError:
+            quarantine_traffic_usage(container)
+            previous, corrupt = None, True
+        if corrupt:
+            # 检查点不可读时不能静默按 0 重新计数：直接落到阻断态。
+            apply_cdn_traffic_state(
+                container,
+                locked_state,
+                replace(_period_usage(period, TrafficCounters(0, 0)), blocked=True),
+                blocked=True,
+            )
+            raise StateError(
+                "cdn-traffic.json 已损坏并备份为 cdn-traffic.json.invalid，已按阻断处理"
+            )
         try:
             container.mangle.ensure_rules()
             counters = container.mangle.read_counters()

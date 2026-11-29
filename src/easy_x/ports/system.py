@@ -37,7 +37,7 @@ class CommandRunner(Protocol):
         timeout: float | None = None,
         env: Mapping[str, str] | None = None,
         input_data: bytes | None = None,
-        clear_env_prefixes: tuple[str, ...] = (),
+        clear_env_prefixes: tuple[str, ...] = ("EASY_X_",),
     ) -> CommandResult: ...
 
 

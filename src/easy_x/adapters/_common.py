@@ -10,19 +10,6 @@ from easy_x.ports.system import CommandResult, CommandRunner, HttpClient
 _TRUNCATED_DETAIL = 200
 
 
-_IPV6_KEYS = (
-    "net.ipv6.conf.all.disable_ipv6",
-    "net.ipv6.conf.default.disable_ipv6",
-    "net.ipv6.conf.lo.disable_ipv6",
-)
-
-
-def restore_ipv6_sysctls(runner: CommandRunner) -> None:
-    """Best-effort re-enable of IPv6 in the running kernel after the drop-in is gone."""
-    for key in _IPV6_KEYS:
-        runner.run(["sysctl", "-w", f"{key}=0"])
-
-
 def run_checked(
     runner: CommandRunner,
     argv: Sequence[str],

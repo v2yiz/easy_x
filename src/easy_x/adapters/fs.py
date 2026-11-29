@@ -28,6 +28,12 @@ class AtomicFileStore:
                 os.fsync(handle.fileno())
             os.chmod(temporary, mode)
             os.replace(temporary, path)
+            # 目录项也要落盘：断电后 rename 可能回退，state/标记会“自杀”。
+            directory_fd = os.open(parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
         except BaseException:
             temporary.unlink(missing_ok=True)
             raise

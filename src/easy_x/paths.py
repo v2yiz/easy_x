@@ -1,4 +1,11 @@
-"""Runtime directory and file layout, overridable for isolated tests."""
+"""Runtime directory and file layout, overridable for isolated tests.
+
+Each field is one absolute root that the application layer injects. Adapters that
+still default to their own absolute paths (host init sysctl/sshd/fstab/fail2ban,
+UFW `/etc/default/ufw`, `journald.conf.d`, certbot lineage dir) only get a virtual
+root when the caller passes an explicit override, so test isolation for those
+files depends on the caller, not on this layout.
+"""
 
 import os
 from dataclasses import dataclass
@@ -7,7 +14,7 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class PathLayout:
-    """Every path easy_x writes or executes, anchored to a single root."""
+    """Every path easy_x writes or executes, anchored to the injected roots."""
 
     etc_dir: Path = Path("/etc/easy_x")
     var_lib_dir: Path = Path("/var/lib/easy_x")

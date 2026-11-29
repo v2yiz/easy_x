@@ -830,6 +830,14 @@ def test_anchored_messages_reject_a_trailing_newline(value: str) -> None:
             validator(value)
 
 
+@pytest.mark.parametrize("value", ["A" * 32, "A" * 42, "A" * 44, "A" * 43 + "=="])
+def test_state_rejects_a_reality_public_key_that_is_not_43_characters(value: str) -> None:
+    payload = _topology_payload("reality-cloudfront")
+    payload["subscription_config"]["nodes"][0]["pbk"] = value
+    with pytest.raises(StateError):
+        State.from_json_dict(payload)
+
+
 @pytest.mark.parametrize(
     ("mutate", "field"),
     [

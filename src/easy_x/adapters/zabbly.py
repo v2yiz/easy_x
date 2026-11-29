@@ -53,6 +53,7 @@ def install_zabbly_kernel(
     sources_file = host_root / _SOURCES_PATH
     env = {"DEBIAN_FRONTEND": "noninteractive"}
     fs.write_atomic(key_file, key, mode=0o644)
+    kernel_installed = False
     try:
         shown = run_checked(
             runner, ["gpg", "--batch", "--show-keys", "--with-colons", str(key_file)]
@@ -92,6 +93,7 @@ def install_zabbly_kernel(
             env=env,
             timeout=1800.0,
         )
+        kernel_installed = True
         boot = host_root / "boot"
         verified = False
         for image in sorted(boot.glob("vmlinuz-*zabbly*")):
@@ -108,9 +110,12 @@ def install_zabbly_kernel(
     except BaseException:
         fs.remove(sources_file)
         fs.remove(keyring_file)
+        if kernel_installed:
+            # 验收失败时取回本次装上的内核包，不留下无法解释的半升级状态。
+            runner.run(["apt-get", "remove", "-y", "linux-zabbly"], env=env)
         runner.run(["apt-get", "update"], env=env, timeout=120.0)
         raise
     finally:
         fs.remove(key_file)
     if all(fs.exists(host_root / entry) for entry in _BOOT_DEPENDENCIES):
-        runner.run(["update-grub"])
+        run_checked(runner, ["update-grub"])

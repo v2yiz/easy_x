@@ -108,6 +108,9 @@ class CertbotAdapter:
             raise ValidationError("certbot domains must contain at least one domain")
         token = validate_cf_token(cf_token)
         credentials_path = self._credentials_dir / f"cf-{name}.ini"
+        # 上次被 SIGKILL 时 finally 不会执行：开始前先收走残留的凭据文件。
+        for stale in sorted(self._credentials_dir.glob("cf-*.ini")):
+            self._fs.remove(stale)
         self._fs.write_atomic(
             credentials_path,
             f"dns_cloudflare_api_token = {token}\n".encode(),

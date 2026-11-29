@@ -3,6 +3,7 @@
 import http.client
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,6 +16,8 @@ from easy_x.domain.validators import validate_ipv4
 from easy_x.ports.system import HttpResponse
 
 _DEFAULT_CONTEXT: ssl.SSLContext | None = None
+_MAX_BODY_BYTES = 64 * 1024 * 1024
+_CHUNK_BYTES = 64 * 1024
 
 
 class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -152,10 +155,28 @@ class UrllibHttpClient:
         )
         try:
             with opener.open(request, timeout=timeout) as response:
+                chunks: list[bytes] = []
+                total = 0
+                deadline = time.monotonic() + timeout
+                while True:
+                    chunk = response.read(_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _MAX_BODY_BYTES:
+                        raise ExternalCommandError(
+                            f"https response from {parsed.hostname} exceeds {_MAX_BODY_BYTES} bytes"
+                        )
+                    if time.monotonic() > deadline:
+                        # socket 级 timeout 拦不住慢速滴流，整体下载时长也要封顶。
+                        raise ExternalCommandError(
+                            f"https request to {parsed.hostname} exceeded {timeout:g} seconds"
+                        )
+                    chunks.append(chunk)
                 return HttpResponse(
                     status=response.status,
                     headers=dict(response.headers.items()),
-                    body=response.read(),
+                    body=b"".join(chunks),
                     final_url=response.geturl(),
                 )
         except urllib.error.HTTPError as exc:
@@ -163,7 +184,7 @@ class UrllibHttpClient:
                 return HttpResponse(
                     status=exc.code,
                     headers=dict(exc.headers.items()) if exc.headers is not None else {},
-                    body=exc.read(),
+                    body=exc.read(_MAX_BODY_BYTES),
                     final_url=exc.geturl(),
                 )
             finally:

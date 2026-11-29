@@ -115,8 +115,12 @@ def run_init(
         if configured is None and state is not None:
             configured = state.tcp_acceleration  # type: ignore[assignment]
         if configured is None and (
-            marker_broken or state_broken or store.load_progress() is not None
+            marker_broken
+            or state_broken
+            or store.load_progress() is not None
+            or container.fs.exists(paths.ufw_snapshot_file)
         ):
+            # 半途失败会留下装前快照但没有标记：没有显式模式时不能静默回落 skyline。
             raise UserInputError(_UNKNOWN_MODE_ERROR)
         mode: TcpAcceleration = configured if configured is not None else "skyline"
         validate_tcp_acceleration(mode)

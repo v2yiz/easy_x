@@ -38,6 +38,7 @@ from easy_x.workflows.traffic_guard import (
     TrafficUsage,
     apply_cdn_traffic_state,
     limit_bytes_for,
+    quarantine_traffic_usage,
     read_traffic_usage,
 )
 
@@ -79,7 +80,12 @@ def apply_local(
         counters_ready = False
         if spec.traffic_guard:
             current_period = container.clock.now_utc().strftime("%Y-%m")
-            usage = read_traffic_usage(container)
+            try:
+                usage = read_traffic_usage(container)
+            except StateError:
+                # 损坏的检查点不能让 --blocked 也跟着不可用，也不能静默解封。
+                quarantine_traffic_usage(container)
+                usage = TrafficUsage(1, current_period, 0, 0, 0, True, False)
             limit = limit_bytes_for(state)
             exhausted = (
                 usage is not None

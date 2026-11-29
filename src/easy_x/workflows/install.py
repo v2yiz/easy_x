@@ -247,6 +247,17 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
         subscription_domain=subscription_domain,
         cf_origin_domain=cf_origin_domain,
     )
+    for label, managed_domain in (
+        ("节点域名", cf_node_domain),
+        ("直连域名", direct_domain),
+        ("订阅域名", subscription_domain),
+        ("回源域名", cf_origin_domain),
+    ):
+        if managed_domain is not None and managed_domain == request.cf_zone:
+            # 卸载按后缀作用域清理记录：顶点域名会把整个 Zone 都算进作用域。
+            raise ValidationError(
+                f"{label}不能是 Zone 顶点 {request.cf_zone}；请改用该 Zone 的一级子域名"
+            )
     with container.lock.acquire(paths.runtime_write_lock):
         store = StateStore(container.fs, paths)
         if store.state_exists():
@@ -318,9 +329,9 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
         ]
         if spec.cdn_provider == "cloudfront":
             packages.append("awscli")
-        container.host_init.install_apt_packages(tuple(packages))
         local_warnings: list[str] = []
         try:
+            container.host_init.install_apt_packages(tuple(packages))
             # --- cloud provisioning ------------------------------------------------
             progress = journal.record_stage(progress, "cloud")
             token = request.cf_token
@@ -682,15 +693,25 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
                 verify_public_deployment(container, state)
             store.save_cf_token(request.cf_token)
             store.save_state(state)
-            store.remove_progress()
-            store.remove_identity()
         except BaseException as exc:
             latest = store.load_progress()
             report = journal.rollback_local(latest if latest is not None else progress)
-            if report.retained_cloud_inventory and isinstance(exc, EasyXError):
-                retained = ", ".join(report.retained_cloud_inventory)
-                raise type(exc)(f"{exc}；已保留云端资源：{retained}") from exc
+            details = [
+                *(f"步骤 {step} 未清理：{msg}" for step, msg in report.non_critical_errors),
+                *(f"已保留云端资源：{item}" for item in report.retained_cloud_inventory),
+            ]
+            if not details:
+                raise
+            suffix = "；".join(details)
+            if isinstance(exc, EasyXError):
+                raise type(exc)(f"{exc}；{suffix}") from exc
+            if isinstance(exc, KeyboardInterrupt):
+                # Ctrl-C 也要能看到云端残留，退出码仍由 CLI 保 130。
+                raise KeyboardInterrupt(suffix) from exc
             raise
+        # 收尾删除在事务区外：删失败不能回滚一次已成功的安装。
+        store.remove_progress()
+        store.remove_identity()
     return InstallResult(
         state=state,
         subscription=subscription,

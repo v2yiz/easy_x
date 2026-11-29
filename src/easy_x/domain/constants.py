@@ -11,6 +11,7 @@ TCP_ACCELERATION_MODES = ("skyline", "bbr", "default")
 ORIGIN_KEY_HEADER = "X-Easy-X-Origin-Key"
 CF_MANAGED_COMMENT = "easy_x-managed"
 CF_MANAGED_TAG_VALUE = "true"
+CF_OWNED_COMMENT_PREFIX = "easy_x"
 
 CERTBOT_LINEAGE_DIRECT = "easy_x"
 CERTBOT_LINEAGE_CDN = "easy_x-cdn"
@@ -48,7 +49,7 @@ UUID_RE = re.compile(r"^[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\Z")
 VLESS_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-]\Z")
 REALITY_SHORT_ID_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}){1,8}\Z")
 SUB_DOWNLOAD_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
-REALITY_PUBLIC_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}=?\Z")
+REALITY_PUBLIC_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{43}=?\Z")
 
 XRAY_RELEASE_BASE = "https://github.com/XTLS/Xray-core/releases/download"
 XRAY_LATEST_RELEASE_URL = "https://github.com/XTLS/Xray-core/releases/latest"

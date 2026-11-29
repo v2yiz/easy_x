@@ -395,20 +395,11 @@ class _Cloudflare:
         zone_id: str,
         *,
         record: DnsRecord,
-        expected_name: str,
-        expected_type: str,
-        expected_content: str,
         expected_comment_prefix: str = "easy_x",
     ) -> bool:
         if "delete_owned" in self.failures:
             raise CloudApiError("injected dns failure")
-        owned = (
-            record.name == expected_name
-            and record.record_type == expected_type
-            and record.content == expected_content
-            and record.comment.startswith(expected_comment_prefix)
-        )
-        if not owned:
+        if not record.comment.startswith(expected_comment_prefix):
             return False
         self.delete_dns_record(token, zone_id, record.id)
         return True
@@ -422,6 +413,11 @@ class _Cloudflare:
         self, token: SecretStr, zone_id: str, scope: Sequence[str]
     ) -> tuple[str, ...]:
         self.calls.append("delete_transform_rules")
+        if "transform_rules" in self.failures:
+            raise CloudApiError(
+                "cloudflare GET /zones/zone-1/rulesets returned http 403: 10000: "
+                "Authentication error"
+            )
         return ()
 
     def ensure_transform_rule_header(
@@ -1370,9 +1366,9 @@ def test_cleanup_partial_reports_non_critical_failures(tmp_path: Path) -> None:
     host.state_store.save_progress(_progress(ProtocolId.REALITY_CLOUDFRONT, ("core_services",)))
     host.runner.fail_matches.append("systemctl show -p LoadState")
     report = uninstall.run_cleanup_partial(host.container)
-    assert report.reverted_steps == ()
-    assert [step for step, _ in report.non_critical_errors] == ["core_services"]
-    assert host.paths.caddy_bin.exists()
+    assert report.reverted_steps == ("core_services",)
+    assert {step for step, _ in report.non_critical_errors} == {"core_services"}
+    assert not host.paths.caddy_bin.exists()
 
 
 def test_apply_cloud_converges_dns_and_edge_rules(tmp_path: Path) -> None:
@@ -2498,3 +2494,131 @@ def test_require_initialized_accepts_a_lower_case_sshd_port_keyword(tmp_path: Pa
     drop_in.write_text("port 22222\n", encoding="utf-8")
 
     assert host_init.require_initialized(host.container).ssh_port == 22222
+
+
+def test_cdn_traffic_sync_quarantines_a_corrupt_checkpoint_and_blocks(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.paths.traffic_state_file.write_text("{truncated", encoding="utf-8")
+
+    with pytest.raises(StateError, match="已按阻断处理"):
+        traffic_guard.sync_cdn_traffic(host.container, host.state_store.load_state())
+
+    quarantined = host.paths.traffic_state_file.with_name("cdn-traffic.json.invalid")
+    assert quarantined.read_text(encoding="utf-8") == "{truncated"
+    usage = traffic_guard.read_traffic_usage(host.container)
+    assert usage is not None and usage.blocked and usage.enforced
+    xray = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
+    assert [inbound["tag"] for inbound in xray["inbounds"]] == ["vless-reality-in"]
+
+
+def test_apply_local_blocked_still_works_with_a_corrupt_checkpoint(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.paths.traffic_state_file.write_text("{truncated", encoding="utf-8")
+
+    lifecycle.apply_local(host.container, blocked=True)
+
+    usage = traffic_guard.read_traffic_usage(host.container)
+    assert usage is not None and usage.blocked and usage.enforced
+    assert host.paths.traffic_state_file.with_name("cdn-traffic.json.invalid").exists()
+
+
+def test_apply_local_without_flags_fails_closed_on_a_corrupt_checkpoint(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.paths.traffic_state_file.write_text("{truncated", encoding="utf-8")
+
+    lifecycle.apply_local(host.container)
+
+    usage = traffic_guard.read_traffic_usage(host.container)
+    assert usage is not None and usage.blocked
+    xray = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
+    assert [inbound["tag"] for inbound in xray["inbounds"]] == ["vless-reality-in"]
+
+
+def test_purge_cloud_skips_transform_rules_when_the_token_lacks_permission(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.state_store.remove_state()
+    host.cloudflare.failures.add("transform_rules")
+
+    report = cloud_purge.run_purge_cloud(
+        host.container, zone_name="example.com", cf_token=SecretStr(_CF_TOKEN)
+    )
+
+    assert report.errors == ()
+    assert any("Transform Rules" in entry for entry in report.skipped)
+
+
+def test_uninstall_keeps_the_cdn_traffic_checkpoint(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.paths.traffic_state_file.write_text(
+        '{"schema_version":1,"period":"2026-05","used_bytes":123,'
+        '"last_uplink":0,"last_downlink":0,"blocked":false,"enforced":true}\n',
+        encoding="utf-8",
+    )
+
+    uninstall.run_uninstall(
+        host.container,
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+
+    assert host.paths.traffic_state_file.exists()
+
+
+def test_install_refuses_a_zone_apex_node_domain(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    with pytest.raises(ValidationError, match="Zone 顶点"):
+        install.run_install(
+            host.container,
+            _request(ProtocolId.REALITY_CLOUDFLARE, cf_node_domain="example.com"),
+        )
+
+
+def test_install_refuses_a_zone_apex_direct_domain(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    with pytest.raises(ValidationError, match="Zone 顶点"):
+        install.run_install(
+            host.container,
+            _request(ProtocolId.REALITY_CLOUDFRONT, direct_domain="example.com"),
+        )
+
+
+def test_init_requires_an_explicit_mode_after_a_half_finished_run(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.paths.ufw_snapshot_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.ufw_snapshot_file.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(UserInputError, match="未显式指定 TCP 加速模式"):
+        host_init.run_init(host.container)
+
+    assert not host.paths.host_init_marker_file.exists()
+
+
+def test_apply_local_fails_acceptance_when_the_certificate_lineage_is_gone(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.certbot.lineages.clear()
+
+    with pytest.raises(VerificationError, match="origin_tls_fingerprint"):
+        lifecycle.apply_local(host.container)
+
+
+def test_apply_cloud_reports_an_unreadable_cf_token_file(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    (host.paths.etc_dir / "cloudflare.token").write_bytes(b"\xff\xfe\x00")
+
+    with pytest.raises(ConfigError, match="Token 文件无法读取"):
+        lifecycle.apply_cloud(host.container)

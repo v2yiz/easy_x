@@ -18,7 +18,7 @@ from easy_x.adapters.cloudflare import (
     cloudflare_rule_ref,
 )
 from easy_x.adapters.fs import AtomicFileStore
-from easy_x.domain.constants import CF_MANAGED_COMMENT, ORIGIN_KEY_HEADER
+from easy_x.domain.constants import CF_MANAGED_COMMENT, CF_MANAGED_TAG_VALUE, ORIGIN_KEY_HEADER
 from easy_x.domain.errors import CloudApiError, ValidationError
 from easy_x.domain.models import SecretStr
 from easy_x.ports.cloud import DnsRecord
@@ -466,36 +466,30 @@ def test_cloudflare_delete_owned_dns_record_deletes_a_fully_owned_record() -> No
         _CF_TOKEN,
         "zone-1",
         record=_owned_record(),
-        expected_name="CDN.example.com",
-        expected_type="a",
-        expected_content="203.0.113.5",
     )
     assert deleted is True
     assert http.methods() == ["DELETE"]
 
 
-@pytest.mark.parametrize(
-    ("record", "expected_content"),
-    [
-        (replace(_owned_record(), name="other.example.com"), "203.0.113.5"),
-        (replace(_owned_record(), record_type="TXT"), "203.0.113.5"),
-        (replace(_owned_record(), content="198.51.100.9"), "203.0.113.5"),
-        (replace(_owned_record(), comment="user-note"), "203.0.113.5"),
-    ],
-)
-def test_cloudflare_delete_owned_dns_record_skips_records_it_does_not_own(
-    record: DnsRecord, expected_content: str
-) -> None:
-    adapter = CloudflareAdapter(_FakeHttpClient({}))
-    deleted = adapter.delete_owned_dns_record(
-        _CF_TOKEN,
-        "zone-1",
-        record=record,
-        expected_name="cdn.example.com",
-        expected_type="A",
-        expected_content=expected_content,
+def test_cloudflare_delete_owned_dns_record_only_trusts_the_comment_prefix() -> None:
+    http = _FakeHttpClient(
+        {("DELETE", _cf_url("/zones/zone-1/dns_records/record-1")): _cf_success(None)}
     )
-    assert deleted is False
+    adapter = CloudflareAdapter(http)
+    assert (
+        adapter.delete_owned_dns_record(
+            _CF_TOKEN,
+            "zone-1",
+            record=replace(_owned_record(), content="198.51.100.9"),
+        )
+        is True
+    )
+    assert (
+        adapter.delete_owned_dns_record(
+            _CF_TOKEN, "zone-1", record=replace(_owned_record(), comment="user-note")
+        )
+        is False
+    )
 
 
 def test_cloudflare_ensure_transform_rule_header_creates_ruleset_when_absent() -> None:
@@ -665,6 +659,7 @@ def test_aws_ensure_acm_certificate_reuses_an_existing_certificate() -> None:
                     ]
                 }
             ),
+            _managed_tags(),
             _aws_result(
                 {
                     "Certificate": {
@@ -1470,6 +1465,7 @@ def test_aws_ensure_acm_certificate_follows_pagination_and_prefers_issued() -> N
                     ]
                 }
             ),
+            _managed_tags(),
             _aws_result(
                 {
                     "Certificate": {
@@ -1733,6 +1729,10 @@ def _acm_summary(**overrides: object) -> dict[str, object]:
     return summary
 
 
+def _managed_tags() -> CommandResult:
+    return _aws_result({"Tags": [{"Key": CF_MANAGED_COMMENT, "Value": CF_MANAGED_TAG_VALUE}]})
+
+
 def _pending_describe(**certificate: object) -> CommandResult:
     document: dict[str, object] = {"Status": "PENDING_VALIDATION"}
     document.update(certificate)
@@ -1749,6 +1749,7 @@ def test_aws_ensure_acm_certificate_skips_an_expired_pending_certificate() -> No
                     ]
                 }
             ),
+            _managed_tags(),
             _aws_result({"CertificateArn": _ACM_ARN}),
             _pending_describe(
                 DomainValidationOptions=[
@@ -1768,7 +1769,7 @@ def test_aws_ensure_acm_certificate_skips_an_expired_pending_certificate() -> No
     )
     commands = [call[0] for call in runner.calls]
     # The stale certificate is skipped without a describe call: the request comes next.
-    assert "request-certificate" in commands[1]
+    assert any("request-certificate" in command for command in commands)
 
 
 def test_aws_ensure_acm_certificate_accepts_a_naive_pending_timestamp() -> None:
@@ -1781,6 +1782,7 @@ def test_aws_ensure_acm_certificate_accepts_a_naive_pending_timestamp() -> None:
                     ]
                 }
             ),
+            _managed_tags(),
             _pending_describe(
                 DomainValidationOptions=[
                     {
@@ -1817,6 +1819,7 @@ def test_aws_ensure_acm_certificate_requires_validation_records_to_reuse() -> No
     runner = _ScriptedRunner(
         [
             _aws_result({"CertificateSummaryList": [_acm_summary()]}),
+            _managed_tags(),
             _pending_describe(),
             _aws_result({"CertificateArn": _ACM_ARN}),
             _pending_describe(
@@ -1930,9 +1933,6 @@ def test_cloudflare_delete_owned_dns_record_tolerates_a_vanished_record() -> Non
         _CF_TOKEN,
         "zone-1",
         record=_owned_record(),
-        expected_name="cdn.example.com",
-        expected_type="A",
-        expected_content="203.0.113.5",
     )
     assert deleted is True
 
@@ -1970,6 +1970,7 @@ def test_aws_ensure_acm_certificate_reuses_a_pending_certificate_without_created
     runner = _ScriptedRunner(
         [
             _aws_result({"CertificateSummaryList": [_acm_summary()]}),
+            _managed_tags(),
             _pending_describe(**records),
             _pending_describe(**records),
         ]
@@ -2015,6 +2016,7 @@ def test_aws_ensure_acm_certificate_never_reuses_a_dead_pending_certificate(
     runner = _ScriptedRunner(
         [
             _aws_result({"CertificateSummaryList": [_acm_summary()]}),
+            _managed_tags(),
             _aws_result({"Certificate": describe_payload}),
             _aws_result({"CertificateArn": _ACM_ARN}),
             _aws_result(
@@ -2081,9 +2083,6 @@ def test_aws_list_acm_certificates_follows_next_token_and_reads_tags() -> None:
         "list-certificates",
         "--region",
         "us-east-1",
-        "--certificate-statuses",
-        "ISSUED",
-        "PENDING_VALIDATION",
         "--output",
         "json",
     )
@@ -2093,9 +2092,6 @@ def test_aws_list_acm_certificates_follows_next_token_and_reads_tags() -> None:
         "list-certificates",
         "--region",
         "us-east-1",
-        "--certificate-statuses",
-        "ISSUED",
-        "PENDING_VALIDATION",
         "--next-token",
         "page-2",
         "--output",
@@ -2257,3 +2253,69 @@ def test_aws_list_distributions_rejects_ambiguous_origins_without_target_origin_
     )
     with pytest.raises(CloudApiError, match="malformed origins"):
         AwsCloudFrontAdapter(runner, _FakeClock()).list_distributions(_ACCESS_KEY, _SECRET_KEY)
+
+
+def test_aws_ensure_acm_certificate_never_reuses_an_untagged_certificate() -> None:
+    runner = _ScriptedRunner(
+        [
+            _aws_result({"CertificateSummaryList": [_acm_summary(Status="ISSUED")]}),
+            _aws_result({"Tags": [{"Key": "Owner", "Value": "user"}]}),
+            _aws_result({"CertificateArn": _ACM_ARN}),
+            _pending_describe(
+                DomainValidationOptions=[{"ResourceRecord": _cname_record()}]
+            ),
+        ]
+    )
+    arn, _ = AwsCloudFrontAdapter(runner, _FakeClock()).ensure_acm_certificate(
+        _ACCESS_KEY, _SECRET_KEY, "sub.example.com"
+    )
+    assert arn == _ACM_ARN
+    commands = [call[0] for call in runner.calls]
+    assert any("request-certificate" in command for command in commands)
+    assert sum(1 for command in commands if command[2] == "describe-certificate") == 1
+
+
+def test_aws_ensure_distribution_refuses_a_comment_that_only_starts_with_easy_x() -> None:
+    runner = _ScriptedRunner(
+        [
+            _aws_result(
+                {
+                    "DistributionList": {
+                        "Items": [
+                            _distribution_summary(
+                                "dist-1",
+                                aliases=["cdn.example.com"],
+                                comment="easy_x-user",
+                            )
+                        ],
+                        "IsTruncated": False,
+                    }
+                }
+            )
+        ]
+    )
+    with pytest.raises(CloudApiError, match="not managed by easy_x"):
+        AwsCloudFrontAdapter(runner, _FakeClock()).ensure_distribution(
+            _ACCESS_KEY,
+            _SECRET_KEY,
+            alias="cdn.example.com",
+            origin_domain="origin.example.com",
+            acm_certificate_arn=_ACM_ARN,
+            origin_header_name="X-Easy-X-Origin-Key",
+            origin_header_secret=SecretStr("origin-header-secret"),
+        )
+
+
+def test_certbot_removes_a_stale_credentials_file_before_issuing(tmp_path: Path) -> None:
+    runner = _ScriptedRunner(
+        [CommandResult(0, "", ""), CommandResult(0, _OPENSSL_X509_OUTPUT, "")]
+    )
+    adapter, letsencrypt = _certbot_adapter(runner, tmp_path)
+    _write_lineage(letsencrypt)
+    stale = letsencrypt / ".easy_x-tmp" / "cf-easy_x-cdn.ini"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_text("dns_cloudflare_api_token = old-token\n", encoding="utf-8")
+
+    adapter.issue_or_renew_dns_cf("easy_x", ("direct.example.com",), cf_token=_CF_TOKEN)
+
+    assert not stale.exists()

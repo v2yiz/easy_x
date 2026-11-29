@@ -280,21 +280,22 @@ class AwsCloudFrontAdapter:
         )
 
     def _list_acm_summaries(
-        self, access_key_id: str, secret_access_key: SecretStr
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        *,
+        include_all_statuses: bool = False,
     ) -> list[object]:
         """Every managed ACM summary, following NextToken."""
         summaries: list[object] = []
         next_token: str | None = None
         while True:
-            args = [
-                "acm",
-                "list-certificates",
-                "--region",
-                _AWS_REGION,
-                "--certificate-statuses",
-                "ISSUED",
-                "PENDING_VALIDATION",
-            ]
+            args = ["acm", "list-certificates", "--region", _AWS_REGION]
+            if not include_all_statuses:
+                # 复用只能看活证书；purge 必须看见 FAILED 等终态残留。
+                args.extend(
+                    ["--certificate-statuses", "ISSUED", "PENDING_VALIDATION"]
+                )
             if next_token is not None:
                 args.extend(["--next-token", next_token])
             listing = self._run_aws_json(access_key_id, secret_access_key, args)
@@ -308,6 +309,29 @@ class AwsCloudFrontAdapter:
             if not isinstance(token, str) or not token:
                 return summaries
             next_token = token
+
+    def _certificate_tags(
+        self, access_key_id: str, secret_access_key: SecretStr, cert_arn: str
+    ) -> dict[str, str]:
+        """The tag map of one certificate, keyed by tag key."""
+        payload = self._run_aws_json(
+            access_key_id,
+            secret_access_key,
+            [
+                "acm",
+                "list-tags-for-certificate",
+                "--region",
+                _AWS_REGION,
+                "--certificate-arn",
+                cert_arn,
+            ],
+        )
+        entries = payload.get("Tags") if isinstance(payload, Mapping) else None
+        tags: dict[str, str] = {}
+        for entry in entries if isinstance(entries, list) else []:
+            if isinstance(entry, Mapping) and isinstance(entry.get("Key"), str):
+                tags[entry["Key"]] = str(entry.get("Value", ""))
+        return tags
 
     def ensure_acm_certificate(
         self, access_key_id: str, secret_access_key: SecretStr, domain_name: str
@@ -323,6 +347,14 @@ class AwsCloudFrontAdapter:
         for summary in sorted(summaries, key=lambda item: item.get("Status") != "ISSUED"):
             candidate = summary.get("CertificateArn")
             if not isinstance(candidate, str) or not candidate:
+                continue
+            if (
+                self._certificate_tags(access_key_id, secret_access_key, candidate).get(
+                    _EASY_X_TAG_KEY
+                )
+                != _EASY_X_TAG_VALUE
+            ):
+                # 用户自备的同域名证书不能冒领：直接删它会损失用户资产。
                 continue
             if summary.get("Status") == "PENDING_VALIDATION":
                 created = summary.get("CreatedAt")
@@ -393,27 +425,13 @@ class AwsCloudFrontAdapter:
     ) -> tuple[AcmCertificateSummary, ...]:
         """Every managed certificate with its tags, so purge can spot easy_x orphans."""
         certificates: list[AcmCertificateSummary] = []
-        for summary in self._list_acm_summaries(access_key_id, secret_access_key):
+        for summary in self._list_acm_summaries(
+            access_key_id, secret_access_key, include_all_statuses=True
+        ):
             if not isinstance(summary, Mapping):
                 raise CloudApiError("acm list-certificates returned a malformed document")
             arn = json_string_field(summary, "CertificateArn", "acm certificate")
-            tag_payload = self._run_aws_json(
-                access_key_id,
-                secret_access_key,
-                [
-                    "acm",
-                    "list-tags-for-certificate",
-                    "--region",
-                    _AWS_REGION,
-                    "--certificate-arn",
-                    arn,
-                ],
-            )
-            entries = tag_payload.get("Tags") if isinstance(tag_payload, Mapping) else None
-            tags: dict[str, str] = {}
-            for entry in entries if isinstance(entries, list) else []:
-                if isinstance(entry, Mapping) and isinstance(entry.get("Key"), str):
-                    tags[entry["Key"]] = str(entry.get("Value", ""))
+            tags = self._certificate_tags(access_key_id, secret_access_key, arn)
             in_use = summary.get("InUseBy")
             certificates.append(
                 AcmCertificateSummary(
@@ -620,7 +638,7 @@ class AwsCloudFrontAdapter:
     ) -> CloudFrontDistribution:
         """Rewrite every managed field of the owned distribution and re-issue the update."""
         label = f"cloudfront distribution {distribution.distribution_id}"
-        if not distribution.comment.startswith("easy_x"):
+        if distribution.comment != CF_MANAGED_COMMENT:
             raise CloudApiError(f"{label} for {request.alias_host} is not managed by easy_x")
         if distribution.origin_domain != request.origin_host:
             raise CloudApiError(f"{label} serves {request.alias_host} from another origin")

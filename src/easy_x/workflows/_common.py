@@ -37,9 +37,6 @@ def delete_scoped_dns_records(
                 token,
                 zone_id,
                 record=record,
-                expected_name=record.name,
-                expected_type=record.record_type,
-                expected_content=record.content,
             )
         except CloudApiError as exc:
             errors.append(f"{label} 删除失败：{exc}")

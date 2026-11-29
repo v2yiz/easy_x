@@ -12,7 +12,6 @@ from pathlib import Path
 from easy_x.adapters._common import (
     download_bytes,
     is_systemd_active,
-    restore_ipv6_sysctls,
     run_checked,
     safe_archive_path,
 )
@@ -45,14 +44,13 @@ _INSTALLED_MARKER = ".easy-x-installed"
 _REVERSIBLE_QDISC_KINDS = frozenset({"fq", "fq_codel", "pfifo_fast", "mq"})
 _PROBE_KINDS = frozenset({"ingress", "clsact"})
 _INTERFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}\Z")
-_ZABBLY_PATHS = (
-    Path("etc") / "apt" / "sources.list.d" / "zabbly-kernel.sources",
-    Path("etc") / "apt" / "keyrings" / "zabbly.asc",
-)
-_TCP_TUNING: tuple[str, ...] = (
+_IPV6_BASELINE: tuple[str, ...] = (
     "net.ipv6.conf.all.disable_ipv6 = 1",
     "net.ipv6.conf.default.disable_ipv6 = 1",
     "net.ipv6.conf.lo.disable_ipv6 = 1",
+)
+_TCP_TUNING: tuple[str, ...] = (
+    *_IPV6_BASELINE,
     "net.core.default_qdisc = fq",
     "net.core.rmem_max = 33554432",
     "net.core.wmem_max = 33554432",
@@ -169,7 +167,7 @@ class SkylineManager:
         if interface is None:
             raise ConfigError("无法确定默认出口网卡，拒绝配置物理 fq 队列")
         entries = self._qdisc_entries(interface)
-        kinds = {_qdisc_kind(entry) for entry in entries}
+        kinds = {_qdisc_kind(entry) for entry in entries if _qdisc_kind(entry) not in _PROBE_KINDS}
         if not kinds <= _REVERSIBLE_QDISC_KINDS:
             raise ConfigError(f"默认出口网卡 {interface} 的队列不可逆替换：{sorted(kinds)}")
         filters = _decode_qdisc_json(
@@ -187,7 +185,15 @@ class SkylineManager:
         self._run(["tc", "qdisc", "replace", "dev", interface, "root", "fq"])
         if self._fq_active(interface):
             return
-        self._restore_qdisc(interface, entries)
+        kind = "pfifo_fast"
+        for entry in entries:
+            entry_kind = _qdisc_kind(entry)
+            if entry.get("root") is True and entry_kind in _REVERSIBLE_QDISC_KINDS:
+                kind = entry_kind
+                break
+        result = self._runner.run(["tc", "qdisc", "replace", "dev", interface, "root", kind])
+        if result.returncode != 0:
+            raise ExternalCommandError(f"回滚 {interface} 的根队列失败：{result.stderr.strip()}")
         raise ExternalCommandError(f"{interface} 的根队列未能切换为 fq")
 
     def ensure_applied(self, arch: str) -> str:
@@ -265,9 +271,14 @@ class SkylineManager:
         self._run(["systemctl", "enable", "--now", ENABLE_UNIT])
         if not self._runtime_healthy():
             self.stop_services()
-            self._fs.remove(self._host_root / _SYSCTL_FILE)
+            # 回滚只撤销本次 TCP 调优：/etc/sysctl.d/99-easy_x.conf 同时承载 init 写入的
+            # IPv6 禁用基线，整文件删除会在运行态与重启后重新打开 IPv6。
+            self._fs.write_atomic(
+                self._host_root / _SYSCTL_FILE,
+                ("\n".join(_IPV6_BASELINE) + "\n").encode("utf-8"),
+                mode=0o644,
+            )
             self._run(["sysctl", "--system"])
-            restore_ipv6_sysctls(self._runner)
             raise ExternalCommandError("Skyline Speeder 运行态验收未通过，已停用并恢复 sysctl")
         self._fs.remove(self._paths.kernel_reboot_marker)
         return "active"
@@ -284,58 +295,6 @@ class SkylineManager:
         """Stop and disable both Skyline units, tolerating units that do not exist."""
         for unit in (ENABLE_UNIT, DAEMON_UNIT):
             self._runner.run(["systemctl", "disable", "--now", unit])
-
-    def uninstall(self) -> tuple[str, ...]:
-        """Stop the units, restore the pre-install queues, then remove every artifact."""
-        self.stop_services()
-        warnings: list[str] = []
-        for snapshot in sorted(self._paths.skyline_qdisc_backup_dir.glob("*.json")):
-            loaded: object = None
-            try:
-                loaded = json.loads(self._fs.read_text(snapshot))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                loaded = None
-            candidate = loaded.get("interface") if isinstance(loaded, Mapping) else None
-            raw_entries = loaded.get("qdisc") if isinstance(loaded, Mapping) else None
-            if (
-                not isinstance(candidate, str)
-                or _INTERFACE_RE.match(candidate) is None
-                or not isinstance(raw_entries, list)
-            ):
-                warnings.append(f"队列快照 {snapshot.name} 无法解析，已跳过")
-                continue
-            interface = candidate
-            entries = [entry for entry in raw_entries if isinstance(entry, Mapping)]
-            if self._runner.run(["ip", "-o", "link", "show", "dev", interface]).returncode != 0:
-                continue
-            try:
-                self._restore_qdisc(interface, entries)
-            except ExternalCommandError as exc:
-                kind = _reversible_root_kind(entries)
-                warnings.append(
-                    f"{exc}；可手工执行 tc qdisc replace dev {interface} root {kind}"
-                )
-        self._fs.remove(self._paths.kernel_reboot_marker)
-        for relative in _ZABBLY_PATHS:
-            self._fs.remove(self._host_root / relative)
-        self._fs.remove_tree(self._paths.skyline_source_dir)
-        self._fs.remove_tree(self._paths.skyline_qdisc_backup_dir)
-        units = [
-            unit
-            for unit in (ENABLE_UNIT, DAEMON_UNIT)
-            if self._fs.exists(self._paths.systemd_dir / unit)
-        ]
-        for unit in units:
-            self._fs.remove(self._paths.systemd_dir / unit)
-        if units:
-            self._runner.run(["systemctl", "daemon-reload"])
-        self._fs.remove(self._host_root / _SYSCTL_FILE)
-        if self._runner.run(["sysctl", "--system"]).returncode != 0:
-            warnings.append(
-                "`sysctl --system` 未成功：请修复 /etc/sysctl.d 后手动执行或重启以恢复运行态"
-            )
-        restore_ipv6_sysctls(self._runner)
-        return tuple(warnings)
 
     def _runtime_healthy(self) -> bool:
         if not all(is_systemd_active(self._runner, unit) for unit in (DAEMON_UNIT, ENABLE_UNIT)):
@@ -384,12 +343,6 @@ class SkylineManager:
         non_mq = [entry for entry in entries if _qdisc_kind(entry) != "mq"]
         return has_root and bool(non_mq) and all(_qdisc_kind(entry) == "fq" for entry in non_mq)
 
-    def _restore_qdisc(self, interface: str, entries: Sequence[Mapping[str, object]]) -> None:
-        kind = _reversible_root_kind(entries)
-        result = self._runner.run(["tc", "qdisc", "replace", "dev", interface, "root", kind])
-        if result.returncode != 0:
-            raise ExternalCommandError(f"回滚 {interface} 的根队列失败：{result.stderr.strip()}")
-
     def _extract(self, archive: bytes, target: Path) -> None:
         """Unpack a pinned archive, stripping a shared top-level directory only."""
         try:
@@ -425,14 +378,5 @@ class SkylineManager:
         env: Mapping[str, str] | None = None,
     ) -> CommandResult:
         return run_checked(self._runner, argv, timeout=timeout, env=env)
-
-
-def _reversible_root_kind(entries: Sequence[Mapping[str, object]]) -> str:
-    """The qdisc easy_x restores when it must undo its own fq replacement."""
-    for entry in entries:
-        if entry.get("root") is True:
-            kind = _qdisc_kind(entry)
-            return kind if kind in _REVERSIBLE_QDISC_KINDS else "pfifo_fast"
-    return "pfifo_fast"
 
 

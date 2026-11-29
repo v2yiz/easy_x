@@ -99,7 +99,12 @@ class StateStore:
         path = self._cf_token_file()
         if not self._fs.exists(path):
             return None
-        value = self._fs.read_text(path).strip()
+        try:
+            value = self._fs.read_text(path).strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(
+                f"Cloudflare Token 文件无法读取：{path}；请重新执行 install 提供 Token"
+            ) from exc
         return SecretStr(value) if value else None
 
     def save_cf_token(self, token: SecretStr) -> None:

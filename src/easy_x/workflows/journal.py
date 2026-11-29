@@ -113,9 +113,10 @@ class InstallJournal:
                 errors.extend(warnings)
             reverted.append(step)
         # Warnings never block teardown; only a critical step (which raises above) aborts
-        # the rollback and leaves the progress/identity files for a retry.
-        self._store.remove_progress()
+        # the rollback and leaves the progress/identity files for a retry. Identity goes
+        # first: cleanup-partial 需要 progress 才能干活，反过来会死锁。
         self._store.remove_identity()
+        self._store.remove_progress()
         return RollbackReport(
             reverted_steps=tuple(reverted),
             retained_cloud_inventory=progress.retained_cloud_inventory,
@@ -137,20 +138,27 @@ def _revert_maintenance_timers(
     return tuple(warnings)
 
 
-def _revert_core_services(container: ServiceContainer, protocol: ProtocolId) -> None:
+def _revert_core_services(
+    container: ServiceContainer, protocol: ProtocolId
+) -> tuple[tuple[str, str], ...]:
+    warnings: list[tuple[str, str]] = []
     for unit in CORE_UNITS:
-        container.systemd.remove_unit(unit)
+        try:
+            container.systemd.remove_unit(unit)
+        except (EasyXError, OSError) as exc:
+            # 单个单元失败不能拦住后面的二进制/配置/订阅清理。
+            warnings.append(("core_services", f"{unit}: {exc}"))
     paths = container.paths
     for path in (
         paths.xray_bin,
         paths.xray_config,
         paths.caddy_bin,
         paths.caddy_config,
-        paths.traffic_state_file,
         container.userinfo_file(),
     ):
         container.fs.remove(path)
     container.fs.remove_tree(paths.subscription_dir)
+    return tuple(warnings)
 
 
 def _revert_camouflage(container: ServiceContainer, protocol: ProtocolId) -> None:

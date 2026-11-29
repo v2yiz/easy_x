@@ -19,6 +19,8 @@ from easy_x.adapters.mangle import TrafficCounters
 from easy_x.adapters.probe_log import PROBE_LOG_PREFIX
 from easy_x.cli.app import main
 from easy_x.domain.constants import (
+    CERTBOT_LINEAGE_CDN,
+    CERTBOT_LINEAGE_DIRECT,
     INSTALL_PROGRESS_SCHEMA_VERSION,
     PORT_LOCAL_CDN_BACKEND,
     PORT_PUBLIC_HTTPS,
@@ -410,9 +412,6 @@ class _Cloudflare:
         zone_id: str,
         *,
         record: DnsRecord,
-        expected_name: str,
-        expected_type: str,
-        expected_content: str,
         expected_comment_prefix: str = "easy_x",
     ) -> bool:
         self._calls.add(f"cloudflare.delete_owned:{record.name}")
@@ -507,6 +506,7 @@ class _Certbot:
     def __init__(self, calls: _Calls) -> None:
         self._calls = calls
         self.domains: dict[str, tuple[str, ...]] = {}
+        self.lineages: dict[str, CertbotCertInfo] = {}
 
     def issue_or_renew_dns_cf(
         self,
@@ -518,22 +518,26 @@ class _Certbot:
     ) -> CertbotCertInfo:
         self._calls.add(f"certbot.issue:{lineage}")
         self.domains[lineage] = tuple(domains)
-        return CertbotCertInfo(
-            lineage=lineage,
-            cert_path=Path("/fake/fullchain.pem"),
-            privkey_path=Path("/fake/privkey.pem"),
-            fullchain_path=Path("/fake/fullchain.pem"),
-            domains=tuple(domains),
-            not_after_utc=datetime(2027, 1, 1, tzinfo=timezone.utc),
-            sha256_fingerprint="ab" * 32,
+        return self.lineages.setdefault(
+            lineage,
+            CertbotCertInfo(
+                lineage=lineage,
+                cert_path=Path("/fake/fullchain.pem"),
+                privkey_path=Path("/fake/privkey.pem"),
+                fullchain_path=Path("/fake/fullchain.pem"),
+                domains=tuple(domains),
+                not_after_utc=datetime(2027, 1, 1, tzinfo=timezone.utc),
+                sha256_fingerprint="ab" * 32,
+            ),
         )
 
     def delete_lineage(self, lineage: str) -> None:
         self._calls.add(f"certbot.delete:{lineage}")
+        self.lineages.pop(lineage, None)
 
     def read_cert_info(self, lineage: str) -> CertbotCertInfo | None:
         self._calls.add(f"certbot.read:{lineage}")
-        return None
+        return self.lineages.get(lineage)
 
     def verify_tls_handshake_fingerprint(
         self,
@@ -593,6 +597,17 @@ class _Host:
         self.cloudflare = _Cloudflare(self.calls)
         self.cloudfront = _CloudFront(self.calls)
         self.certbot = _Certbot(self.calls)
+        # 已安装的主机总有证书 lineage：验收会校验指纹，缺失即视为故障。
+        for lineage in (CERTBOT_LINEAGE_DIRECT, CERTBOT_LINEAGE_CDN):
+            self.certbot.lineages[lineage] = CertbotCertInfo(
+                lineage=lineage,
+                cert_path=Path(f"/fake/{lineage}/fullchain.pem"),
+                privkey_path=Path(f"/fake/{lineage}/privkey.pem"),
+                fullchain_path=Path(f"/fake/{lineage}/fullchain.pem"),
+                domains=(),
+                not_after_utc=datetime(2027, 1, 1, tzinfo=timezone.utc),
+                sha256_fingerprint="ab" * 32,
+            )
         self.http = _Http(self.paths.camouflage_dir)
         self.state_store = StateStore(self.fs, self.paths)
         base = ServiceContainer.from_ports(
@@ -996,6 +1011,7 @@ def test_status_json_masks_every_persisted_secret(tmp_path: Path) -> None:
         _ALICE_TOKEN,
         _REALITY_PRIVATE_KEY,
         _ORIGIN_SECRET,
+        _VLESS_UUID,
     ):
         assert secret not in out
     payload = json.loads(out)
@@ -1003,11 +1019,14 @@ def test_status_json_masks_every_persisted_secret(tmp_path: Path) -> None:
     assert masked["owner_token"] == "***"
     assert masked["reality_private_key"] == "***"
     assert masked["origin_header_secret"] == "***"
+    assert masked["vless_uuid"] == "***"
+    assert masked["vless_path"] == "***"
     assert masked["subscription_config"]["allowedTokens"] == {
         "alice": "***",
         "owner": "***",
     }
     assert masked["subscription_config"]["nodes"][0]["name"] == "extra"
+    assert {node["uuid"] for node in masked["subscription_config"]["nodes"]} == {"***"}
 
 
 def test_show_masks_subscription_tokens_until_revealed(tmp_path: Path) -> None:

@@ -8,6 +8,9 @@ from easy_x.domain.errors import ExternalCommandError, ValidationError
 from easy_x.domain.models import SecretStr
 from easy_x.ports.system import CommandResult
 
+# 子进程默认不继承 easy_x 自己的凭据环境变量，只透传启动器自己的两个。
+_ENV_PASSTHROUGH: frozenset[str] = frozenset({"EASY_X_INSTALL_DIR", "EASY_X_BIN_PATH"})
+
 
 class SubprocessCommandRunner:
     """Runs external commands without a shell and never echoes secrets."""
@@ -27,7 +30,7 @@ class SubprocessCommandRunner:
         timeout: float | None = None,
         env: Mapping[str, str] | None = None,
         input_data: bytes | None = None,
-        clear_env_prefixes: tuple[str, ...] = (),
+        clear_env_prefixes: tuple[str, ...] = ("EASY_X_",),
     ) -> CommandResult:
         if not argv:
             raise ValidationError("command argv must not be empty")
@@ -36,7 +39,7 @@ class SubprocessCommandRunner:
         merged_env = {
             str(key): value
             for key, value in os.environ.items()
-            if not key.startswith(clear_env_prefixes)
+            if str(key) in _ENV_PASSTHROUGH or not str(key).startswith(clear_env_prefixes)
         }
         if env is not None:
             merged_env.update({str(key): str(value) for key, value in env.items()})

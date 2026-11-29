@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
-from easy_x.domain.constants import CF_MANAGED_COMMENT
+from easy_x.domain.constants import CF_MANAGED_COMMENT, CF_OWNED_COMMENT_PREFIX
 from easy_x.domain.models import SecretStr
 
 
@@ -103,10 +103,7 @@ class CloudflareGateway(Protocol):
         zone_id: str,
         *,
         record: DnsRecord,
-        expected_name: str,
-        expected_type: str,
-        expected_content: str,
-        expected_comment_prefix: str = "easy_x",
+        expected_comment_prefix: str = CF_OWNED_COMMENT_PREFIX,
     ) -> bool: ...
 
     def ensure_transform_rule_header(

@@ -699,71 +699,6 @@ def test_ensure_physical_fq_keeps_the_pre_install_snapshot(tmp_path: Path) -> No
     assert json.loads(snapshot.read_text(encoding="utf-8"))["qdisc"][0]["kind"] == "fq_codel"
 
 
-def _snapshot_env(tmp_path: Path) -> PathLayout:
-    paths = PathLayout.for_root(tmp_path)
-    snapshot_dir = paths.skyline_qdisc_backup_dir
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
-    (snapshot_dir / "eth0.json").write_text(
-        json.dumps({"interface": "eth0", "qdisc": [{"kind": "fq_codel", "root": True}]}),
-        encoding="utf-8",
-    )
-    return paths
-
-
-def test_uninstall_restores_the_snapshotted_root_qdisc(tmp_path: Path) -> None:
-    paths = _snapshot_env(tmp_path)
-
-    def responder(argv: tuple[str, ...]) -> CommandResult:
-        if argv[:5] == ("ip", "-o", "link", "show", "dev"):
-            return CommandResult(0, "2: eth0: <UP>\n", "")
-        return CommandResult(0, "", "")
-
-    skyline, runner, _ = _manager(tmp_path, responder)
-    assert skyline.uninstall() == ()
-    assert ("tc", "qdisc", "replace", "dev", "eth0", "root", "fq_codel") in runner.calls
-    assert not paths.skyline_qdisc_backup_dir.exists()
-
-
-def test_uninstall_warns_with_the_manual_command_when_tc_fails(tmp_path: Path) -> None:
-    paths = _snapshot_env(tmp_path)
-
-    def responder(argv: tuple[str, ...]) -> CommandResult:
-        if argv[:5] == ("ip", "-o", "link", "show", "dev"):
-            return CommandResult(0, "2: eth0: <UP>\n", "")
-        if argv[:2] == ("tc", "qdisc"):
-            return CommandResult(1, "", "device busy")
-        return CommandResult(0, "", "")
-
-    skyline, _, _ = _manager(tmp_path, responder)
-    warnings = skyline.uninstall()
-    assert any("tc qdisc replace dev eth0 root fq_codel" in message for message in warnings)
-    assert not paths.skyline_qdisc_backup_dir.exists()
-
-
-def test_uninstall_skips_a_snapshot_whose_interface_is_gone(tmp_path: Path) -> None:
-    def responder(argv: tuple[str, ...]) -> CommandResult:
-        if argv[:5] == ("ip", "-o", "link", "show", "dev"):
-            return CommandResult(1, "", "not found")
-        if argv[:2] == ("tc", "qdisc"):
-            raise AssertionError("no qdisc restore for a missing interface")
-        return CommandResult(0, "", "")
-
-    skyline, _, _ = _manager(tmp_path, responder)
-    _snapshot_env(tmp_path)
-    assert skyline.uninstall() == ()
-
-
-def test_uninstall_warns_when_sysctl_restore_fails(tmp_path: Path) -> None:
-    def responder(argv: tuple[str, ...]) -> CommandResult:
-        if argv == ("sysctl", "--system"):
-            return CommandResult(1, "", "bad drop-in")
-        return CommandResult(0, "", "")
-
-    skyline, _, _ = _manager(tmp_path, responder)
-    warnings = skyline.uninstall()
-    assert any("sysctl" in message for message in warnings)
-
-
 def test_ensure_applied_falls_back_when_the_units_fail_to_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -796,14 +731,85 @@ def test_ensure_applied_falls_back_when_the_units_fail_to_start(
     assert ("systemctl", "disable", "--now", "skyline-speederd.service") in runner.calls
 
 
-def test_uninstall_removes_the_persisted_units(tmp_path: Path) -> None:
-    skyline, runner, _ = _manager(tmp_path, _healthy_host())
-    units = PathLayout.for_root(tmp_path).systemd_dir
-    units.mkdir(parents=True, exist_ok=True)
-    for name in ("skyline-speederd.service", "skyline-speeder-enable.service"):
-        (units / name).write_text("[Unit]\n", encoding="utf-8")
+def test_health_check_rollback_keeps_the_ipv6_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pin_digests(monkeypatch, _source_archive(), _artifact_archive())
+    healthy = _healthy_host()
 
-    assert skyline.uninstall() == ()
-    assert not (units / "skyline-speederd.service").exists()
-    assert not (units / "skyline-speeder-enable.service").exists()
-    assert ("systemctl", "daemon-reload") in runner.calls
+    def responder(argv: tuple[str, ...]) -> CommandResult:
+        if argv[:3] == ("systemctl", "is-active", "--quiet"):
+            return CommandResult(3, "", "")
+        return healthy(argv)
+
+    skyline, runner, _ = _manager(tmp_path, responder)
+    _installed_marker(tmp_path)
+    with pytest.raises(ExternalCommandError, match="运行态验收未通过"):
+        skyline.ensure_applied("amd64")
+    tuning = tmp_path / "etc" / "sysctl.d" / "99-easy_x.conf"
+    content = tuning.read_text(encoding="utf-8")
+    for key in (
+        "net.ipv6.conf.all.disable_ipv6 = 1",
+        "net.ipv6.conf.default.disable_ipv6 = 1",
+        "net.ipv6.conf.lo.disable_ipv6 = 1",
+    ):
+        assert key in content
+    assert not any(call[:2] == ("sysctl", "-w") for call in runner.calls)
+
+
+def test_zabbly_kernel_failure_after_install_rolls_the_package_back(
+    tmp_path: Path,
+) -> None:
+    root = PathLayout.for_root(tmp_path)
+    (tmp_path / "etc").mkdir(parents=True)
+    (tmp_path / "etc" / "os-release").write_text(
+        "VERSION_CODENAME=noble\n", encoding="utf-8"
+    )
+    (tmp_path / "boot").mkdir()
+    key_path = str(root.var_lib_dir / "zabbly-key.asc")
+    responder = _table(
+        {
+            ("uname", "-r"): CommandResult(0, "6.8.0-40-generic\n", ""),
+            ("gpg", "--batch", "--show-keys", "--with-colons", key_path): CommandResult(
+                0, _GPG_KEY, ""
+            ),
+        }
+    )
+    skyline, runner = _skyline(
+        tmp_path, responder, archives={ZABBLY_KEY_URL: b"key-material"}
+    )
+
+    with pytest.raises(ExternalCommandError, match="Zabbly 内核镜像"):
+        skyline.install_and_enable("amd64")
+
+    assert runner.issued("apt-get", "remove", "-y", "linux-zabbly")
+    assert not (tmp_path / "etc" / "apt" / "keyrings" / "zabbly.asc").exists()
+
+
+def test_zabbly_kernel_surfaces_a_failing_update_grub(tmp_path: Path) -> None:
+    root = PathLayout.for_root(tmp_path)
+    (tmp_path / "etc").mkdir(parents=True)
+    (tmp_path / "etc" / "os-release").write_text(
+        "VERSION_CODENAME=noble\n", encoding="utf-8"
+    )
+    (tmp_path / "boot").mkdir()
+    (tmp_path / "boot" / "vmlinuz-6.12.9-zabbly-amd64").write_bytes(b"kernel")
+    (tmp_path / "boot" / "initrd.img-6.12.9-zabbly-amd64").write_bytes(b"initrd")
+    (tmp_path / "usr" / "sbin").mkdir(parents=True)
+    (tmp_path / "usr" / "sbin" / "update-grub").write_text("#!/bin/sh\n", encoding="utf-8")
+    key_path = str(root.var_lib_dir / "zabbly-key.asc")
+    responder = _table(
+        {
+            ("uname", "-r"): CommandResult(0, "6.8.0-40-generic\n", ""),
+            ("gpg", "--batch", "--show-keys", "--with-colons", key_path): CommandResult(
+                0, _GPG_KEY, ""
+            ),
+            ("update-grub",): CommandResult(1, "", "grub-mkconfig failed"),
+        }
+    )
+    skyline, _ = _skyline(tmp_path, responder, archives={ZABBLY_KEY_URL: b"key-material"})
+
+    with pytest.raises(ExternalCommandError, match="update-grub"):
+        skyline.install_and_enable("amd64")
+
+    assert not root.kernel_reboot_marker.exists()

@@ -33,6 +33,16 @@ class VerificationReport:
     checks: tuple[tuple[str, bool, str], ...]
 
 
+def _origin_guard_headers(state: State) -> dict[str, str]:
+    """The origin guard header this topology must send; empty when none is used."""
+    if get_topology(state.protocol).edge_guard != "origin_secret":
+        return {}
+    secret = state.origin_header_secret
+    if secret is None:
+        raise ConfigError(f"{state.protocol.value} 缺少源站头密钥")
+    return {ORIGIN_KEY_HEADER: secret.reveal()}
+
+
 def verify_local_deployment(
     container: ServiceContainer, state: State, *, blocked: bool = False
 ) -> VerificationReport:
@@ -42,12 +52,7 @@ def verify_local_deployment(
     )
     if site_host is None:
         raise ConfigError(f"{state.protocol.value} 缺少本机站点域名")
-    origin_headers: dict[str, str] = {}
-    if get_topology(state.protocol).edge_guard == "origin_secret":
-        origin_secret = state.origin_header_secret
-        if origin_secret is None:
-            raise ConfigError(f"{state.protocol.value} 缺少源站头密钥")
-        origin_headers[ORIGIN_KEY_HEADER] = origin_secret.reveal()
+    origin_headers = _origin_guard_headers(state)
     checks: list[_Check] = [
         ("caddy_service", container.systemd.is_active(CADDY_UNIT), CADDY_UNIT),
         (
@@ -71,7 +76,7 @@ def verify_local_deployment(
     info = container.certbot.read_cert_info(lineage)
     if info is None:
         checks.append(
-            ("origin_tls_fingerprint", True, f"lineage {lineage} 不存在，跳过指纹校验")
+            ("origin_tls_fingerprint", False, f"lineage {lineage} 不存在，无法校验指纹")
         )
     else:
         try:
@@ -152,7 +157,8 @@ def verify_public_deployment(
             checks.append(("public_tls_fingerprint", False, str(exc)))
     url = f"https://{host}{_SUBSCRIBE_PROBE}"
     try:
-        response = container.http.request("GET", url)
+        # 模式 1 必须带源站头，否则 403 只能证明回源守卫在拦，而不是 Token 守卫。
+        response = container.http.request("GET", url, headers=_origin_guard_headers(state) or None)
         checks.append(("public_token_guard", response.status == 403, f"状态 {response.status}"))
     except EasyXError as exc:
         checks.append(("public_token_guard", False, str(exc)))

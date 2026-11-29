@@ -65,7 +65,11 @@ def run_purge_cloud(
                 container.cloudflare.delete_own_transform_rules(cf_token, zone_id, scope)
             )
         except CloudApiError as exc:
-            errors.append(f"cloudflare:ruleset 清理失败：{exc}")
+            if "returned http 403" in str(exc):
+                # 模式 1 的最小令牌没有 Transform Rules 读权限，没有可清的规则。
+                skipped.append("cloudflare:ruleset 未清理（令牌无 Transform Rules 权限）")
+            else:
+                errors.append(f"cloudflare:ruleset 清理失败：{exc}")
         if aws_access_key_id is not None and aws_secret_access_key is not None:
             aws_key = aws_access_key_id.strip()
             try:
@@ -78,7 +82,7 @@ def run_purge_cloud(
             deleted_ids: set[str] = set()
             orphan_arns: list[str] = []
             for distribution in distributions:
-                managed = distribution.comment.startswith("easy_x") and any(
+                managed = distribution.comment == CF_MANAGED_COMMENT and any(
                     matches_domain_scope(alias, scope) for alias in distribution.aliases
                 )
                 if not managed:

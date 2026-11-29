@@ -6,7 +6,12 @@ import re
 from collections.abc import Mapping, Sequence
 
 from easy_x.adapters._common import json_string_field
-from easy_x.domain.constants import CF_MANAGED_COMMENT, CF_TOKEN_RE, ORIGIN_KEY_HEADER
+from easy_x.domain.constants import (
+    CF_MANAGED_COMMENT,
+    CF_OWNED_COMMENT_PREFIX,
+    CF_TOKEN_RE,
+    ORIGIN_KEY_HEADER,
+)
 from easy_x.domain.errors import CloudApiError, ExternalCommandError, ValidationError
 from easy_x.domain.models import SecretStr
 from easy_x.domain.validators import matches_domain_scope, validate_fqdn
@@ -16,7 +21,6 @@ from easy_x.ports.system import HttpClient
 CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4"
 CF_TRANSFORM_RULESET_PHASE = "http_request_late_transform"
 CF_RULE_REF_PREFIX = "easy_x-"
-CF_OWNED_COMMENT_PREFIX = "easy_x"
 _CF_TRANSFORM_RULESET_NAME = "easy_x-transform-rules"
 _PAGE_SIZE = 100
 _RULE_HOST_RE = re.compile(r'http\.host\s+eq\s+"([^"]+)"')
@@ -274,19 +278,10 @@ class CloudflareAdapter:
         zone_id: str,
         *,
         record: DnsRecord,
-        expected_name: str,
-        expected_type: str,
-        expected_content: str,
         expected_comment_prefix: str = CF_OWNED_COMMENT_PREFIX,
     ) -> bool:
-        """Delete one record only when every field still proves easy_x owns it."""
-        owned = (
-            record.name.lower() == expected_name.lower()
-            and record.record_type.upper() == expected_type.upper()
-            and record.content == expected_content
-            and record.comment.startswith(expected_comment_prefix)
-        )
-        if not owned:
+        """Delete one record only when its comment still proves easy_x owns it."""
+        if not record.comment.startswith(expected_comment_prefix):
             return False
         try:
             self._api_json(

@@ -66,25 +66,26 @@ class HostInitializer:
         if total_mb is None or total_mb > max_ram_mb:
             return False
         swaps = self._fs.read_text(_SWAPS_FILE) if self._fs.exists(_SWAPS_FILE) else ""
-        if len(swaps.splitlines()) > 1:
-            return False
-        sparse = (
-            self._runner.run(["fallocate", "-l", f"{swap_size_mb}M", str(swap_file)]).returncode
-            == 0
-        )
-        if not sparse:
-            self._allocate_swap_file(swap_file, swap_size_mb)
-        for attempt in range(2):
-            self._fs.chmod(swap_file, 0o600)
-            run_checked(self._runner, ["mkswap", str(swap_file)])
-            try:
-                run_checked(self._runner, ["swapon", str(swap_file)])
-                break
-            except ExternalCommandError:
-                if not sparse or attempt:
-                    raise
-                self._fs.remove(swap_file)
+        created = False
+        if len(swaps.splitlines()) <= 1:
+            sparse = (
+                self._runner.run(["fallocate", "-l", f"{swap_size_mb}M", str(swap_file)]).returncode
+                == 0
+            )
+            if not sparse:
                 self._allocate_swap_file(swap_file, swap_size_mb)
+            for attempt in range(2):
+                self._fs.chmod(swap_file, 0o600)
+                run_checked(self._runner, ["mkswap", str(swap_file)])
+                try:
+                    run_checked(self._runner, ["swapon", str(swap_file)])
+                    break
+                except ExternalCommandError:
+                    if not sparse or attempt:
+                        raise
+                    self._fs.remove(swap_file)
+                    self._allocate_swap_file(swap_file, swap_size_mb)
+            created = True
         text = self._fs.read_text(self._fstab_file) if self._fs.exists(self._fstab_file) else ""
         if not any(line.split()[:1] == [str(swap_file)] for line in text.splitlines()):
             separator = "" if not text or text.endswith("\n") else "\n"
@@ -92,7 +93,7 @@ class HostInitializer:
             self._fs.write_atomic(
                 self._fstab_file, f"{text}{separator}{entry}".encode(), mode=0o644
             )
-        return True
+        return created
 
     def install_apt_packages(self, packages: Sequence[str]) -> None:
         if not packages:
@@ -178,6 +179,11 @@ class HostInitializer:
     def configure_ssh_port(self, port: int) -> None:
         """Move sshd to a new port, verifying it takes effect before reloading."""
         validate_port(port)
+        previous = (
+            self._fs.read_bytes(self._sshd_dropin_file)
+            if self._fs.exists(self._sshd_dropin_file)
+            else None
+        )
         self._fs.write_atomic(self._sshd_dropin_file, f"Port {port}\n".encode(), mode=0o644)
         syntax = self._runner.run(["sshd", "-t"])
         effective = self._runner.run(["sshd", "-T"]) if syntax.returncode == 0 else syntax
@@ -189,13 +195,20 @@ class HostInitializer:
         }
         # Base images may ship an uncommented ``Port 22``; sshd then listens on both.
         if str(port) not in ports:
-            self._fs.remove(self._sshd_dropin_file)
+            self._restore_dropin(previous)
             raise ExternalCommandError(f"sshd rejected the configuration for port {port}")
         try:
             run_checked(self._runner, ["systemctl", "reload", _SSH_UNIT])
         except ExternalCommandError:
-            self._fs.remove(self._sshd_dropin_file)
+            self._restore_dropin(previous)
             raise
+
+    def _restore_dropin(self, previous: bytes | None) -> None:
+        """Put the drop-in back exactly as it was before this attempt."""
+        if previous is None:
+            self._fs.remove(self._sshd_dropin_file)
+        else:
+            self._fs.write_atomic(self._sshd_dropin_file, previous, mode=0o644)
 
     def assert_ssh_port_changeable(self) -> None:
         """Refuse to migrate the SSH port while the socket unit owns the listener."""

@@ -21,6 +21,8 @@ _HOST_INIT_KEYS: tuple[str, ...] = ("schema_version", "tcp_acceleration", "ssh_p
 
 _MASK = "***"
 _OMIT = object()
+# 凭据落在非 SecretStr 字段里：持久化写入真值，脱敏视图必须掩掉。
+_MASKED_NON_SECRET_CREDENTIALS: frozenset[str] = frozenset({"vless_uuid", "vless_path"})
 _HOST_INIT_MODE_ERROR = (
     f"host init marker tcp_acceleration must be one of {sorted(TCP_ACCELERATION_MODES)}"
 )
@@ -93,7 +95,7 @@ class VlessRealityNode:
             "port": self.port,
             "security": "reality",
             "network": "tcp",
-            "uuid": self.uuid,
+            "uuid": self.uuid if include_secrets else _MASK,
             "sni": self.sni,
             "pbk": self.pbk,
             "sid": self.sid,
@@ -129,9 +131,9 @@ class VlessXhttpNode:
             "port": self.port,
             "security": "tls",
             "network": "xhttp",
-            "uuid": self.uuid,
+            "uuid": self.uuid if include_secrets else _MASK,
             "sni": self.sni,
-            "path": self.path,
+            "path": self.path if include_secrets else _MASK,
             "mode": self.mode,
             "fp": self.fp,
             "xhttpUplinkHttpMethod": self.xhttp_uplink_http_method,
@@ -261,6 +263,9 @@ class State:
     def to_json_dict(self, include_secrets: bool = True) -> dict[str, object]:
         payload: dict[str, object] = {}
         for field in fields(self):
+            if not include_secrets and field.name in _MASKED_NON_SECRET_CREDENTIALS:
+                payload[field.name] = _MASK
+                continue
             value = _document_value(getattr(self, field.name), include_secrets=include_secrets)
             if value is not _OMIT:
                 payload[field.name] = value
@@ -284,6 +289,10 @@ class State:
                 for key in ("cf_node_prefix", "direct_node_name")
                 if (name := _as_optional_str(raw, key)) is not None
             ]
+            cf_node_prefix = v.validate_local_node_name(
+                _as_str(raw, "cf_node_prefix"), field_name="cf_node_prefix"
+            )
+            raw_direct_node_name = _as_optional_str(raw, "direct_node_name")
             return cls(
                 schema_version=_as_schema_version(raw, STATE_SCHEMA_VERSION),
                 protocol=get_topology(_as_str(raw, "protocol")).protocol,
@@ -305,12 +314,18 @@ class State:
                 cf_node_domain=v.validate_fqdn(
                     _as_str(raw, "cf_node_domain"), field_name="cf_node_domain"
                 ),
-                cf_node_prefix=_as_str(raw, "cf_node_prefix"),
+                cf_node_prefix=cf_node_prefix,
                 vless_uuid=v.validate_uuid(_as_str(raw, "vless_uuid")),
                 vless_path=v.validate_vless_path(_as_str(raw, "vless_path")),
                 scheduled_reboot_hour=_as_optional_int(raw, "scheduled_reboot_hour"),
                 direct_domain=_optional_fqdn(raw, "direct_domain"),
-                direct_node_name=_as_optional_str(raw, "direct_node_name"),
+                direct_node_name=(
+                    None
+                    if raw_direct_node_name is None
+                    else v.validate_local_node_name(
+                        raw_direct_node_name, field_name="direct_node_name"
+                    )
+                ),
                 reality_private_key=_optional_secret(raw, "reality_private_key"),
                 reality_public_key=_as_optional_str(raw, "reality_public_key"),
                 reality_short_id=_optional_short_id(raw, "reality_short_id"),

@@ -105,8 +105,9 @@ def main(
             _report_error(args, out, err, "该命令需要 root 权限，请使用 sudo 运行")
             return 3
         return _HANDLERS[args.command](args, _service(container), prompt_io, out)
-    except KeyboardInterrupt:
-        err.write("已中断\n")
+    except KeyboardInterrupt as exc:
+        message = str(exc)
+        err.write(f"已中断：{message}\n" if message else "已中断\n")
         return 130
     except EasyXError as exc:
         _report_error(args, out, err, str(exc))

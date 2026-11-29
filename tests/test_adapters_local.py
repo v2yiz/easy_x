@@ -219,6 +219,23 @@ def test_command_runner_runs_with_merged_environment() -> None:
     assert result.stdout.splitlines() == ["yes", "True"]
 
 
+def test_command_runner_hides_easy_x_credentials_from_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EASY_X_CF_TOKEN", "cf-token-must-not-leak")
+    monkeypatch.setenv("EASY_X_AWS_SECRET_ACCESS_KEY", "aws-secret-must-not-leak")
+    monkeypatch.setenv("EASY_X_INSTALL_DIR", "/usr/local/lib/easy_x")
+    script = (
+        "import os; print(os.environ.get('EASY_X_CF_TOKEN', 'absent')); "
+        "print(os.environ.get('EASY_X_AWS_SECRET_ACCESS_KEY', 'absent')); "
+        "print(os.environ.get('EASY_X_INSTALL_DIR', 'absent'))"
+    )
+
+    result = SubprocessCommandRunner().run([sys.executable, "-c", script])
+
+    assert result.stdout.splitlines() == ["absent", "absent", "/usr/local/lib/easy_x"]
+
+
 def test_command_runner_times_out_and_rejects_empty_argv() -> None:
     runner = SubprocessCommandRunner()
     started = time.monotonic()
@@ -1746,3 +1763,43 @@ def test_core_self_check_runs_from_the_install_directory(tmp_path: Path) -> None
     assert self_check
     assert Path(self_check[0][0]).parent == layout.xray_bin.parent
     assert not any(entry.name.endswith("self-check") for entry in layout.xray_bin.parent.iterdir())
+
+
+def test_host_init_backfills_fstab_for_an_already_active_swap(tmp_path: Path) -> None:
+    swap_file = tmp_path / "swapfile"
+    runner = _RecordingRunner()
+    initializer = _host_initializer(
+        tmp_path,
+        runner,
+        {
+            **_LOW_MEMORY,
+            Path("/proc/swaps"): f"{_SWAPS_HEADER}{swap_file}  file 1024 0 -2\n",
+        },
+    )
+    fstab = tmp_path / "fstab"
+    fstab.write_text("UUID=abc / ext4 defaults 0 1\n", encoding="utf-8")
+
+    assert initializer.ensure_swap(swap_file=swap_file, swap_size_mb=64) is False
+
+    assert fstab.read_text(encoding="utf-8") == (
+        f"UUID=abc / ext4 defaults 0 1\n{swap_file} none swap sw 0 0\n"
+    )
+    assert runner.calls == []
+
+
+def test_host_init_restores_an_existing_ssh_dropin_when_the_new_port_fails(
+    tmp_path: Path,
+) -> None:
+    entries: dict[tuple[str, ...], CommandResult] = {
+        ("sshd", "-t"): CommandResult(0, "", ""),
+        ("sshd", "-T"): CommandResult(0, "port 22\n", ""),
+    }
+    initializer = _host_initializer(tmp_path, _RecordingRunner(_table(entries)))
+    dropin = tmp_path / "sshd_config.d" / "99-easy_x-port.conf"
+    dropin.parent.mkdir(parents=True, exist_ok=True)
+    dropin.write_text("Port 22\n", encoding="utf-8")
+
+    with pytest.raises(ExternalCommandError):
+        initializer.configure_ssh_port(22222)
+
+    assert dropin.read_text(encoding="utf-8") == "Port 22\n"
