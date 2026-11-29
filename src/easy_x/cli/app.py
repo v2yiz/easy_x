@@ -43,7 +43,7 @@ from easy_x.workflows import cloud_purge, install, lifecycle, traffic_guard, uni
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.1.0"
+DEFAULT_VERSION = "0.1.1"
 _TOKEN_QUERY_RE = re.compile(r"(token=)[^&\s]+")
 _ROOT_REQUIRED = "错误：该命令需要 root 权限，请使用 sudo 运行\n"
 _SKYLINE_LABELS: Mapping[str, str] = {
