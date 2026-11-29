@@ -95,7 +95,7 @@ sudo easy_x apply-cloud
 - **重启服务**：建议通过 `sudo easy_x apply` 刷新并重载服务，确保渲染、校验与订阅发布在锁保护下原子完成。
 
 ### 4.2 节点域名与凭据变更
-- **模式 1 的节点域名**：`reality-cloudfront` 不使用 `cf_node_domain`（交互安装时不再单独询问，默认写入订阅域名占位 `state.json`），不会创建 DNS 记录，也不参与 CloudFront/Caddy/Xray 渲染；卸载时也不会按它清理 DNS（只清理真正使用的回源/订阅/直连域名）。
+- **模式 1 的域名复用**：`reality-cloudfront` 安装时只需填写直连域名与订阅域名两个子域名：`cf_origin_domain` 默认复用 `direct_domain`（同一条灰云 `A` 记录与同一张 Let's Encrypt 证书，仍可通过 `--cf-origin-domain` 单独指定），`cf_node_domain` 默认写入 `subscription_domain` 占位 `state.json`（不创建 DNS 记录、不参与渲染、卸载时也不按它清理）。
 - **域名与节点名变更**：节点域名与节点名均绑定于 `state.json` 与 `install-identity.json`，如需改名请先 `sudo easy_x uninstall` 后重新安装；若仅调整 CDN 优选连接地址，直接通过 `sudo easy_x edit-sub --config-file <path>` 修改 `cdnEdgeAddress` 即可。
 - **凭据轮换**：VLESS UUID、VLESS 路径与 Reality 密钥对在安装时生成落盘；用户 Token 可通过 `edit-sub` 随时增删，被删 Token 即刻失效。
 

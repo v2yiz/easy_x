@@ -2,6 +2,7 @@
 
 import getpass
 import os
+import secrets
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -99,11 +100,12 @@ def prompt_secret(
     label: str,
     *,
     env_var: str | None = None,
+    default: str | None = None,
     required: bool = True,
     validator: Callable[[SecretStr], object] | None = None,
     non_interactive: bool = False,
 ) -> SecretStr | None:
-    """Return a secret from the environment or a hidden prompt, never from argv."""
+    """Return a secret from the environment, default or hidden prompt, never from argv."""
     if env_var is not None:
         from_env = io.get_env(env_var)
         if from_env is not None and from_env.strip():
@@ -112,11 +114,18 @@ def prompt_secret(
                 validator(secret)
             return secret
     if non_interactive or not io.is_tty():
-        if required:
-            raise UserInputError(f"非交互模式缺少必填项：{label}")
-        return None
+        if default is None:
+            if required:
+                raise UserInputError(f"非交互模式缺少必填项：{label}")
+            return None
+        secret = SecretStr(default)
+        if validator is not None:
+            validator(secret)
+        return secret
     while True:
         answer = io.read_secret(f"{label}: ").strip()
+        if not answer and default is not None:
+            answer = default
         if not answer:
             if not required:
                 return None
@@ -175,19 +184,30 @@ _MODE_DESCRIPTIONS: Mapping[ProtocolId, str] = {
 
 _PROMPTED_FIELDS: tuple[tuple[str, str, str, str | None], ...] = (
     ("cf_zone", "Cloudflare 根域名（如 example.com）", "always", None),
+    ("direct_domain", "直连域名（一级子域名，如 direct.example.com）", "reality", None),
     ("cf_node_domain", "CDN 节点域名（一级子域名，如 node.example.com）", "cloudflare", None),
+    (
+        "subscription_domain",
+        "订阅域名（一级子域名，兼作 CloudFront 节点域名，如 sub.example.com）",
+        "cloudfront",
+        None,
+    ),
+    ("direct_node_name", "直连节点名称（客户端显示名，如 reality）", "reality", "reality"),
     ("cf_node_prefix", "CDN 节点名称（客户端显示名，如 cdn）", "always", "cdn"),
     ("sub_download_name", "订阅下载文件名（仅字母/数字/._-，如 easy_x）", "always", "easy_x"),
     ("ipv4", "VPS 公网 IPv4", "always", None),
-    ("direct_domain", "直连域名（一级子域名，如 direct.example.com）", "reality", None),
-    ("direct_node_name", "直连节点名称（客户端显示名，如 reality）", "reality", "reality"),
-    ("subscription_domain", "订阅域名（一级子域名，如 sub.example.com）", "cloudfront", None),
-    ("cf_origin_domain", "回源域名（一级子域名，如 origin.example.com）", "cloudfront", None),
 )
 
 
 _FIELD_LABELS: Mapping[str, str] = {
-    name: label.split("（", 1)[0] for name, label, _, _ in _PROMPTED_FIELDS
+    **{name: label.split("（", 1)[0] for name, label, _, _ in _PROMPTED_FIELDS},
+    "cf_origin_domain": "回源域名",
+}
+
+_ZONE_SUBDOMAIN_PREFIXES: Mapping[str, str] = {
+    "cf_node_domain": "node",
+    "direct_domain": "direct",
+    "subscription_domain": "sub",
 }
 
 
@@ -273,6 +293,7 @@ def collect_install_answers(
             prompt_text(
                 io,
                 "部署模式（1-2 或协议名）",
+                default="1" if interactive else None,
                 validator=lambda raw: _zh_validate(
                     lambda: parse_protocol(raw).value,
                     "部署模式无效（请输入 1、2 或协议名）",
@@ -285,6 +306,86 @@ def collect_install_answers(
             "部署模式无效（请输入 1、2 或协议名）",
         )
     spec = get_topology(protocol)
+    detected_ipv4: str | None = None
+    if http is not None and interactive and not defaults.get("ipv4"):
+        for url in ("https://api.ipify.org", "https://ipv4.icanhazip.com", "https://v4.ident.me"):
+            try:
+                response = http.request("GET", url, timeout=3.0)
+                ip = validate_ipv4(response.body.decode("utf-8", errors="ignore").strip())
+                if response.status == 200 and not is_ssrf_private_ipv4(ip):
+                    detected_ipv4 = ip
+                    break
+            except (EasyXError, OSError):
+                continue
+    fields: dict[str, str] = {}
+    field_validators: Mapping[str, Callable[[str], str]] = {
+        "cf_zone": lambda v: _validate_fqdn_choice("cf_zone", v, fields, ()),
+        "direct_domain": lambda v: _validate_fqdn_choice(
+            "direct_domain", v, fields, ("cf_zone",)
+        ),
+        "cf_node_domain": lambda v: _validate_fqdn_choice(
+            "cf_node_domain", v, fields, ("cf_zone", "direct_domain")
+        ),
+        "subscription_domain": lambda v: _validate_fqdn_choice(
+            "subscription_domain", v, fields, ("cf_zone", "direct_domain")
+        ),
+        "cf_origin_domain": lambda v: _validate_fqdn_choice(
+            "cf_origin_domain", v, fields, ("cf_zone", "subscription_domain")
+        ),
+        "direct_node_name": lambda v: _validate_node_choice("direct_node_name", v, fields),
+        "cf_node_prefix": lambda v: _validate_node_choice(
+            "cf_node_prefix", v, fields, "direct_node_name"
+        ),
+        "sub_download_name": lambda v: _zh_validate(
+            lambda: validate_sub_download_name(v),
+            "订阅下载文件名格式无效（仅支持 1-64 位字母、数字、._-）",
+        ),
+        "ipv4": lambda v: _zh_validate(
+            lambda: validate_ipv4(v),
+            "VPS 公网 IPv4 格式无效（如 203.0.113.10）",
+        ),
+    }
+    owner_token: SecretStr | None = None
+    for name, label, kind, tty_default in _PROMPTED_FIELDS:
+        applicable = (
+            kind == "always"
+            or (kind == "cloudflare" and spec.cdn_provider == "cloudflare")
+            or (kind == "reality" and spec.direct_reality)
+            or (kind == "cloudfront" and spec.cdn_provider == "cloudfront")
+        )
+        if not applicable:
+            continue
+        if name == "ipv4":
+            owner_token = prompt_secret(
+                io,
+                "订阅访问密码（Owner Token，用于订阅链接 ?token=... 鉴权；"
+                "8-128位字母/数字/._~-，输入不回显，直接回车自动生成）",
+                env_var=OWNER_TOKEN_ENV,
+                default=secrets.token_urlsafe(24) if interactive else None,
+                validator=lambda secret: _zh_validate(
+                    lambda: validate_token_value(secret.reveal()),
+                    "Owner Token 格式无效（需 8-128 位字母、数字或 . _ ~ -）",
+                ),
+            )
+        explicit = defaults.get(name)
+        zone = fields.get("cf_zone")
+        if name == "ipv4":
+            fallback = detected_ipv4
+        elif name in _ZONE_SUBDOMAIN_PREFIXES and zone:
+            fallback = f"{_ZONE_SUBDOMAIN_PREFIXES[name]}.{zone}"
+        else:
+            fallback = tty_default
+        default = (
+            explicit
+            if isinstance(explicit, str) and explicit
+            else (fallback if interactive else None)
+        )
+        fields[name] = prompt_text(
+            io,
+            label,
+            default=default,
+            validator=field_validators[name],
+        )
     cf_token = prompt_secret(
         io,
         "Cloudflare API Token（输入不回显）",
@@ -292,15 +393,6 @@ def collect_install_answers(
         validator=lambda secret: _zh_validate(
             lambda: validate_cf_token(secret),
             "Cloudflare API Token 格式无效（需 20-512 位字母、数字、_ 或 -）",
-        ),
-    )
-    owner_token = prompt_secret(
-        io,
-        "Owner Token（订阅密码，8-128位字母/数字/._~-，输入不回显）",
-        env_var=OWNER_TOKEN_ENV,
-        validator=lambda secret: _zh_validate(
-            lambda: validate_token_value(secret.reveal()),
-            "Owner Token 格式无效（需 8-128 位字母、数字或 . _ ~ -）",
         ),
     )
     if cf_token is None or owner_token is None:
@@ -319,73 +411,17 @@ def collect_install_answers(
         )
         if aws_secret is None:
             raise UserInputError("安装需要 AWS Secret Access Key")
-    detected_ipv4: str | None = None
-    if http is not None and interactive and not defaults.get("ipv4"):
-        for url in ("https://api.ipify.org", "https://ipv4.icanhazip.com", "https://v4.ident.me"):
-            try:
-                response = http.request("GET", url, timeout=3.0)
-                ip = validate_ipv4(response.body.decode("utf-8", errors="ignore").strip())
-                if response.status == 200 and not is_ssrf_private_ipv4(ip):
-                    detected_ipv4 = ip
-                    break
-            except (EasyXError, OSError):
-                continue
-    fields: dict[str, str] = {}
-    field_validators: Mapping[str, Callable[[str], str]] = {
-        "cf_zone": lambda v: _validate_fqdn_choice("cf_zone", v, fields, ()),
-        "cf_node_domain": lambda v: _validate_fqdn_choice(
-            "cf_node_domain", v, fields, ("cf_zone",)
-        ),
-        "cf_node_prefix": lambda v: _validate_node_choice("cf_node_prefix", v, fields),
-        "sub_download_name": lambda v: _zh_validate(
-            lambda: validate_sub_download_name(v),
-            "订阅下载文件名格式无效（仅支持 1-64 位字母、数字、._-）",
-        ),
-        "ipv4": lambda v: _zh_validate(
-            lambda: validate_ipv4(v),
-            "VPS 公网 IPv4 格式无效（如 203.0.113.10）",
-        ),
-        "direct_domain": lambda v: _validate_fqdn_choice(
-            "direct_domain", v, fields, ("cf_zone", "cf_node_domain")
-        ),
-        "direct_node_name": lambda v: _validate_node_choice(
-            "direct_node_name", v, fields, "cf_node_prefix"
-        ),
-        "subscription_domain": lambda v: _validate_fqdn_choice(
-            "subscription_domain", v, fields, ("cf_zone", "direct_domain")
-        ),
-        "cf_origin_domain": lambda v: _validate_fqdn_choice(
-            "cf_origin_domain", v, fields, ("cf_zone", "subscription_domain")
-        ),
-    }
-    for name, label, kind, tty_default in _PROMPTED_FIELDS:
-        applicable = (
-            kind == "always"
-            or (kind == "cloudflare" and spec.cdn_provider == "cloudflare")
-            or (kind == "reality" and spec.direct_reality)
-            or (kind == "cloudfront" and spec.cdn_provider == "cloudfront")
-        )
-        if not applicable:
-            continue
-        explicit = defaults.get(name)
-        fallback = detected_ipv4 if name == "ipv4" else tty_default
-        default = (
-            explicit
-            if isinstance(explicit, str) and explicit
-            else (fallback if interactive else None)
-        )
-        fields[name] = prompt_text(
-            io,
-            label,
-            default=default,
-            validator=field_validators[name],
-        )
-    if spec.cdn_provider == "cloudfront" and "cf_node_domain" not in fields:
         explicit_cf_node = defaults.get("cf_node_domain")
         fields["cf_node_domain"] = (
-            explicit_cf_node
+            field_validators["cf_node_domain"](explicit_cf_node)
             if isinstance(explicit_cf_node, str) and explicit_cf_node
             else fields["subscription_domain"]
+        )
+        explicit_origin = defaults.get("cf_origin_domain")
+        fields["cf_origin_domain"] = (
+            field_validators["cf_origin_domain"](explicit_origin)
+            if isinstance(explicit_origin, str) and explicit_origin
+            else fields["direct_domain"]
         )
     return InstallAnswers(
         protocol=protocol,

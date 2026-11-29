@@ -25,6 +25,7 @@ from easy_x.domain.constants import (
     PORT_LOCAL_CDN_BACKEND,
     PORT_PUBLIC_HTTPS,
     STATE_SCHEMA_VERSION,
+    TOKEN_VALUE_RE,
 )
 from easy_x.domain.errors import CloudApiError, ExternalCommandError
 from easy_x.domain.models import (
@@ -1152,14 +1153,14 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
         lines=[
             "2",
             "example.com",
+            "direct.example.com",
             "node.example.com",
+            "direct-edge",
             "edge",
             "main",
             "203.0.113.10",
-            "direct.example.com",
-            "direct-edge",
         ],
-        secrets=[_CF_TOKEN, _OWNER_TOKEN],
+        secrets=[_OWNER_TOKEN, _CF_TOKEN],
     )
     out = StringIO()
     err = StringIO()
@@ -1178,6 +1179,12 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
     assert "1. reality-cloudfront" in rendered
     assert "2. reality-cloudflare" in rendered
     assert rendered.index("1. reality-cloudfront") < rendered.index("部署模式（1-2 或协议名）")
+    assert rendered.index("直连域名") < rendered.index("CDN 节点域名")
+    assert rendered.index("CDN 节点域名") < rendered.index("直连节点名称")
+    assert rendered.index("直连节点名称") < rendered.index("CDN 节点名称")
+    assert rendered.index("订阅下载文件名") < rendered.index("订阅访问密码")
+    assert rendered.index("订阅访问密码") < rendered.index("VPS 公网 IPv4")
+    assert rendered.index("VPS 公网 IPv4") < rendered.index("Cloudflare API Token")
     assert json.loads(out.getvalue())["protocol"] == "reality-cloudflare"
 
 
@@ -1217,22 +1224,21 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
             "9",  # invalid mode number -> retries
             "reality-foo",  # unknown protocol name -> retries in Chinese
             "1",  # reality-cloudfront
-            _AWS_KEY,
             "bad-zone",  # invalid fqdn -> retries
             "example.com",
+            "direct.example.com",
+            "direct.example.com",  # conflicts with direct_domain -> retries
+            "sub.example.com",
+            "",  # accept default direct node name ("reality")
             "",  # accept default cdn node prefix ("cdn")
             "",  # accept default sub download name ("easy_x")
             "",  # accept auto-detected IPv4 ("203.0.113.10")
-            "direct.example.com",
-            "",  # accept default direct node name ("reality")
-            "direct.example.com",  # conflicts with direct_domain -> retries
-            "sub.example.com",
-            "origin.example.com",
+            _AWS_KEY,
         ],
         secrets=[
-            _CF_TOKEN,
             "short",  # invalid owner token -> retries
             _OWNER_TOKEN,
+            _CF_TOKEN,
             _AWS_SECRET,
         ],
     )
@@ -1251,6 +1257,7 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
     assert code == 0, err.getvalue() or out.getvalue()
     rendered = "".join(io.written)
     assert "CDN 节点域名" not in rendered
+    assert "回源域名" not in rendered
     assert "VPS 公网 IPv4（默认 203.0.113.10）" in rendered
     assert "部署模式无效（请输入 1、2 或协议名）" in rendered
     assert "unknown protocol" not in rendered
@@ -1267,6 +1274,7 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
     assert state.sub_download_name == "easy_x"
     assert state.direct_node_name == "reality"
     assert state.cf_node_domain == "sub.example.com"
+    assert state.cf_origin_domain == "direct.example.com"
 
 
 def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> None:
@@ -1302,14 +1310,14 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
         lines=[
             "2",
             "example.com",
+            "direct.example.com",
             "node.example.com",
+            "reality",
             "cdn",
             "easy_x",
             "203.0.113.10",
-            "direct.example.com",
-            "reality",
         ],
-        secrets=[_CF_TOKEN, _OWNER_TOKEN],
+        secrets=[_OWNER_TOKEN, _CF_TOKEN],
     )
     out = StringIO()
     err = StringIO()
@@ -1328,6 +1336,168 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
     assert "VPS 公网 IPv4（默认" not in rendered
     assert "10.0.0.1" not in rendered
     assert host.state_store.load_state().vps_public_ipv4 == "203.0.113.10"
+
+
+def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_owner_token(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+
+    class _IpDetectHttp(_Http):
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str] | None = None,
+            body: bytes | None = None,
+            timeout: float = 30.0,
+            resolve_ip: str | None = None,
+            ca_file: Path | None = None,
+        ) -> HttpResponse:
+            if "api.ipify.org" in url:
+                return HttpResponse(status=200, headers={}, body=b"203.0.113.10\n")
+            return super().request(
+                method,
+                url,
+                headers=headers,
+                body=body,
+                timeout=timeout,
+                resolve_ip=resolve_ip,
+                ca_file=ca_file,
+            )
+
+    host.container = replace(host.container, http=_IpDetectHttp(host.paths.camouflage_dir))
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "",  # default mode 1 (reality-cloudfront)
+            "example.com",  # cf_zone
+            "",  # default direct_domain ("direct.example.com")
+            "",  # default subscription_domain ("sub.example.com")
+            "",  # default direct_node_name ("reality")
+            "",  # default cf_node_prefix ("cdn")
+            "",  # default sub_download_name ("easy_x")
+            "",  # default detected ipv4 ("203.0.113.10")
+            _AWS_KEY,
+        ],
+        secrets=[
+            "",  # auto-generate owner_token
+            _CF_TOKEN,
+            _AWS_SECRET,
+        ],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "部署模式（1-2 或协议名）（默认 1）" in rendered
+    assert "直连域名（一级子域名，如 direct.example.com）（默认 direct.example.com）" in rendered
+    assert "默认 sub.example.com" in rendered
+    assert "直连节点名称（客户端显示名，如 reality）（默认 reality）" in rendered
+    assert "CDN 节点名称（客户端显示名，如 cdn）（默认 cdn）" in rendered
+    assert "订阅下载文件名（仅字母/数字/._-，如 easy_x）（默认 easy_x）" in rendered
+    assert "直接回车自动生成" in rendered
+    assert "回源域名" not in rendered
+    state = host.state_store.load_state()
+    assert state.protocol is ProtocolId.REALITY_CLOUDFRONT
+    assert state.direct_domain == "direct.example.com"
+    assert state.cf_origin_domain == "direct.example.com"
+    assert state.subscription_domain == "sub.example.com"
+    assert state.cf_node_domain == "sub.example.com"
+    assert state.direct_node_name == "reality"
+    assert state.cf_node_prefix == "cdn"
+    assert state.sub_download_name == "easy_x"
+    assert state.vps_public_ipv4 == "203.0.113.10"
+    generated_token = state.owner_token.reveal()
+    assert TOKEN_VALUE_RE.match(generated_token) is not None
+    assert generated_token not in out.getvalue()
+    assert generated_token not in rendered
+
+
+def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "2",
+            "example.com",
+            "",  # default direct_domain ("direct.example.com")
+            "",  # default cf_node_domain ("node.example.com")
+            "",  # default direct_node_name ("reality")
+            "",  # default cf_node_prefix ("cdn")
+            "",  # default sub_download_name ("easy_x")
+            "203.0.113.10",
+        ],
+        secrets=["", _CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "CDN 节点域名（一级子域名，如 node.example.com）（默认 node.example.com）" in rendered
+    state = host.state_store.load_state()
+    assert state.protocol is ProtocolId.REALITY_CLOUDFLARE
+    assert state.direct_domain == "direct.example.com"
+    assert state.cf_node_domain == "node.example.com"
+    assert state.direct_node_name == "reality"
+    assert state.cf_node_prefix == "cdn"
+    assert state.sub_download_name == "easy_x"
+    assert TOKEN_VALUE_RE.match(state.owner_token.reveal()) is not None
+
+
+def test_install_mode_one_non_interactive_defaults_cf_origin_domain_to_direct_domain(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    argv = [
+        "install",
+        "--protocol",
+        "reality-cloudfront",
+        "--ipv4",
+        "203.0.113.10",
+        "--cf-zone",
+        "example.com",
+        "--direct-domain",
+        "direct.example.com",
+        "--direct-node-name",
+        "direct-edge",
+        "--subscription-domain",
+        "sub.example.com",
+        "--cf-node-prefix",
+        "edge",
+        "--sub-download-name",
+        "main",
+        "--json",
+    ]
+    code, out, err = _run(argv, host=host, env=_install_env())
+    assert code == 0, err or out
+    state = host.state_store.load_state()
+    assert state.cf_origin_domain == "direct.example.com"
+    assert state.cf_node_domain == "sub.example.com"
 
 
 def test_install_mode_one_reboot_hour_and_secrecy(tmp_path: Path) -> None:
