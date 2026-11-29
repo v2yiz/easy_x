@@ -775,7 +775,6 @@ def _install_argv(*extra: str) -> list[str]:
         "--sub-download-name",
         "main",
         *extra,
-        "--non-interactive",
         "--json",
     ]
 
@@ -1098,6 +1097,26 @@ def test_install_requires_tokens_without_prompting(tmp_path: Path) -> None:
     )
 
 
+def test_install_rejects_non_interactive_flag_and_invalid_protocol_in_chinese(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host = _Host(tmp_path / "root")
+    code, out, _ = _run(["install", "--non-interactive"], host=host)
+    assert code == 2
+    assert out == ""
+    assert "--non-interactive" in capsys.readouterr().err
+
+    code, out, _ = _run(
+        _install_argv("--protocol", "reality-foo"),
+        host=host,
+        env=_install_env(),
+    )
+    assert code == 2
+    error = json.loads(out)["error"]
+    assert "部署模式无效" in error
+    assert "unknown protocol" not in error
+
+
 def test_install_auto_initializes_uninitialized_host(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     code, out, err = _run(
@@ -1124,6 +1143,191 @@ def test_install_auto_initializes_uninitialized_host(tmp_path: Path) -> None:
     assert "host.apt" in host.calls.entries
     assert "host.ssh:22222" in host.calls.entries
     assert host.paths.state_file.exists()
+
+
+def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "2",
+            "example.com",
+            "node.example.com",
+            "edge",
+            "main",
+            "203.0.113.10",
+            "direct.example.com",
+            "direct-edge",
+        ],
+        secrets=[_CF_TOKEN, _OWNER_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "1. reality-cloudfront" in rendered
+    assert "2. reality-cloudflare" in rendered
+    assert rendered.index("1. reality-cloudfront") < rendered.index("部署模式（1-2 或协议名）")
+    assert json.loads(out.getvalue())["protocol"] == "reality-cloudflare"
+
+
+def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_retries(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+
+    class _IpDetectHttp(_Http):
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str] | None = None,
+            body: bytes | None = None,
+            timeout: float = 30.0,
+            resolve_ip: str | None = None,
+            ca_file: Path | None = None,
+        ) -> HttpResponse:
+            if "api.ipify.org" in url:
+                return HttpResponse(status=200, headers={}, body=b"203.0.113.10\n")
+            return super().request(
+                method,
+                url,
+                headers=headers,
+                body=body,
+                timeout=timeout,
+                resolve_ip=resolve_ip,
+                ca_file=ca_file,
+            )
+
+    host.container = replace(host.container, http=_IpDetectHttp(host.paths.camouflage_dir))
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "9",  # invalid mode number -> retries
+            "reality-foo",  # unknown protocol name -> retries in Chinese
+            "1",  # reality-cloudfront
+            _AWS_KEY,
+            "bad-zone",  # invalid fqdn -> retries
+            "example.com",
+            "",  # accept default cdn node prefix ("cdn")
+            "",  # accept default sub download name ("easy_x")
+            "",  # accept auto-detected IPv4 ("203.0.113.10")
+            "direct.example.com",
+            "",  # accept default direct node name ("reality")
+            "direct.example.com",  # conflicts with direct_domain -> retries
+            "sub.example.com",
+            "origin.example.com",
+        ],
+        secrets=[
+            _CF_TOKEN,
+            "short",  # invalid owner token -> retries
+            _OWNER_TOKEN,
+            _AWS_SECRET,
+        ],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "CDN 节点域名" not in rendered
+    assert "VPS 公网 IPv4（默认 203.0.113.10）" in rendered
+    assert "部署模式无效（请输入 1、2 或协议名）" in rendered
+    assert "unknown protocol" not in rendered
+    assert "Cloudflare 根域名格式无效（请填写合法域名，如 example.com）" in rendered
+    assert "cf_zone" not in rendered
+    assert "Owner Token 格式无效" in rendered
+    assert "owner_token" not in rendered
+    assert "订阅域名不能与直连域名（direct.example.com）相同" in rendered
+    assert "输入无效" in rendered
+    state = host.state_store.load_state()
+    assert state.protocol is ProtocolId.REALITY_CLOUDFRONT
+    assert state.vps_public_ipv4 == "203.0.113.10"
+    assert state.cf_node_prefix == "cdn"
+    assert state.sub_download_name == "easy_x"
+    assert state.direct_node_name == "reality"
+    assert state.cf_node_domain == "sub.example.com"
+
+
+def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+
+    class _PrivateIpHttp(_Http):
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str] | None = None,
+            body: bytes | None = None,
+            timeout: float = 30.0,
+            resolve_ip: str | None = None,
+            ca_file: Path | None = None,
+        ) -> HttpResponse:
+            if "api.ipify.org" in url:
+                return HttpResponse(status=200, headers={}, body=b"10.0.0.1\n")
+            return super().request(
+                method,
+                url,
+                headers=headers,
+                body=body,
+                timeout=timeout,
+                resolve_ip=resolve_ip,
+                ca_file=ca_file,
+            )
+
+    host.container = replace(host.container, http=_PrivateIpHttp(host.paths.camouflage_dir))
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "2",
+            "example.com",
+            "node.example.com",
+            "cdn",
+            "easy_x",
+            "203.0.113.10",
+            "direct.example.com",
+            "reality",
+        ],
+        secrets=[_CF_TOKEN, _OWNER_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "VPS 公网 IPv4（默认" not in rendered
+    assert "10.0.0.1" not in rendered
+    assert host.state_store.load_state().vps_public_ipv4 == "203.0.113.10"
 
 
 def test_install_mode_one_reboot_hour_and_secrecy(tmp_path: Path) -> None:

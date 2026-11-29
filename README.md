@@ -53,10 +53,10 @@ Host *
 ## 一键安装
 
 ```bash
-sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh) install'
+bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh) install
 ```
 
-> 自定义 SSH 端口或 BBR 加速等参数，见 [运维与排障指南](docs/operations-guide.md) 与 `easy_x install --help`。
+> 需 `root` 权限，普通用户请先执行 `sudo -i` 切至 `root` 后运行。自定义 SSH 端口或 BBR 加速等参数，见 [运维与排障指南](docs/operations-guide.md) 与 `easy_x install --help`。
 
 ---
 

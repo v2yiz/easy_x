@@ -233,9 +233,7 @@ def _cmd_install(
     tcp_acceleration, ssh_port = _parse_init_options(args)
     if StateStore(container.fs, container.paths).state_exists():
         raise StateError("已存在 state.json，拒绝覆盖已安装节点")
-    answers = collect_install_answers(
-        io, vars(args), non_interactive=bool(args.non_interactive)
-    )
+    answers = collect_install_answers(io, vars(args), http=container.http)
     result = install.run_install(
         container,
         install.InstallRequest.from_answers(
@@ -709,7 +707,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     install_parser.add_argument("--camouflage-seed", type=int, default=1)
     install_parser.add_argument("--verify-public", action="store_true")
-    install_parser.add_argument("--non-interactive", action="store_true", help=argparse.SUPPRESS)
     install_parser.add_argument("--json", action="store_true")
 
     _add_json(sub.add_parser("status", help="查看部署状态"))
