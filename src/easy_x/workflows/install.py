@@ -26,6 +26,7 @@ from easy_x.domain.models import (
     SecretStr,
     State,
     SubscriptionConfig,
+    TcpAcceleration,
 )
 from easy_x.domain.topology import ProtocolId, get_topology
 from easy_x.domain.validators import (
@@ -51,7 +52,7 @@ from easy_x.workflows.container import (
     CADDY_UNIT,
     ServiceContainer,
 )
-from easy_x.workflows.host_init import require_initialized
+from easy_x.workflows.host_init import run_init
 from easy_x.workflows.journal import InstallJournal
 from easy_x.workflows.state_store import StateStore
 from easy_x.workflows.subscription_txn import (
@@ -89,6 +90,8 @@ class InstallRequest:
     cf_origin_domain: str | None = None
     aws_access_key_id: str | None = None
     aws_secret_access_key: SecretStr | None = None
+    tcp_acceleration: TcpAcceleration | None = None
+    ssh_port: int | None = None
     scheduled_reboot_enabled: bool = False
     scheduled_reboot_hour: int | None = None
     camouflage_archetype: CamouflageArchetype = "studio"
@@ -110,6 +113,8 @@ class InstallRequest:
         camouflage: CamouflageArchetype,
         camouflage_seed: int,
         verify_public: bool,
+        tcp_acceleration: TcpAcceleration | None = None,
+        ssh_port: int | None = None,
     ) -> "InstallRequest":
         """Build one install request from the prompted answers and the CLI options."""
         return cls(
@@ -131,6 +136,8 @@ class InstallRequest:
             cf_origin_domain=answers.get("cf_origin_domain"),
             aws_access_key_id=aws_access_key_id,
             aws_secret_access_key=aws_secret_access_key,
+            tcp_acceleration=tcp_acceleration,
+            ssh_port=ssh_port,
             scheduled_reboot_enabled=scheduled_reboot_hour is not None,
             scheduled_reboot_hour=scheduled_reboot_hour,
             camouflage_archetype=camouflage,
@@ -262,7 +269,13 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
         store = StateStore(container.fs, paths)
         if store.state_exists():
             raise StateError("已存在 state.json，拒绝覆盖已安装节点")
-        mode = require_initialized(container).tcp_acceleration
+        init_result = run_init(
+            container,
+            tcp_acceleration=request.tcp_acceleration,
+            ssh_port=request.ssh_port,
+            arch=request.arch,
+        )
+        mode = init_result.marker.tcp_acceleration
         journal = InstallJournal(store, container)
         progress = journal.start_or_resume(request.protocol)
         # --- install identity (resume compatible, otherwise fresh) -----------------
@@ -716,5 +729,5 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
         state=state,
         subscription=subscription,
         retained_cloud_inventory=progress.retained_cloud_inventory,
-        warnings=(*cloud.warnings, *local_warnings),
+        warnings=(*init_result.warnings, *cloud.warnings, *local_warnings),
     )

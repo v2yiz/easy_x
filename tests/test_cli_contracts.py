@@ -1094,12 +1094,40 @@ def test_install_requires_tokens_without_prompting(tmp_path: Path) -> None:
         ),
         host=host,
     )
-    assert code == 4
-    assert "sudo easy_x init" in json.loads(out)["error"]
+    assert code == 2
+    assert "非交互模式缺少必填项" in json.loads(out)["error"]
     assert not any(
         entry.startswith(("host.apt", "cloudflare", "certbot", "cores"))
         for entry in host.calls.entries
     )
+
+
+def test_install_auto_initializes_uninitialized_host(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    code, out, err = _run(
+        _install_argv(
+            "--protocol",
+            "reality-cloudflare",
+            "--direct-domain",
+            "direct.example.com",
+            "--direct-node-name",
+            "direct-edge",
+            "--tcp-acceleration",
+            "bbr",
+            "--ssh-port",
+            "22222",
+        ),
+        host=host,
+        env=_install_env(),
+    )
+    assert code == 0, err or out
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.tcp_acceleration == "bbr"
+    assert marker.ssh_port == 22222
+    assert "host.apt" in host.calls.entries
+    assert "host.ssh:22222" in host.calls.entries
+    assert host.paths.state_file.exists()
 
 
 def test_install_mode_one_reboot_hour_and_secrecy(tmp_path: Path) -> None:

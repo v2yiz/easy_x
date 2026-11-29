@@ -44,7 +44,7 @@ sudo easy_x apply-cloud
 
 | 命令 | 功能说明 |
 | :--- | :--- |
-| `sudo easy_x init [--tcp-acceleration skyline\|bbr\|default] [--ssh-port N] [--force]` | **主机初始化（一次性）**：基础 apt 包、Swap、IPv6/TCP 加速、SSH 端口、Fail2ban、UFW 基线与装前快照；成功后写 `/var/lib/easy_x/host-init.json`。重复执行是幂等 no-op（`status=already_initialized`，退出码 `0`），只有 `--force` 才重放修复 |
+| `sudo easy_x init [--tcp-acceleration skyline\|bbr\|default] [--ssh-port N]` | **主机初始化（一次性）**：基础 apt 包、Swap、IPv6/TCP 加速、SSH 端口、Fail2ban、UFW 基线与装前快照；成功后写 `/var/lib/easy_x/host-init.json`。重复执行是幂等 no-op（`status=already_initialized`，退出码 `0`） |
 | `sudo easy_x status` | 查看核心与 Caddy 服务状态、本月 CDN 流量、Skyline 状态（`skyline_status`）与脱敏后的 `state.json` |
 | `sudo easy_x show`（别名 `subscription`） | 查看订阅链接（默认脱敏为 `?token=***`，加 `--reveal-tokens` 显示明文）与节点 URI |
 | `sudo easy_x apply` | **纯本机重建**：刷新核心配置、重载服务并发布订阅产物（不请求云端 API） |
@@ -63,20 +63,19 @@ sudo easy_x apply-cloud
 
 ## 3. 系统初始化（`easy_x init`）、TCP 加速与 SSH 端口
 
-主机初始化是独立阶段：`sudo easy_x init` 完成基础 apt 包、UFW 装前快照、IPv6/TCP 加速、Swap、SSH 端口迁移、Fail2ban 与 UFW 启用，复核通过后写入 `/var/lib/easy_x/host-init.json`；`easy_x install` 只部署节点并校验该标记（缺失或运行态不符时退出码 `4`，并提示 `sudo easy_x init`）。`uninstall` 与 `cleanup-partial` 只回滚节点侧，初始化产物（Swap、`/etc/sysctl.d/99-easy_x.conf`、Skyline/Zabbly/qdisc、SSH drop-in、Fail2ban jail、UFW 基线与装前快照、全部 apt 包、初始化标记）一律保留，因此卸载后可直接重跑 `install`。
+主机初始化会在首次 `sudo easy_x install` 时自动完成（也可单独执行 `sudo easy_x init` 预先初始化或修复）：写入基础 apt 包、UFW 装前快照、IPv6/TCP 加速、Swap、SSH 端口迁移、Fail2ban 与 UFW 启用，复核通过后保存 `/var/lib/easy_x/host-init.json`；若主机已存在初始化标记，再次执行 `install` 会校验该标记与运行态不变量（漂移或参数冲突时拒绝）。`uninstall` 与 `cleanup-partial` 只回滚节点侧，初始化产物（Swap、`/etc/sysctl.d/99-easy_x.conf`、Skyline/Zabbly/qdisc、SSH drop-in、Fail2ban jail、UFW 基线与装前快照、全部 apt 包、初始化标记）一律保留，因此卸载后可直接重跑 `install`。
 
 - **从 0.1.1 升级**：更新代码后先执行一次 `sudo easy_x init --tcp-acceleration <state.json 中的 tcp_acceleration>` 认领主机（幂等重放并写标记），再重启或续装；待重启的 Skyline 主机若在认领前重启，开机单元会因缺标记报错，认领后手动执行一次 `sudo easy_x tcp-resume` 即可。
-- **`--force` 的边界**：只能重放同一加速模式并按显式 `--ssh-port` 修复/迁移端口；不支持借 `init` 在 `skyline`/`bbr`/`default` 之间切换。已存在 easy_x SSH drop-in 时，`init` 必须显式传 `--ssh-port`（文案会给出期望端口）。半途失败（例如 apt 或 sysctl 中途出错）会留下 UFW 装前快照但没有初始化标记；此时无参重跑 `init` **不会**默认回落 `skyline`，而是要求显式传 `--tcp-acceleration`。
-- **损坏的装前快照**：`--force` 重建前会把原始字节另存为 `ufw-preinstall.snapshot.json.invalid.bak`（`0600`），该备份不参与校验、不随卸载删除，需要时人工归档或移走。
+- **半途初始化边界**：不支持借 `init` 在 `skyline`/`bbr`/`default` 之间切换。半途失败（例如 apt 或 sysctl 中途出错）会留下 UFW 装前快照但没有初始化标记；此时无参重跑 `install` / `init` **不会**默认回落 `skyline`，而是要求显式传 `--tcp-acceleration`。
 
-- **TCP 加速（默认 Skyline Speeder）**：`easy_x init` 默认 `--tcp-acceleration skyline`，安装 Skyline Speeder `v0.5.1` 并将拥塞控制切到 `skyline_cc`，同时把默认出口网卡的根队列替换为 `fq`（可逆队列才会替换，改动前快照保存在 `/var/lib/easy_x/qdisc-backups/`）。
+- **TCP 加速（默认 Skyline Speeder）**：首次 `install` / `init` 默认 `--tcp-acceleration skyline`，安装 Skyline Speeder `v0.5.1` 并将拥塞控制切到 `skyline_cc`，同时把默认出口网卡的根队列替换为 `fq`（可逆队列才会替换，改动前快照保存在 `/var/lib/easy_x/qdisc-backups/`）。
   - **内核低于 6.12**：先按 `/etc/os-release` 的发行版代号配置 Zabbly 6.12+ LTS 内核源（启用 UEFI Secure Boot 的主机会拒绝安装未签名内核），然后写入 `/var/lib/easy_x/kernel-reboot-required` 与 `easy_x-skyline-setup.service`。重启后执行 `sudo easy_x tcp-resume`（该单元也会在开机时自动执行）完成 Skyline 安装；若重启后内核仍低于 6.12，`tcp-resume` 直接报错而不会再次触发内核升级。
-  - **可选模式（仅在 init 首次执行或认领时给出）**：`--tcp-acceleration bbr` 保持 BBR + `fq`；`--tcp-acceleration default` 或 `--no-bbr` 只做 IPv6 禁用。`--no-bbr` 与显式 `skyline` / `bbr` 互斥，同时传入会以退出码 `2` 拒绝；模式写入标记后不再支持切换。
+  - **可选模式（仅在首次 `install`、`init` 或认领时给出）**：`--tcp-acceleration bbr` 保持 BBR + `fq`；`--tcp-acceleration default` 或 `--no-bbr` 只做 IPv6 禁用。`--no-bbr` 与显式 `skyline` / `bbr` 互斥，同时传入会以退出码 `2` 拒绝；模式写入标记后不再支持切换。
   - **单一 sysctl 文件**：无论哪种模式，TCP 与 IPv6 设置都只写入 `/etc/sysctl.d/99-easy_x.conf`，避免多个 `99-*` 文件互相覆盖（`99-easy_x-tcp.conf` 会先于 `99-easy_x.conf` 被 `sysctl --system` 读取）。
 - **低配服务器**：内存小于标准阈值时自动按需在 `/etc/fstab` 配置 Swap，降低升级或证书操作时的内存压力。
-- **SSH 端口迁移**：若 `easy_x init` 时传入 `--ssh-port <port>`，会写入 `/etc/ssh/sshd_config.d/99-easy_x-port.conf`、通过 `sshd -t` 校验并 `systemctl reload ssh`，同时配置 UFW 与 Fail2ban（`/etc/fail2ban/jail.d/99-easy_x-sshd.conf`）。
+- **SSH 端口迁移**：若首次 `install` 或 `init` 时传入 `--ssh-port <port>`，会写入 `/etc/ssh/sshd_config.d/99-easy_x-port.conf`、通过 `sshd -t` 校验并 `systemctl reload ssh`，同时配置 UFW 与 Fail2ban（`/etc/fail2ban/jail.d/99-easy_x-sshd.conf`）。
   - **套接字激活镜像**：若 `ssh.socket` 处于 active 或 enabled（部分 Ubuntu 24.04+ 镜像默认），端口由 socket 单元决定，`init` 会在**任何变更之前**直接拒绝迁移并给出恢复步骤：`systemctl disable --now ssh.socket && systemctl enable --now ssh.service`，之后再传 `--ssh-port`。
-  - **自带 `Port 22` 的镜像**：`sshd -T` 同时返回 `22` 与新端口时不再整体拒绝，新旧端口会并存监听（外部可达性取决于 UFW/安全组）；目标端口已在监听时不做 socket 检查。
+  - **自带 `Port 22` 的镜像**：`sshd -T` 同时返回 `22` 与新端口时不再整体拒绝，新旧端口会并存监听，且 easy_x 会为所有当前监听端口放行 UFW 规则（如需封闭旧端口请在确认新端口可用后手工删除对应 UFW 规则）；目标端口已在监听时不做 socket 检查。
 
 > [!CAUTION]
 > **SSH 端口提醒**：若变更了 SSH 端口，请务必在云厂商安全组同步放行新 TCP 端口，并使用 `ssh -p <新端口> <用户>@<服务器 IP>` 登录。

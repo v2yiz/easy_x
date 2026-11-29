@@ -2622,3 +2622,43 @@ def test_apply_cloud_reports_an_unreadable_cf_token_file(tmp_path: Path) -> None
 
     with pytest.raises(ConfigError, match="Token 文件无法读取"):
         lifecycle.apply_cloud(host.container)
+
+
+def test_install_auto_initializes_uninitialized_host_and_surfaces_skyline_warning(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    skyline = _Skyline(
+        "pending_reboot", host.root / "etc" / "sysctl.d" / "99-easy_x.conf", host.runner
+    )
+    host.container = replace(host.container, skyline=skyline)  # type: ignore[arg-type]
+    host.runner.listen_ports = set(required_listen_ports(ProtocolId.REALITY_CLOUDFLARE))
+
+    result = install.run_install(host.container, _request(ProtocolId.REALITY_CLOUDFLARE))
+
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.tcp_acceleration == "skyline"
+    assert any("重启" in warning and "tcp-resume" in warning for warning in result.warnings)
+    assert result.state.tcp_acceleration == "skyline"
+    assert host.paths.state_file.exists()
+
+
+def test_install_rejects_conflicting_init_options_on_initialized_host(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host_init.run_init(host.container, tcp_acceleration="bbr")
+
+    with pytest.raises(UserInputError, match="已固定 TCP 加速模式"):
+        install.run_install(
+            host.container,
+            _request(ProtocolId.REALITY_CLOUDFLARE, tcp_acceleration="skyline"),
+        )
+
+    with pytest.raises(UserInputError, match="SSH 端口参数与现有标记不一致") as excinfo:
+        install.run_install(
+            host.container,
+            _request(ProtocolId.REALITY_CLOUDFLARE, ssh_port=22222),
+        )
+
+    assert "--force" not in str(excinfo.value)
+    assert not host.paths.state_file.exists()

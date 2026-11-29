@@ -79,7 +79,7 @@
 > [!NOTE]
 > - **模式 1** 边缘证书由 AWS ACM 托管，Cloudflare 仅作权威 DNS，**只需 Zone Read 与 DNS Edit**。
 > - **模式 2** 橙云回源仍走公网 `443`：Cloudflare 边缘通过请求头改写规则注入 `X-Easy-X-Origin-Key`，Xray 将非 Reality 握手回落给本机 Caddy 校验，不另开回源端口，也不需要 `WebSockets` 开关。`easy_x` 只读校验 `Full (strict)`，不会自动修改 Zone 级设置。
-> - Token 在安装时通过环境变量 `EASY_X_CF_TOKEN` 或隐藏交互输入，以 `0600` 权限安全保存于 `/etc/easy_x/cloudflare.token`。
+> - Token 在安装时通过隐藏交互输入，以 `0600` 权限安全保存于 `/etc/easy_x/cloudflare.token`。
 
 ### 2.2 控制台创建步骤
 
@@ -102,7 +102,7 @@
 1. **注册使用根用户邮箱**：打开 [AWS 独立账号注册入口](https://signin.aws.amazon.com/signup?request_type=register) 完成注册（不适用于 AWS 中国区账号）。
 2. **首次登录选 Root user**：打开 [AWS 管理控制台](https://console.aws.amazon.com/)，用根用户邮箱登录（如显示 IAM 登录页，点击 **Sign in using root user email** 切换）。
 
-- **内存安全使用**：AWS 密钥在安装时输入，**仅暂存于当前进程内存，不落盘**（不写入 `state.json`、日志或订阅）；亦可通过环境变量 `EASY_X_AWS_ACCESS_KEY_ID` 与 `EASY_X_AWS_SECRET_ACCESS_KEY` 预先传入。
+- **内存安全使用**：AWS 密钥在安装时通过交互输入，**仅暂存于当前进程内存，不落盘**（不写入 `state.json`、日志或订阅）。
 - **费用保护**：本机内置 985 GiB 近似流量计量保护，达到阈值自动阻断 CDN 入口（直连、订阅与伪装站不受影响），降低超额扣费风险。
 
 ### 3.2 创建 IAM 策略与专用用户
@@ -172,6 +172,4 @@
    ![AWS IAM 创建访问密钥：选择在 AWS 之外运行的应用程序](img/aws/aws-iam-create-access-key.svg)
 
 3. **设置描述标签**可填 `easy_x-cloudfront`，点击 **创建访问密钥**。
-4. 在 **检索访问密钥** 页面妥善保存密钥对，部署时提供给安装器：
-   - **Access Key ID** → `EASY_X_AWS_ACCESS_KEY_ID`
-   - **Secret Access Key** → `EASY_X_AWS_SECRET_ACCESS_KEY`（仅创建时可查看，离开页面前保存）
+4. 在 **检索访问密钥** 页面妥善保存 **Access Key ID** 与 **Secret Access Key**（仅创建时可查看，离开页面前保存），部署时按提示输入即可。

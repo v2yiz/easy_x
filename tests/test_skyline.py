@@ -517,11 +517,12 @@ def test_init_rejects_no_bbr_together_with_an_explicit_mode() -> None:
     assert "--no-bbr" in err
 
 
-def test_install_no_longer_accepts_host_initialization_flags() -> None:
-    code, out, _ = _run_cli(["install", "--no-bbr"])
+def test_install_rejects_no_bbr_together_with_an_explicit_mode() -> None:
+    code, out, err = _run_cli(["install", "--no-bbr", "--tcp-acceleration", "bbr"])
 
     assert code == 2
     assert out == ""
+    assert "--no-bbr" in err
 
 
 _ZABBLY_PUBLIC_KEY_BUNDLE = "\n".join(

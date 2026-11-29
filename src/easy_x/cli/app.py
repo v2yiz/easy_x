@@ -41,7 +41,6 @@ from easy_x.domain.models import SecretStr, TcpAcceleration
 from easy_x.domain.topology import get_topology
 from easy_x.workflows import cloud_purge, host_init, install, lifecycle, traffic_guard, uninstall
 from easy_x.workflows.container import ServiceContainer
-from easy_x.workflows.host_init import require_initialized
 from easy_x.workflows.state_store import StateStore
 
 DEFAULT_VERSION = "0.2.0"
@@ -170,9 +169,13 @@ def _require_confirmation(io: PromptIO, args: argparse.Namespace, label: str) ->
     raise UserInputError("需要 --yes 或交互确认后才执行该操作")
 
 
-def _cmd_init(
-    args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
-) -> int:
+def _add_init_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--tcp-acceleration", choices=("skyline", "bbr", "default"))
+    parser.add_argument("--no-bbr", action="store_true")
+    parser.add_argument("--ssh-port", type=int)
+
+
+def _parse_init_options(args: argparse.Namespace) -> tuple[TcpAcceleration | None, int | None]:
     if args.no_bbr and args.tcp_acceleration in {"skyline", "bbr"}:
         raise UserInputError("--no-bbr 与 --tcp-acceleration 不能同时指定")
     if args.ssh_port is not None and not 1 <= args.ssh_port <= 65535:
@@ -182,10 +185,17 @@ def _cmd_init(
     )
     if args.no_bbr:
         tcp_acceleration = "default"
+    return tcp_acceleration, args.ssh_port
+
+
+def _cmd_init(
+    args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
+) -> int:
+    tcp_acceleration, ssh_port = _parse_init_options(args)
     result = host_init.run_init(
         container,
         tcp_acceleration=tcp_acceleration,
-        ssh_port=args.ssh_port,
+        ssh_port=ssh_port,
         arch=_resolve_arch(args.arch),
         force=bool(args.force),
     )
@@ -222,9 +232,9 @@ def _cmd_install(
 ) -> int:
     if args.camouflage_seed < 1:
         raise UserInputError("--camouflage-seed 必须 >= 1")
+    tcp_acceleration, ssh_port = _parse_init_options(args)
     if StateStore(container.fs, container.paths).state_exists():
         raise StateError("已存在 state.json，拒绝覆盖已安装节点")
-    require_initialized(container)
     answers = collect_install_answers(
         io, vars(args), non_interactive=bool(args.non_interactive)
     )
@@ -238,6 +248,8 @@ def _cmd_install(
             aws_access_key_id=answers.aws_access_key_id,
             aws_secret_access_key=answers.aws_secret_access_key,
             arch=_resolve_arch(args.arch),
+            tcp_acceleration=tcp_acceleration,
+            ssh_port=ssh_port,
             scheduled_reboot_hour=args.reboot_hour,
             camouflage=args.camouflage,
             camouflage_seed=args.camouflage_seed,
@@ -680,11 +692,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     init_parser = _add_json(sub.add_parser("init", help="初始化服务器（swap、TCP、SSH、防火墙）"))
-    init_parser.add_argument("--tcp-acceleration", choices=("skyline", "bbr", "default"))
-    init_parser.add_argument("--no-bbr", action="store_true")
-    init_parser.add_argument("--ssh-port", type=int)
+    _add_init_options(init_parser)
     init_parser.add_argument("--arch", choices=("amd64", "arm64"))
-    init_parser.add_argument("--force", action="store_true")
+    init_parser.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
     install_parser = sub.add_parser("install", help="安装一种拓扑")
     install_parser.add_argument("--protocol", help="协议名或模式编号 1-2")
     install_parser.add_argument("--ipv4", help="VPS 公网 IPv4")
@@ -697,13 +707,14 @@ def _build_parser() -> argparse.ArgumentParser:
     install_parser.add_argument("--subscription-domain", help="订阅域名")
     install_parser.add_argument("--cf-origin-domain", help="回源域名")
     install_parser.add_argument("--arch", choices=("amd64", "arm64"))
+    _add_init_options(install_parser)
     install_parser.add_argument("--reboot-hour", type=int, choices=range(24))
     install_parser.add_argument(
         "--camouflage", choices=("studio", "docs", "login", "status"), default="studio"
     )
     install_parser.add_argument("--camouflage-seed", type=int, default=1)
     install_parser.add_argument("--verify-public", action="store_true")
-    install_parser.add_argument("--non-interactive", action="store_true")
+    install_parser.add_argument("--non-interactive", action="store_true", help=argparse.SUPPRESS)
     install_parser.add_argument("--json", action="store_true")
 
     _add_json(sub.add_parser("status", help="查看部署状态"))

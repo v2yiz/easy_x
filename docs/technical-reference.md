@@ -65,17 +65,17 @@
 
 ## 3.1 主机初始化生命周期与应用事务边界
 
-部署拆成两个阶段，状态归属互不重叠：
+主机基线与节点应用在状态归属与补偿语义上相互独立：
 
 | 阶段 | 入口 | 产物 | 补偿语义 |
 | :--- | :--- | :--- | :--- |
-| 主机初始化 | `easy_x init` | 基础 apt 包、Swap、`/etc/sysctl.d/99-easy_x.conf`、Skyline/Zabbly/qdisc、SSH drop-in、Fail2ban jail、UFW enabled 与 SSH 规则、装前快照、`/var/lib/easy_x/host-init.json` | 不回退；失败后重跑 `init` 幂等收敛，`--force` 才重放 |
+| 主机初始化 | 首次 `easy_x install`（或 `easy_x init`） | 基础 apt 包、Swap、`/etc/sysctl.d/99-easy_x.conf`、Skyline/Zabbly/qdisc、SSH drop-in、Fail2ban jail、UFW enabled 与 SSH 规则、装前快照、`/var/lib/easy_x/host-init.json` | 不回退（即使由 `install` 触发也不纳入 `journal.py` 补偿）；失败后重跑幂等收敛 |
 | 应用部署 | `easy_x install` | Caddy/Xray 二进制与单元、证书 lineage、订阅产物、伪装站受管文件、维护 timer、mangle 链、probe-log、`443` 规则、`state.json` | `journal.py` 的 `APPLICATION_STEP_ORDER` 逆序补偿；`uninstall`/`cleanup-partial` 同样只回滚本阶段 |
 
 - 初始化标记 `/var/lib/easy_x/host-init.json`（`0600`）：`{"schema_version": 1, "tcp_acceleration": "skyline|bbr|default", "ssh_port": <int|null>}`。`ssh_port` 用显式 `null` 表示“未做过 SSH 端口迁移”，三个键必须齐备，未知键、缺键或类型不符均为 `StateError`。
-- `install` 的前置校验（`workflows/host_init.py::require_initialized`）：标记可解析 → 低内存主机有已激活 swap → sysctl 文件与运行值符合模式 → `sshd -T` 监听标记端口且 drop-in 双向一致（存在 ⇔ 标记非空）→ Fail2ban jail 与 `min(sshd -T 端口)` 一致且服务 active → UFW active 且 `/etc/default/ufw` 的 `IPV6` 不为 `yes`（ufw 读取时统一转小写并去掉引号，`IPV6="NO"` 同样视为关闭 IPv6；缺行时不启用 IPv6） → 装前快照可解析。任一不符以退出码 `4` 拒绝并指向 `easy_x init --force`；Skyline 健康、证书与核心二进制等应用态不在其中。
+- `install` 的初始化衔接（`workflows/host_init.py::run_init` / `require_initialized`）：未存在标记时由 `install` 自动按默认（或本次传入的 `--tcp-acceleration` / `--ssh-port`）完成主机初始化并落盘标记；已存在标记时校验不变量：标记可解析 → 低内存主机有已激活 swap → sysctl 文件与运行值符合模式 → `sshd -T` 监听标记端口且 drop-in 双向一致（存在 ⇔ 标记非空）→ Fail2ban jail 与 `min(sshd -T 端口)` 一致且服务 active → UFW active 且 `/etc/default/ufw` 的 `IPV6` 不为 `yes`（ufw 读取时统一转小写并去掉引号，`IPV6="NO"` 同样视为关闭 IPv6；缺行时不启用 IPv6） → 装前快照可解析。任一不符以退出码 `4` 拒绝；Skyline 健康、证书与核心二进制等应用态不在其中。
 - `tcp_acceleration` 的真源是标记；`state.json` 保留部署时的快照供 `apply`/`status` 使用。`easy_x tcp-resume` 只读标记，因此未安装或已卸载主机的待重启加速也能续装（`easy_x-skyline-setup.service` 的条件是标记 + `kernel-reboot-required`）。
-- 损坏的装前快照在 `--force` 重建前会先另存 `ufw-preinstall.snapshot.json.invalid.bak`（`0600`，不参与校验、不随卸载删除）；备份位已被不同内容占用时拒绝重建并零变更。
+- 损坏的装前快照在重建前会先另存 `ufw-preinstall.snapshot.json.invalid.bak`（`0600`，不参与校验、不随卸载删除）；备份位已被不同内容占用时拒绝重建并零变更。
 
 ---
 
@@ -92,12 +92,12 @@
 
 ## 5. TCP 加速：Skyline Speeder、Zabbly 内核与 `fq` 队列
 
-1. **模式解析**：加速模式由 `easy_x init` 解析并写入 `/var/lib/easy_x/host-init.json` 的 `tcp_acceleration`（真源），`install` 从标记取值写入 `state.json` 的快照字段供 `apply`/`status` 使用；`install` 不再接受 `--tcp-acceleration` / `--no-bbr` / `--ssh-port`。
+1. **模式解析**：加速模式由主机初始化解析并写入 `/var/lib/easy_x/host-init.json` 的 `tcp_acceleration`（真源），`install` 从标记取值写入 `state.json` 的快照字段供 `apply`/`status` 使用；首次未初始化时 `install` 与 `init` 均接受 `--tcp-acceleration` / `--no-bbr` / `--ssh-port`，已存在标记时传参不得与标记冲突。
 2. **单一 sysctl 来源**：`adapters/skyline.py` 与 `adapters/host_init.py` 共用 `/etc/sysctl.d/99-easy_x.conf`。`skyline` 模式下先由 `HostInitializer` 写入 IPv6 禁用项（`enable_bbr=False`），再由 `SkylineManager.apply_tcp_tuning()` 覆盖为 IPv6 + `fq` + 保守 TCP 参数（**不写** `tcp_congestion_control = bbr`），避免第二个文件按字典序被覆盖。
 3. **内核门控**：运行内核 `< 6.12` 时先配置 Zabbly 6.12+ LTS 内核（`adapters/zabbly.py` 校验 `/etc/os-release` 代号、GPG 主密钥指纹、`boot/vmlinuz-*zabbly*` 与 initrd；apt 失败回滚 sources/keyring 后重跑一次 `apt-get update`，内核装好但镜像/initrd 验收失败时一并卸回 `linux-zabbly`，临时密钥文件在 `finally` 中删除，`update-grub` 的返回值会校验），写入 `/var/lib/easy_x/kernel-reboot-required` 并返回 `pending_reboot`；启用 UEFI Secure Boot 时直接拒绝。
 4. **物理队列**：`ensure_physical_fq()` 由 `ip -o -4 route show to default` 取默认出口网卡，用标准库 `json.loads` 解析 `tc -j qdisc`（不依赖 `jq`），仅在可逆无类队列且无 `tc` 过滤器时快照到 `/var/lib/easy_x/qdisc-backups/` 后替换为 `fq`，失败按快照回滚。快照只在文件不存在时写入，反复 `apply` 不会把「安装前队列」覆盖成 `fq`。
 5. **运行态验收**：`skyline-speederd.service` 与 `skyline-speeder-enable.service` 均 active、`net.ipv4.tcp_congestion_control = skyline_cc`、`net.core.default_qdisc = fq` 且物理队列判定为 `fq`；任一失败则停用服务，并把 `/etc/sysctl.d/99-easy_x.conf` **重写回 init 写入的三行 IPv6 禁用基线**（不删文件、不重开 IPv6）后报错。`easy_x status` 输出 `skyline_status`（`active` / `pending_reboot` / `pending_activation` / `degraded`）。
-6. **回滚与卸载**：初始化不回退：`uninstall` 与 `cleanup-partial` 只按 `journal.APPLICATION_STEP_ORDER` 回滚应用步骤，Skyline 服务/内核/qdisc 快照/sysctl 文件一律保留（`SkylineManager` 不提供删除主机基线的原语，也不在任何卸载路径上）；需要还原加速栈时由操作者按现场手工处理，`--force` 只重放初始化、不做反向恢复。
+6. **回滚与卸载**：初始化不回退：`uninstall` 与 `cleanup-partial` 只按 `journal.APPLICATION_STEP_ORDER` 回滚应用步骤，Skyline 服务/内核/qdisc 快照/sysctl 文件一律保留（`SkylineManager` 不提供删除主机基线的原语，也不在任何卸载路径上）；需要还原加速栈时由操作者按现场手工处理，不做反向恢复。
 7. **`apply` 短路自愈**：`.easy-x-installed` 存在且内核达标时，`apply` 只重放 sysctl/队列、拉起单元，健康才清理待重启标记并移除续装单元；不健康时回落一次 `install_and_enable`（幂等重装）以自愈，仍不健康则报错并保留待重启标记，不再无条件重跑安装。
 
 ---

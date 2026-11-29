@@ -95,7 +95,7 @@ def run_init(
                 raise UserInputError("初始化标记已固定 TCP 加速模式，不支持通过 init 切换")
             if ssh_port is not None and ssh_port != marker.ssh_port:
                 raise UserInputError(
-                    "SSH 端口参数与现有标记不一致；确认迁移时请显式使用 --force --ssh-port <port>"
+                    "SSH 端口参数与现有标记不一致，不支持直接变更已固定的 SSH 端口"
                 )
             return HostInitResult(
                 marker=require_initialized(container), status="already_initialized"
