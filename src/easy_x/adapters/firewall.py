@@ -7,7 +7,7 @@ from collections.abc import Collection
 from pathlib import Path
 
 from easy_x.adapters._common import run_checked, validate_port
-from easy_x.domain.errors import StateError, ValidationError
+from easy_x.domain.errors import ConfigError, ValidationError
 from easy_x.ports.system import CommandRunner, FileStore
 
 _ACTIONS = frozenset({"ALLOW", "DENY", "REJECT", "LIMIT"})
@@ -15,14 +15,6 @@ _NUMBERED_PREFIX_RE = re.compile(r"^\[\s*(\d+)\]\s*")
 _IPV6_LINE_RE = re.compile(r"^IPV6=.*$", re.MULTILINE)
 _IPV6_VALUE_RE = re.compile(r"^IPV6=(\S*)\s*$", re.MULTILINE)
 _SNAPSHOT_SCHEMA_VERSION = 1
-
-
-def _set_ipv6_value(text: str, value: str) -> str:
-    line = f"IPV6={value}"
-    if _IPV6_LINE_RE.search(text):
-        return _IPV6_LINE_RE.sub(line, text, count=1)
-    separator = "" if not text or text.endswith("\n") else "\n"
-    return f"{text}{separator}{line}\n"
 
 
 class UfwFirewallManager:
@@ -41,7 +33,15 @@ class UfwFirewallManager:
         self._rule_comment = rule_comment
 
     def disable_ipv6(self) -> None:
-        self._write_defaults(_set_ipv6_value(self._read_defaults(), "no"))
+        """Persist the IPv6=no baseline in the ufw defaults file."""
+        text = self._read_defaults()
+        line = "IPV6=no"
+        if _IPV6_LINE_RE.search(text):
+            text = _IPV6_LINE_RE.sub(line, text, count=1)
+        else:
+            separator = "" if not text or text.endswith("\n") else "\n"
+            text = f"{text}{separator}{line}\n"
+        self._fs.write_atomic(self._ufw_default_config, text.encode("utf-8"), mode=0o644)
 
     def save_preinstall_snapshot(self, snapshot_path: Path) -> None:
         status = run_checked(self._runner, ["ufw", "status", "verbose"])
@@ -121,28 +121,68 @@ class UfwFirewallManager:
     def enable(self) -> None:
         run_checked(self._runner, ["ufw", "--force", "enable"])
 
-    def restore_from_snapshot(self, snapshot_path: Path) -> None:
-        """Revert the ufw state recorded before install, deleting every easy_x rule."""
+    def validate_snapshot(self, snapshot_path: Path) -> None:
+        """Raise unless the pre-install snapshot is a readable schema-1 document."""
+        message = f"UFW 装前快照缺失或无效：{snapshot_path}"
         try:
             loaded: object = json.loads(self._fs.read_text(snapshot_path))
-        except json.JSONDecodeError:
-            raise StateError(f"ufw snapshot is not valid json: {snapshot_path}") from None
-        if not isinstance(loaded, dict):
-            raise StateError(f"ufw snapshot is not a json object: {snapshot_path}")
-        if loaded.get("schema_version") != _SNAPSHOT_SCHEMA_VERSION:
-            raise StateError(f"ufw snapshot schema_version is not supported: {snapshot_path}")
-        active = loaded.get("active")
-        if active is False:
-            # A disabled firewalls lists no rules, so enable it just long enough to purge.
-            self.enable()
-        self.delete_stale_rules()
-        previous_ipv6 = loaded.get("ufw_default_ipv6")
-        if isinstance(previous_ipv6, str):
-            self._write_defaults(_set_ipv6_value(self._read_defaults(), previous_ipv6))
-            if active is True:
-                run_checked(self._runner, ["ufw", "reload"])
-        if active is False:
-            run_checked(self._runner, ["ufw", "--force", "disable"])
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raise ConfigError(message) from None
+        if not isinstance(loaded, dict) or loaded.get("schema_version") != _SNAPSHOT_SCHEMA_VERSION:
+            raise ConfigError(message)
+        if not isinstance(loaded.get("active"), bool) or not isinstance(
+            loaded.get("rules_text"), str
+        ):
+            raise ConfigError(message)
+        ipv6 = loaded.get("ufw_default_ipv6")
+        if ipv6 is not None and not isinstance(ipv6, str):
+            raise ConfigError(message)
+
+    def verify_initialized(self, snapshot_path: Path) -> None:
+        """Raise the first missing UFW baseline the initialization marker promises."""
+        status = run_checked(self._runner, ["ufw", "status", "verbose"]).stdout
+        if not status.lstrip().startswith("Status: active"):
+            raise ConfigError("UFW 未启用")
+        # ufw lowercases every defaults value and strips its quotes (backend.py
+        # ``_get_defaults``) and only keeps IPv6 on while the value reads ``yes``
+        # (backend.py ``use_ipv6``), so ``IPV6="NO"`` is disabled too.
+        ipv6 = _IPV6_VALUE_RE.search(self._read_defaults())
+        if ipv6 is not None and ipv6.group(1).strip().strip("\"'").lower() == "yes":
+            raise ConfigError("UFW 未禁用 IPv6：/etc/default/ufw 的 IPV6 仍为 yes")
+        self.validate_snapshot(snapshot_path)
+
+    def recover_corrupt_snapshot(self, snapshot_path: Path, original: bytes) -> str:
+        """Keep the corrupt bytes as a backup, rebuild the snapshot, return the warning."""
+        backup = Path(f"{snapshot_path}.invalid.bak")
+        if self._fs.exists(backup):
+            try:
+                existing = self._fs.read_bytes(backup)
+            except OSError:
+                raise ConfigError(
+                    f"UFW 装前快照备份位无法读取：{backup}；请确认后移走该文件再重跑 "
+                    "sudo easy_x init --force"
+                ) from None
+            if existing != original:
+                raise ConfigError(
+                    f"UFW 装前快照再次损坏且备份位已被占用：{backup}；"
+                    f"请确认后移走 {backup}；"
+                    "按 §7.1 的执行顺序补齐所需参数后重跑 sudo easy_x init --force"
+                )
+        else:
+            self._fs.write_atomic(backup, original, mode=0o600)
+        self.save_preinstall_snapshot(snapshot_path)
+        try:
+            self.validate_snapshot(snapshot_path)
+        except ConfigError:
+            raise ConfigError(
+                f"UFW 装前快照重建后仍未通过校验：{snapshot_path}；"
+                f"原始损坏快照已另存为 {backup}，请检查文件系统；"
+                "按 §7.1 的执行顺序补齐所需参数后重跑 sudo easy_x init --force"
+            ) from None
+        return (
+            f"UFW 装前快照损坏，已以当前状态重建：{snapshot_path}；"
+            f"原始损坏快照已另存为 {backup}，它不是可恢复的装前基线"
+        )
 
     def _read_defaults(self) -> str:
         """Current /etc/default/ufw content, empty when the file does not exist yet."""
@@ -152,5 +192,3 @@ class UfwFirewallManager:
             else ""
         )
 
-    def _write_defaults(self, text: str) -> None:
-        self._fs.write_atomic(self._ufw_default_config, text.encode("utf-8"), mode=0o644)

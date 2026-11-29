@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from importlib import metadata
 from pathlib import Path
-from typing import Literal, TextIO
+from typing import TextIO, cast
 
 from easy_x.adapters.core_installer import resolve_local_arch
 from easy_x.adapters.fs import AtomicFileStore
@@ -37,15 +37,15 @@ from easy_x.domain.errors import (
     UserInputError,
     VerificationError,
 )
-from easy_x.domain.models import SecretStr
+from easy_x.domain.models import SecretStr, TcpAcceleration
 from easy_x.domain.topology import get_topology
-from easy_x.workflows import cloud_purge, install, lifecycle, traffic_guard, uninstall
+from easy_x.workflows import cloud_purge, host_init, install, lifecycle, traffic_guard, uninstall
 from easy_x.workflows.container import ServiceContainer
+from easy_x.workflows.host_init import require_initialized
 from easy_x.workflows.state_store import StateStore
 
 DEFAULT_VERSION = "0.1.1"
 _TOKEN_QUERY_RE = re.compile(r"(token=)[^&\s]+")
-_ROOT_REQUIRED = "错误：该命令需要 root 权限，请使用 sudo 运行\n"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -71,7 +71,6 @@ _EXIT_CODES: tuple[tuple[type[EasyXError], int], ...] = (
 )
 
 _Handler = Callable[[argparse.Namespace, ServiceContainer, PromptIO, TextIO], int]
-_TcpAcceleration = Literal["skyline", "bbr", "default"]
 
 
 def main(
@@ -99,18 +98,18 @@ def main(
             if args.log_file is not None:
                 return _cmd_hellogfw(args, container, prompt_io, out)
             if not root_check():
-                err.write(_ROOT_REQUIRED)
+                _report_error(args, out, err, "该命令需要 root 权限，请使用 sudo 运行")
                 return 3
             return _cmd_hellogfw(args, _service(container), prompt_io, out)
         if not root_check():
-            err.write(_ROOT_REQUIRED)
+            _report_error(args, out, err, "该命令需要 root 权限，请使用 sudo 运行")
             return 3
         return _HANDLERS[args.command](args, _service(container), prompt_io, out)
     except KeyboardInterrupt:
         err.write("已中断\n")
         return 130
     except EasyXError as exc:
-        err.write(f"错误：{exc}\n")
+        _report_error(args, out, err, str(exc))
         for error_type, exit_code in _EXIT_CODES:
             if isinstance(exc, error_type):
                 return exit_code
@@ -127,6 +126,14 @@ def _service(container: ServiceContainer | None) -> ServiceContainer:
 def _write_json(out: TextIO, payload: Mapping[str, object]) -> None:
     out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     out.flush()
+
+
+def _report_error(args: argparse.Namespace, out: TextIO, err: TextIO, message: str) -> None:
+    """Report one failure as the structured document --json promises, else as text."""
+    if args.json:
+        _write_json(out, {"error": message})
+    else:
+        err.write(f"错误：{message}\n")
 
 
 def _write_lines(out: TextIO, lines: Sequence[str]) -> None:
@@ -162,20 +169,61 @@ def _require_confirmation(io: PromptIO, args: argparse.Namespace, label: str) ->
     raise UserInputError("需要 --yes 或交互确认后才执行该操作")
 
 
-def _cmd_install(
+def _cmd_init(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
     if args.no_bbr and args.tcp_acceleration in {"skyline", "bbr"}:
         raise UserInputError("--no-bbr 与 --tcp-acceleration 不能同时指定")
-    tcp_acceleration: _TcpAcceleration = args.tcp_acceleration or (
-        "default" if args.no_bbr else "skyline"
-    )
     if args.ssh_port is not None and not 1 <= args.ssh_port <= 65535:
         raise UserInputError("--ssh-port 必须位于 1..65535")
+    tcp_acceleration = (
+        None if args.tcp_acceleration is None else cast(TcpAcceleration, args.tcp_acceleration)
+    )
+    if args.no_bbr:
+        tcp_acceleration = "default"
+    result = host_init.run_init(
+        container,
+        tcp_acceleration=tcp_acceleration,
+        ssh_port=args.ssh_port,
+        arch=_resolve_arch(args.arch),
+        force=bool(args.force),
+    )
+    marker = result.marker
+    if args.json:
+        _write_json(
+            out,
+            {
+                "initialized": True,
+                "status": result.status,
+                "tcp_acceleration": marker.tcp_acceleration,
+                "ssh_port": marker.ssh_port,
+                "warnings": list(result.warnings),
+            },
+        )
+        return 0
+    _write_lines(
+        out,
+        [
+            (
+                "服务器初始化已完成（无需变更）"
+                if result.status == "already_initialized"
+                else "服务器初始化已完成"
+            ),
+            *(f"警告：{warning}" for warning in result.warnings),
+            "下一步：sudo easy_x install",
+        ],
+    )
+    return 0
+
+
+def _cmd_install(
+    args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
+) -> int:
     if args.camouflage_seed < 1:
         raise UserInputError("--camouflage-seed 必须 >= 1")
     if StateStore(container.fs, container.paths).state_exists():
         raise StateError("已存在 state.json，拒绝覆盖已安装节点")
+    require_initialized(container)
     answers = collect_install_answers(
         io, vars(args), non_interactive=bool(args.non_interactive)
     )
@@ -189,8 +237,6 @@ def _cmd_install(
             aws_access_key_id=answers.aws_access_key_id,
             aws_secret_access_key=answers.aws_secret_access_key,
             arch=_resolve_arch(args.arch),
-            ssh_port=args.ssh_port,
-            tcp_acceleration=tcp_acceleration,
             scheduled_reboot_hour=args.reboot_hour,
             camouflage=args.camouflage,
             camouflage_seed=args.camouflage_seed,
@@ -632,6 +678,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"easy_x {version}")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    init_parser = _add_json(sub.add_parser("init", help="初始化服务器（swap、TCP、SSH、防火墙）"))
+    init_parser.add_argument("--tcp-acceleration", choices=("skyline", "bbr", "default"))
+    init_parser.add_argument("--no-bbr", action="store_true")
+    init_parser.add_argument("--ssh-port", type=int)
+    init_parser.add_argument("--arch", choices=("amd64", "arm64"))
+    init_parser.add_argument("--force", action="store_true")
     install_parser = sub.add_parser("install", help="安装一种拓扑")
     install_parser.add_argument("--protocol", help="协议名或模式编号 1-2")
     install_parser.add_argument("--ipv4", help="VPS 公网 IPv4")
@@ -644,9 +696,6 @@ def _build_parser() -> argparse.ArgumentParser:
     install_parser.add_argument("--subscription-domain", help="订阅域名")
     install_parser.add_argument("--cf-origin-domain", help="回源域名")
     install_parser.add_argument("--arch", choices=("amd64", "arm64"))
-    install_parser.add_argument("--ssh-port", type=int)
-    install_parser.add_argument("--no-bbr", action="store_true")
-    install_parser.add_argument("--tcp-acceleration", choices=("skyline", "bbr", "default"))
     install_parser.add_argument("--reboot-hour", type=int, choices=range(24))
     install_parser.add_argument(
         "--camouflage", choices=("studio", "docs", "login", "status"), default="studio"
@@ -709,6 +758,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 _HANDLERS: dict[str, _Handler] = {
+    "init": _cmd_init,
     "install": _cmd_install,
     "status": _cmd_status,
     "show": _cmd_show,

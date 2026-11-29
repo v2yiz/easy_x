@@ -25,6 +25,7 @@ from easy_x.domain.errors import (
     ExternalCommandError,
     RollbackError,
     StateError,
+    UserInputError,
     ValidationError,
     VerificationError,
 )
@@ -45,12 +46,20 @@ from easy_x.ports.cloud import (
     ZoneSettingsSnapshot,
 )
 from easy_x.ports.system import CommandResult, HttpResponse
-from easy_x.workflows import cloud_purge, install, lifecycle, traffic_guard, uninstall, verification
+from easy_x.workflows import (
+    cloud_purge,
+    host_init,
+    install,
+    lifecycle,
+    traffic_guard,
+    uninstall,
+    verification,
+)
 from easy_x.workflows.container import ServiceContainer
-from easy_x.workflows.journal import LOCAL_STEP_ORDER
+from easy_x.workflows.journal import APPLICATION_STEP_ORDER
 from easy_x.workflows.state_store import StateStore
 
-_TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
+_TEMPLATES = Path(__file__).resolve().parents[1] / "src" / "easy_x" / "templates"
 _CF_TOKEN = "cf-token-abcdefghijklmnopqrst"
 _OWNER_TOKEN = "owner-token-1234"
 _ALICE_TOKEN = "alice-token-1234"
@@ -62,6 +71,7 @@ _CAMOUFLAGE_BYTES = b"<html>custom camouflage</html>\n"
 _REALITY_STDOUT = f"PrivateKey: {'A' * 43}\nPassword: {'B' * 43}\nHash32: {'c' * 8}\n"
 _FINGERPRINT = "ab" * 32
 _GIB = 1024**3
+_SSHD_DEFAULT_PORT = 22
 
 
 class _Store:
@@ -106,7 +116,15 @@ class _Store:
 class _Runner:
     """CommandRunner double that answers the host commands the workflows issue."""
 
-    def __init__(self, unit_dir: Path, xray_config: Path, sshd_dropin: Path) -> None:
+    def __init__(
+        self,
+        unit_dir: Path,
+        xray_config: Path,
+        sshd_dropin: Path,
+        *,
+        store: _Store,
+        sysctl_file: Path,
+    ) -> None:
         self.calls: list[tuple[str, ...]] = []
         self.active: set[str] = set()
         self.enabled: set[str] = set()
@@ -114,6 +132,21 @@ class _Runner:
         self.listen_ports: set[int] = set()
         self.uplink_bytes = 1000
         self.downlink_bytes = 1000
+        self.ufw_active = False
+        self.ufw_rules: list[int] = []
+        # What ``sysctl -n`` reports, kept apart from the drop-in file on disk so a value
+        # that never reached the running kernel shows up as drift instead of a copy.
+        self.sysctl_runtime: dict[str, str] = {
+            "net.ipv6.conf.all.disable_ipv6": "0",
+            "net.ipv6.conf.default.disable_ipv6": "0",
+            "net.ipv6.conf.lo.disable_ipv6": "0",
+            "net.core.default_qdisc": "fq_codel",
+            "net.ipv4.tcp_congestion_control": "cubic",
+        }
+        # Debian and Ubuntu images ship the implicit ``Port 22``; ``sshd -T`` reports it.
+        self.sshd_base_ports: tuple[int, ...] = (_SSHD_DEFAULT_PORT,)
+        self._store = store
+        self._sysctl_file = sysctl_file
         self._unit_dir = unit_dir
         self._xray_config = xray_config
         self._sshd_dropin = sshd_dropin
@@ -165,13 +198,48 @@ class _Runner:
             )
             return CommandResult(0, listing, "")
         if args[:2] == ("sshd", "-T"):
-            return CommandResult(0, f"port {self.effective_ssh_port()}\n", "")
+            ports = [*self._dropin_ports(), *self.sshd_base_ports]
+            return CommandResult(0, "".join(f"port {port}\n" for port in dict.fromkeys(ports)), "")
         if args[:3] == ("ufw", "status", "verbose"):
-            return CommandResult(0, "Status: active\n", "")
+            state = "active" if self.ufw_active else "inactive"
+            return CommandResult(0, f"Status: {state}\n", "")
         if args[:3] == ("ufw", "status", "numbered"):
+            listing = "".join(
+                f"[{index}] {port}/tcp ALLOW IN Anywhere  # easy_x-managed\n"
+                for index, port in enumerate(self.ufw_rules, start=1)
+            )
+            return CommandResult(0, listing, "")
+        if args[:3] == ("ufw", "--force", "enable"):
+            self.ufw_active = True
+            return CommandResult(0, "", "")
+        if args[0] == "ufw" and args[1:2] == ("allow",):
+            port = int(args[2].split("/")[0])
+            if port not in self.ufw_rules:
+                self.ufw_rules.append(port)
+            return CommandResult(0, "", "")
+        if args[:3] == ("ufw", "--force", "delete"):
+            self.ufw_rules.pop(int(args[3]) - 1)
             return CommandResult(0, "", "")
         if args[0] == "ufw":
             return CommandResult(0, "", "")
+        if args[0] == "swapon":
+            swaps = self._store.virtual[Path("/proc/swaps")]
+            self._store.virtual[Path("/proc/swaps")] = f"{swaps}/swapfile file 1572864 0 -2\n"
+            return CommandResult(0, "", "")
+        if args[:2] == ("sysctl", "--system"):
+            if self._sysctl_file.exists():
+                text = self._sysctl_file.read_text(encoding="utf-8")
+                for line in text.splitlines():
+                    name, _, value = line.partition("=")
+                    if name.strip() and not name.lstrip().startswith(("#", ";")):
+                        self.sysctl_runtime[name.strip()] = value.strip()
+            return CommandResult(0, "", "")
+        if args[:2] == ("sysctl", "-w"):
+            name, _, value = args[2].partition("=")
+            self.sysctl_runtime[name.strip()] = value.strip()
+            return CommandResult(0, "", "")
+        if args[:2] == ("sysctl", "-n"):
+            return CommandResult(0, f"{self.sysctl_runtime.get(args[2], '')}\n", "")
         binary = Path(args[0]).name
         if binary == "xray" and args[1:] == ("x25519",):
             return CommandResult(0, _REALITY_STDOUT, "")
@@ -180,15 +248,21 @@ class _Runner:
     def count(self, *prefix: str) -> int:
         return sum(1 for call in self.calls if call[: len(prefix)] == prefix)
 
-    def effective_ssh_port(self) -> int:
-        """The port sshd reports, read from the isolated drop-in the workflow wrote."""
+    def _dropin_ports(self) -> list[int]:
+        """The ports the easy_x drop-in asks sshd to listen on, in file order."""
         if not self._sshd_dropin.exists():
-            return 22
+            return []
+        ports: list[int] = []
         for line in self._sshd_dropin.read_text(encoding="utf-8").splitlines():
             fields = line.split()
-            if len(fields) >= 2 and fields[0] == "Port" and fields[1].isdigit():
-                return int(fields[1])
-        return 22
+            if len(fields) >= 2 and fields[0].lower() == "port" and fields[1].isdigit():
+                ports.append(int(fields[1]))
+        return ports
+
+    def effective_ssh_port(self) -> int:
+        """The port the easy_x drop-in reports, falling back to the image default."""
+        ports = self._dropin_ports()
+        return ports[0] if ports else _SSHD_DEFAULT_PORT
 
     def _sync_proxy_ports(self, unit: str) -> None:
         """Mirror a successful xray activation onto the loopback CDN listener."""
@@ -557,6 +631,8 @@ class _Host:
             self.paths.systemd_dir,
             self.paths.xray_config,
             root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf",
+            store=self.store,
+            sysctl_file=root / "etc" / "sysctl.d" / "99-easy_x.conf",
         )
         self.http = _Http(self.store, root)
         self.cloudflare = _Cloudflare()
@@ -632,7 +708,20 @@ def _request(protocol: ProtocolId, **overrides: object) -> install.InstallReques
     return install.InstallRequest(**payload)  # type: ignore[arg-type]
 
 
+def _init(host: _Host, *, tcp_acceleration: str = "bbr", ssh_port: int | None = None) -> None:
+    host_init.run_init(
+        host.container,
+        tcp_acceleration=tcp_acceleration,  # type: ignore[arg-type]
+        ssh_port=ssh_port,
+    )
+
+
 def _install(host: _Host, protocol: ProtocolId, **overrides: object) -> install.InstallResult:
+    init_overrides = {
+        key: overrides.pop(key) for key in ("tcp_acceleration", "ssh_port") if key in overrides
+    }
+    if not host.paths.host_init_marker_file.exists():
+        _init(host, **init_overrides)  # type: ignore[arg-type]
     host.runner.listen_ports = set(required_listen_ports(protocol))
     return install.run_install(host.container, _request(protocol, **overrides))
 
@@ -682,13 +771,23 @@ def test_install_every_topology_end_to_end(tmp_path: Path, protocol: ProtocolId)
     assert len(_subscription_products(host)) == expected_products
     assert (host.paths.systemd_dir / "easy_x-caddy.service").exists()
     assert (host.paths.systemd_dir / host.container.proxy_unit(result.state)).exists()
+    if protocol is ProtocolId.REALITY_CLOUDFRONT:
+        # 首次触发靠 OnBootSec；只有 OnUnitActiveSec 时该 timer 永不同期（service 从未激活）。
+        guard_timer = (host.paths.systemd_dir / "easy_x-cdn-traffic-guard.timer").read_text(
+            encoding="utf-8"
+        )
+        assert "OnBootSec=15s" in guard_timer
+        assert "OnUnitActiveSec=15s" in guard_timer
+        assert "AccuracySec=1s" in guard_timer
 
     apt_install = [call for call in host.runner.calls if call[:2] == ("apt-get", "install")]
-    assert len(apt_install) == 1
-    packages = apt_install[0]
-    assert {"curl", "openssl", "ufw", "iptables", "iproute2", "fail2ban"} <= set(packages)
-    assert "certbot" in packages
-    assert ("awscli" in packages) is (protocol is ProtocolId.REALITY_CLOUDFRONT)
+    assert len(apt_install) == 2
+    baseline, application = apt_install
+    assert {"curl", "openssl", "ufw", "iptables", "iproute2", "fail2ban"} <= set(baseline)
+    assert "certbot" in application
+    assert "openvpn" not in application
+    assert ("awscli" in application) is (protocol is ProtocolId.REALITY_CLOUDFRONT)
+    assert host.paths.host_init_marker_file.exists()
 
     fstab = (host.paths.etc_dir.parent / "fstab").read_text(encoding="utf-8")
     assert "/swapfile none swap sw 0 0" in fstab
@@ -774,7 +873,7 @@ def test_cleanup_partial_reverts_only_the_interrupted_steps(tmp_path: Path) -> N
     report = uninstall.run_cleanup_partial(host.container)
 
     assert report.reverted_steps == tuple(
-        step for step in reversed(LOCAL_STEP_ORDER) if step in steps
+        step for step in reversed(APPLICATION_STEP_ORDER) if step in steps
     )
     assert not (host.paths.camouflage_dir / "index.html").exists()
     assert (host.paths.camouflage_dir / "user-page.html").exists()
@@ -1170,11 +1269,16 @@ def test_uninstall_keeps_state_when_cloud_cleanup_fails(tmp_path: Path) -> None:
 
 def test_uninstall_keeps_state_when_a_critical_step_fails(tmp_path: Path) -> None:
     host = _Host(tmp_path)
-    _install(host, ProtocolId.REALITY_CLOUDFLARE, ssh_port=22222)
-    host.runner.fail_matches.append("sshd -t")
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.runner.fail_matches.append("iptables -t mangle")
     with pytest.raises(RollbackError):
-        uninstall.run_uninstall(host.container)
+        uninstall.run_uninstall(
+            host.container,
+            aws_access_key_id=_AWS_KEY,
+            aws_secret_access_key=SecretStr(_AWS_SECRET),
+        )
     assert host.paths.state_file.exists()
+    assert host.paths.host_init_marker_file.exists()
 
 
 def test_purge_cloud_only_deletes_owned_records(tmp_path: Path) -> None:
@@ -1376,31 +1480,54 @@ def test_uninstall_deletes_the_direct_domain_record(tmp_path: Path) -> None:
 class _Skyline:
     """Skyline double reporting the outcome the workflow must react to."""
 
-    def __init__(self, outcome: str) -> None:
+    def __init__(
+        self, outcome: str, sysctl_file: Path | None = None, runner: _Runner | None = None
+    ) -> None:
         self.outcome = outcome
         self.archs: list[str] = []
         self.applied = False
+        self._sysctl_file = sysctl_file
+        self._runner = runner
 
     def install_and_enable(self, arch: str) -> str:
         self.archs.append(arch)
+        self._write_tuning()
         return self.outcome
 
     def ensure_applied(self, arch: str) -> str:
         self.archs.append(arch)
         self.applied = True
+        self._write_tuning()
         return self.outcome
 
+    def _write_tuning(self) -> None:
+        if self._sysctl_file is None:
+            return
+        self._sysctl_file.parent.mkdir(parents=True, exist_ok=True)
+        self._sysctl_file.write_text(
+            "net.ipv6.conf.all.disable_ipv6 = 1\n"
+            "net.ipv6.conf.default.disable_ipv6 = 1\n"
+            "net.ipv6.conf.lo.disable_ipv6 = 1\n"
+            "net.core.default_qdisc = fq\n",
+            encoding="utf-8",
+        )
+        # The real manager applies its drop-in right away; only then do the sysctl
+        # runtime values match the file again.
+        if self._runner is not None:
+            self._runner.run(["sysctl", "--system"])
 
-def test_install_with_skyline_records_the_mode_and_drops_no_setup_unit(
-    tmp_path: Path,
-) -> None:
+
+def test_init_with_skyline_records_the_mode_and_drops_no_setup_unit(tmp_path: Path) -> None:
     host = _Host(tmp_path)
-    skyline = _Skyline("active")
+    skyline = _Skyline(
+        "active", host.root / "etc" / "sysctl.d" / "99-easy_x.conf", host.runner
+    )
     host.container = replace(host.container, skyline=skyline)  # type: ignore[arg-type]
 
-    result = _install(host, ProtocolId.REALITY_CLOUDFLARE, tcp_acceleration="skyline")
+    result = host_init.run_init(host.container, tcp_acceleration="skyline")
 
-    assert result.state.tcp_acceleration == "skyline"
+    assert result.marker.tcp_acceleration == "skyline"
+    assert skyline.applied is True
     assert skyline.archs == ["amd64"]
     assert not (host.paths.systemd_dir / "easy_x-skyline-setup.service").exists()
     tuning = (host.root / "etc" / "sysctl.d" / "99-easy_x.conf").read_text(encoding="utf-8")
@@ -1408,37 +1535,46 @@ def test_install_with_skyline_records_the_mode_and_drops_no_setup_unit(
     assert "tcp_congestion_control = bbr" not in tuning
 
 
-def test_install_with_skyline_defers_through_the_setup_unit(tmp_path: Path) -> None:
+def test_init_with_skyline_defers_through_the_setup_unit(tmp_path: Path) -> None:
     host = _Host(tmp_path)
-    skyline = _Skyline("pending_reboot")
+    skyline = _Skyline(
+        "pending_reboot", host.root / "etc" / "sysctl.d" / "99-easy_x.conf", host.runner
+    )
     host.container = replace(host.container, skyline=skyline)  # type: ignore[arg-type]
 
-    result = _install(host, ProtocolId.REALITY_CLOUDFLARE, tcp_acceleration="skyline")
+    result = host_init.run_init(host.container, tcp_acceleration="skyline")
 
-    assert result.state.tcp_acceleration == "skyline"
+    assert result.marker.tcp_acceleration == "skyline"
     assert any("重启" in warning and "tcp-resume" in warning for warning in result.warnings)
     unit = host.paths.systemd_dir / "easy_x-skyline-setup.service"
     lines = unit.read_text(encoding="utf-8").splitlines()
-    assert f"ConditionPathExists={host.paths.state_file}" in lines
+    assert f"ConditionPathExists={host.paths.host_init_marker_file}" in lines
     assert f"ConditionPathExists={host.paths.kernel_reboot_marker}" in lines
     assert ("systemctl", "enable", "easy_x-skyline-setup.service") in host.runner.calls
     assert ("systemctl", "enable", "--now", "easy_x-skyline-setup.service") not in host.runner.calls
 
 
-def test_install_opens_ssh_port_enables_ufw_and_preserves_snapshot(tmp_path: Path) -> None:
+def test_init_opens_ssh_port_enables_ufw_and_keeps_the_snapshot(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     host.paths.ufw_snapshot_file.parent.mkdir(parents=True, exist_ok=True)
-    host.paths.ufw_snapshot_file.write_text('{"schema_version":1,"active":false}', encoding="utf-8")
+    host.paths.ufw_snapshot_file.write_text(
+        '{"schema_version":1,"active":false,"ufw_default_ipv6":"yes","rules_text":""}',
+        encoding="utf-8",
+    )
     host.runner.calls.clear()
 
-    _install(host, ProtocolId.REALITY_CLOUDFLARE, ssh_port=22222)
+    _init(host, ssh_port=22222)
 
     assert ("ufw", "allow", "22222/tcp", "comment", "easy_x-managed") in host.runner.calls
-    assert ("ufw", "allow", "443/tcp", "comment", "easy_x-managed") in host.runner.calls
     assert ("ufw", "--force", "enable") in host.runner.calls
+    assert ("ufw", "allow", "443/tcp", "comment", "easy_x-managed") not in host.runner.calls
     assert host.paths.ufw_snapshot_file.read_text(encoding="utf-8") == (
-        '{"schema_version":1,"active":false}'
+        '{"schema_version":1,"active":false,"ufw_default_ipv6":"yes","rules_text":""}'
     )
+
+    _install(host, ProtocolId.REALITY_CLOUDFLARE)
+
+    assert ("ufw", "allow", "443/tcp", "comment", "easy_x-managed") in host.runner.calls
 
 
 def test_apply_local_preserves_active_traffic_block(tmp_path: Path) -> None:
@@ -1974,34 +2110,42 @@ def test_apply_local_backfills_the_probe_log_unit(tmp_path: Path) -> None:
     assert unit.exists()
 
 
-def test_uninstall_warns_on_sysctl_failure_and_still_cleans_state(tmp_path: Path) -> None:
+def test_uninstall_keeps_every_host_initialization_artifact(tmp_path: Path) -> None:
     host = _Host(tmp_path)
-    _install(host, ProtocolId.REALITY_CLOUDFRONT)
-    host.paths.kernel_reboot_marker.write_text("pending\n", encoding="utf-8")
-    host.runner.fail_matches.append("sysctl")
+    _install(host, ProtocolId.REALITY_CLOUDFRONT, ssh_port=22222)
+    tuning = host.root / "etc" / "sysctl.d" / "99-easy_x.conf"
+    jail = host.root / "etc" / "fail2ban" / "jail.d" / "99-easy_x-sshd.conf"
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    marker_before = host.paths.host_init_marker_file.read_bytes()
+    snapshot_before = host.paths.ufw_snapshot_file.read_bytes()
+    assert tuning.exists() and jail.exists() and drop_in.exists()
+
     report = uninstall.run_uninstall(
         host.container,
         aws_access_key_id=_AWS_KEY,
         aws_secret_access_key=SecretStr(_AWS_SECRET),
     )
+
     assert report.cloud_errors == ()
-    ipv4_warnings = [
-        message
-        for step, message in report.local_rollback.non_critical_errors
-        if step == "ipv4_bbr"
-    ]
-    assert len(ipv4_warnings) >= 2
-    assert any("sysctl" in message for message in ipv4_warnings)
     assert not host.paths.state_file.exists()
-    assert not (host.paths.etc_dir / "cloudflare.token").exists()
-    assert not host.paths.install_progress_file.exists()
+    assert tuning.exists() and jail.exists() and drop_in.exists()
+    assert host.paths.host_init_marker_file.read_bytes() == marker_before
+    assert host.paths.ufw_snapshot_file.read_bytes() == snapshot_before
+    assert 443 not in host.runner.ufw_rules
+    assert 22222 in host.runner.ufw_rules
+    assert "port = 22222" in jail.read_text(encoding="utf-8")
 
 
 def test_apply_local_calls_skyline_ensure_applied_and_drops_the_setup_unit(
     tmp_path: Path,
 ) -> None:
     host = _Host(tmp_path)
-    host.container = replace(host.container, skyline=_Skyline("pending_reboot"))  # type: ignore[arg-type]
+    host.container = replace(
+        host.container,
+        skyline=_Skyline(  # type: ignore[arg-type]
+            "pending_reboot", host.root / "etc" / "sysctl.d" / "99-easy_x.conf", host.runner
+        ),
+    )
     _install(host, ProtocolId.REALITY_CLOUDFRONT, tcp_acceleration="skyline")
     unit = host.paths.systemd_dir / "easy_x-skyline-setup.service"
     assert unit.exists()
@@ -2037,17 +2181,19 @@ def test_install_migrates_a_non_socket_ssh_port(tmp_path: Path) -> None:
     assert host.paths.state_file.exists()
 
 
-def test_install_rollback_restores_the_pre_migration_ssh_port(tmp_path: Path) -> None:
+def test_install_rollback_keeps_the_initialized_host(tmp_path: Path) -> None:
     host = _Host(tmp_path)
+    _init(host, ssh_port=22222)
     host.cores.fail_on.add("xray")
 
     with pytest.raises(ExternalCommandError):
-        _install(host, ProtocolId.REALITY_CLOUDFRONT, ssh_port=22222)
+        _install(host, ProtocolId.REALITY_CLOUDFRONT)
 
     dropin = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
-    assert not dropin.exists()
-    assert ("systemctl", "reload", "ssh") in host.runner.calls
-    assert host.runner.effective_ssh_port() == 22
+    assert dropin.exists()
+    assert dropin.read_text(encoding="utf-8") == "Port 22222\n"
+    assert host.runner.effective_ssh_port() == 22222
+    assert host.paths.host_init_marker_file.exists()
     assert not host.paths.state_file.exists()
     assert not host.paths.install_progress_file.exists()
 
@@ -2168,12 +2314,10 @@ def test_apply_converges_a_blocked_but_unenforced_checkpoint(tmp_path: Path) -> 
     ("kwargs", "message"),
     [
         ({"camouflage_seed": 0}, "camouflage_seed"),
-        ({"ssh_port": 70000}, "ssh_port"),
-        ({"ssh_port": True}, "ssh_port"),
         ({"scheduled_reboot_enabled": True, "scheduled_reboot_hour": 24}, "小时"),
         ({"aws_access_key_id": "   "}, "AWS"),
     ],
-    ids=["camouflage-seed", "ssh-port-range", "ssh-port-bool", "reboot-hour", "blank-aws-key"],
+    ids=["camouflage-seed", "reboot-hour", "blank-aws-key"],
 )
 def test_install_rejects_invalid_static_arguments_before_touching_apt(
     tmp_path: Path, kwargs: dict[str, object], message: str
@@ -2186,3 +2330,171 @@ def test_install_rejects_invalid_static_arguments_before_touching_apt(
         )
 
     assert not any(call[:2] == ("apt-get", "update") for call in host.runner.calls)
+
+
+def test_production_container_resolves_the_packaged_templates() -> None:
+    """模板随包发布：production() 的默认目录必须真实存在（不依赖安装目录下的 templates）。"""
+    container = ServiceContainer.production()
+    assert (container.templates_dir / "mihomo.yaml").is_file()
+
+
+def test_init_is_idempotent_and_force_rebuilds_a_missing_drop_in(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    first = host_init.run_init(host.container, tcp_acceleration="bbr", ssh_port=22222)
+    marker_before = host.paths.host_init_marker_file.read_bytes()
+    calls_before = len(host.runner.calls)
+
+    again = host_init.run_init(host.container)
+
+    assert first.status == "initialized"
+    assert again.status == "already_initialized"
+    assert again.marker == first.marker
+    assert host.paths.host_init_marker_file.read_bytes() == marker_before
+    assert not any(
+        call[:2] == ("apt-get", "update") for call in host.runner.calls[calls_before:]
+    )
+
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    jail = host.root / "etc" / "fail2ban" / "jail.d" / "99-easy_x-sshd.conf"
+    drop_in.unlink()
+    jail.unlink()
+
+    replayed = host_init.run_init(host.container, force=True)
+
+    assert replayed.status == "initialized"
+    assert replayed.marker.ssh_port == 22222
+    assert drop_in.read_text(encoding="utf-8") == "Port 22222\n"
+    assert "port = 22222" in jail.read_text(encoding="utf-8")
+    assert host.paths.host_init_marker_file.read_bytes() == marker_before
+
+
+def test_init_refuses_to_switch_the_acceleration_mode_even_with_force(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host_init.run_init(host.container, tcp_acceleration="bbr")
+
+    with pytest.raises(UserInputError, match="不支持通过 init 切换"):
+        host_init.run_init(host.container, tcp_acceleration="skyline", force=True)
+
+    assert json.loads(host.paths.host_init_marker_file.read_text(encoding="utf-8"))[
+        "tcp_acceleration"
+    ] == "bbr"
+
+
+def test_install_rejects_an_undecodable_marker_and_force_can_rebuild_it(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.store.write_atomic(host.paths.host_init_marker_file, b"\xff\xfe{}", mode=0o600)
+
+    with pytest.raises(StateError, match="初始化标记无效"):
+        install.run_install(host.container, _request(ProtocolId.REALITY_CLOUDFLARE))
+
+    rebuilt = host_init.run_init(host.container, tcp_acceleration="bbr", force=True)
+
+    assert rebuilt.status == "initialized"
+    assert json.loads(host.paths.host_init_marker_file.read_text(encoding="utf-8")) == {
+        "schema_version": 1,
+        "tcp_acceleration": "bbr",
+        "ssh_port": None,
+    }
+
+
+def test_init_requires_an_explicit_mode_when_state_is_corrupt(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.paths.state_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.state_file.write_text("{truncated", encoding="utf-8")
+
+    with pytest.raises(UserInputError, match="未显式指定 TCP 加速模式"):
+        host_init.run_init(host.container)
+
+    assert not host.paths.host_init_marker_file.exists()
+
+
+def test_require_initialized_reports_a_drifted_invariant_with_the_force_hint(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    host_init.run_init(host.container, tcp_acceleration="bbr")
+    (host.root / "etc" / "fail2ban" / "jail.d" / "99-easy_x-sshd.conf").unlink()
+
+    with pytest.raises(ConfigError) as excinfo:
+        install.run_install(host.container, _request(ProtocolId.REALITY_CLOUDFLARE))
+
+    message = str(excinfo.value)
+    assert message.startswith("服务器初始化校验失败：Fail2ban jail")
+    assert message.endswith("请执行 sudo easy_x init --force 修复后重试")
+    assert not host.paths.state_file.exists()
+
+
+def test_init_claims_a_host_installed_before_the_marker_existed(tmp_path: Path) -> None:
+    """A 0.1.1 host carries state.json and the ssh drop-in but no initialization marker."""
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFLARE, ssh_port=22222)
+    state = host.state_store.load_state()
+    host.paths.host_init_marker_file.unlink()
+
+    with pytest.raises(StateError, match="已存在 state.json"):
+        install.run_install(host.container, _request(ProtocolId.REALITY_CLOUDFLARE))
+    with pytest.raises(UserInputError, match="以认领或修复"):
+        host_init.run_init(host.container)
+
+    claimed = host_init.run_init(host.container, ssh_port=22222)
+
+    assert claimed.status == "initialized"
+    assert claimed.marker.tcp_acceleration == state.tcp_acceleration
+    assert claimed.marker.ssh_port == 22222
+    assert host_init.require_initialized(host.container) == claimed.marker
+    assert host_init.run_init(host.container, ssh_port=22222).status == "already_initialized"
+    assert host.state_store.load_state().tcp_acceleration == state.tcp_acceleration
+    assert lifecycle.apply_local(host.container).written_files
+    assert 22 in host.runner.ufw_rules and 22222 in host.runner.ufw_rules
+
+
+def test_init_keeps_every_sshd_port_reachable_and_jails_the_migrated_one(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+
+    result = host_init.run_init(host.container, tcp_acceleration="bbr", ssh_port=22222)
+
+    jail = host.root / "etc" / "fail2ban" / "jail.d" / "99-easy_x-sshd.conf"
+    assert result.marker.ssh_port == 22222
+    # The image's own Port 22 stays open and the drop-in port is added once, in sshd -T order.
+    assert host.runner.ufw_rules == [22222, 22]
+    assert "port = 22222" in jail.read_text(encoding="utf-8")
+
+
+def test_install_refuses_a_sysctl_value_that_never_reached_the_runtime(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    host_init.run_init(host.container, tcp_acceleration="bbr")
+    host.runner.sysctl_runtime["net.ipv4.tcp_congestion_control"] = "cubic"
+
+    with pytest.raises(
+        ConfigError, match="sysctl 运行值 net.ipv4.tcp_congestion_control='cubic'"
+    ):
+        install.run_install(host.container, _request(ProtocolId.REALITY_CLOUDFLARE))
+
+    assert not host.paths.state_file.exists()
+
+
+def test_require_initialized_follows_ufw_on_an_upper_case_ipv6_value(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host_init.run_init(host.container, tcp_acceleration="bbr")
+    defaults = host.root / "etc" / "default" / "ufw"
+    defaults.write_text('IPV6="NO"\n', encoding="utf-8")
+
+    assert host_init.require_initialized(host.container).tcp_acceleration == "bbr"
+
+    defaults.write_text("IPV6=yes\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="IPv6"):
+        host_init.require_initialized(host.container)
+
+
+def test_require_initialized_accepts_a_lower_case_sshd_port_keyword(tmp_path: Path) -> None:
+    """sshd keywords are case-insensitive, so a hand-edited ``port 22222`` still counts."""
+    host = _Host(tmp_path)
+    host_init.run_init(host.container, tcp_acceleration="bbr", ssh_port=22222)
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    drop_in.write_text("port 22222\n", encoding="utf-8")
+
+    assert host_init.require_initialized(host.container).ssh_port == 22222

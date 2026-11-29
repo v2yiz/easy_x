@@ -1,19 +1,22 @@
 """Host preparation: swap, apt dependencies, IPv4-only sysctl, ssh port and fail2ban."""
 
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
 from easy_x.adapters._common import (
     is_systemd_active,
-    restore_ipv6_sysctls,
     run_checked,
     validate_port,
 )
 from easy_x.domain.errors import ConfigError, ExternalCommandError
+from easy_x.domain.models import HostInitMarker
 from easy_x.ports.system import CommandRunner, FileStore
 
 _MEMINFO_FILE = Path("/proc/meminfo")
 _SWAPS_FILE = Path("/proc/swaps")
+_PORT_LINE_RE = re.compile(r"(?m)^\s*Port\s+(\d+)\s*$", re.IGNORECASE)
+_JAIL_PORT_RE = re.compile(r"(?m)^\s*port\s*=\s*(\d+)\s*$")
 _SSH_UNIT = "ssh"
 _SSH_SOCKET_UNIT = "ssh.socket"
 _FAIL2BAN_UNIT = "fail2ban"
@@ -109,10 +112,68 @@ class HostInitializer:
         self._fs.write_atomic(self._sysctl_file, content.encode("utf-8"), mode=0o644)
         run_checked(self._runner, ["sysctl", "--system"])
 
-    def restore_ipv4_and_bbr(self) -> None:
-        self._fs.remove(self._sysctl_file)
-        run_checked(self._runner, ["sysctl", "--system"])
-        restore_ipv6_sysctls(self._runner)
+    def verify_initialized(self, marker: HostInitMarker, *, ssh_ports: tuple[int, ...]) -> None:
+        """Raise the first missing host invariant the initialization marker promises."""
+        meminfo = self._fs.read_text(_MEMINFO_FILE) if self._fs.exists(_MEMINFO_FILE) else ""
+        total_mb = 0
+        for line in meminfo.splitlines():
+            fields = line.split()
+            if line.startswith("MemTotal:") and len(fields) >= 2 and fields[1].isdigit():
+                total_mb = int(fields[1]) // 1024
+        swaps = self._fs.read_text(_SWAPS_FILE) if self._fs.exists(_SWAPS_FILE) else ""
+        if total_mb <= 1024 and len(swaps.splitlines()) < 2:
+            raise ConfigError("低内存主机没有已激活的 swap")
+        tuning = (
+            self._fs.read_text(self._sysctl_file) if self._fs.exists(self._sysctl_file) else ""
+        )
+        expected = {
+            "net.ipv6.conf.all.disable_ipv6": "1",
+            "net.ipv6.conf.default.disable_ipv6": "1",
+            "net.ipv6.conf.lo.disable_ipv6": "1",
+        }
+        if marker.tcp_acceleration in {"skyline", "bbr"}:
+            expected["net.core.default_qdisc"] = "fq"
+        if marker.tcp_acceleration == "bbr":
+            expected["net.ipv4.tcp_congestion_control"] = "bbr"
+        for name, value in expected.items():
+            if f"{name} = {value}" not in tuning:
+                raise ConfigError(f"sysctl 文件缺少 {name} = {value}")
+            actual = self._runner.run(["sysctl", "-n", name]).stdout.strip()
+            if actual != value:
+                raise ConfigError(f"sysctl 运行值 {name}={actual!r}，期望 {value!r}")
+        port = marker.ssh_port if marker.ssh_port is not None else min(ssh_ports)
+        if marker.ssh_port is not None and marker.ssh_port not in ssh_ports:
+            raise ConfigError(f"sshd 未监听初始化端口 {marker.ssh_port}")
+        drop_in = self._fs.read_text(self._sshd_dropin_file) if self._fs.exists(
+            self._sshd_dropin_file
+        ) else None
+        if marker.ssh_port is None and drop_in is not None:
+            raise ConfigError(
+                f"服务器初始化校验失败：检测到未登记的 SSH 端口配置 {self._sshd_dropin_file}；"
+                "请执行 sudo easy_x init --force --ssh-port <当前端口> 认领"
+            )
+        drop_in_ports = {
+            int(entry) for entry in _PORT_LINE_RE.findall(drop_in or "")
+        }
+        missing_drop_in = marker.ssh_port is not None and marker.ssh_port not in drop_in_ports
+        if missing_drop_in:
+            raise ConfigError(
+                f"服务器初始化校验失败：SSH drop-in 缺失或未包含 Port {marker.ssh_port}；"
+                f"请执行 sudo easy_x init --force --ssh-port {marker.ssh_port} 重放"
+            )
+        jail = (
+            self._fs.read_text(self._fail2ban_jail_file)
+            if self._fs.exists(self._fail2ban_jail_file)
+            else ""
+        )
+        jail_ports = {int(entry) for entry in _JAIL_PORT_RE.findall(jail)}
+        if not all(
+            setting in jail for setting in ("[sshd]", "enabled = true", "banaction = ufw")
+        ) or jail_ports != {port}:
+            raise ConfigError("Fail2ban jail 缺失或配置不符")
+        enabled = self._runner.run(["systemctl", "is-enabled", "--quiet", _FAIL2BAN_UNIT])
+        if not is_systemd_active(self._runner, _FAIL2BAN_UNIT) or enabled.returncode != 0:
+            raise ConfigError("Fail2ban 服务未启用或未运行")
 
     def configure_ssh_port(self, port: int) -> None:
         """Move sshd to a new port, verifying it takes effect before reloading."""
@@ -146,20 +207,10 @@ class HostInitializer:
                     "systemctl enable --now ssh.service 后再迁移端口"
                 )
 
-    def restore_ssh_port(self) -> None:
-        previous = (
-            self._fs.read_bytes(self._sshd_dropin_file)
-            if self._fs.exists(self._sshd_dropin_file)
-            else None
-        )
-        self._fs.remove(self._sshd_dropin_file)
-        try:
-            run_checked(self._runner, ["sshd", "-t"])
-            run_checked(self._runner, ["systemctl", "reload", _SSH_UNIT])
-        except ExternalCommandError:
-            if previous is not None:
-                self._fs.write_atomic(self._sshd_dropin_file, previous, mode=0o644)
-            raise
+    @property
+    def sshd_dropin_path(self) -> Path:
+        """The drop-in easy_x writes when the operator migrates the SSH port."""
+        return self._sshd_dropin_file
 
     def configure_fail2ban(self, *, ssh_port: int) -> None:
         validate_port(ssh_port)
@@ -169,11 +220,6 @@ class HostInitializer:
             run_checked(self._runner, ["systemctl", "reload-or-restart", _FAIL2BAN_UNIT])
         else:
             run_checked(self._runner, ["systemctl", "enable", "--now", _FAIL2BAN_UNIT])
-
-    def remove_fail2ban_config(self) -> None:
-        self._fs.remove(self._fail2ban_jail_file)
-        if is_systemd_active(self._runner, _FAIL2BAN_UNIT):
-            run_checked(self._runner, ["systemctl", "reload-or-restart", _FAIL2BAN_UNIT])
 
     def _allocate_swap_file(self, swap_file: Path, swap_size_mb: int) -> None:
         """Fill the swap file with ``dd`` when ``fallocate`` is unusable."""

@@ -166,9 +166,12 @@ def resume_skyline_after_reboot(
 ) -> str:
     """Finish the deferred Skyline install once the host runs the upgraded kernel."""
     with container.lock.acquire(container.paths.runtime_write_lock):
-        state = StateStore(container.fs, container.paths).load_state()
+        marker = StateStore(container.fs, container.paths).load_host_init_marker()
+        if marker is None:
+            path = container.paths.host_init_marker_file
+            raise StateError(f"未完成服务器初始化：缺少 {path}；请先执行 sudo easy_x init")
         if (
-            state.tcp_acceleration != "skyline"
+            marker.tcp_acceleration != "skyline"
             or not container.fs.exists(container.paths.kernel_reboot_marker)
         ):
             remove_skyline_setup_unit(container, stop_first=False)
@@ -348,11 +351,12 @@ def update_cores(container: ServiceContainer, *, arch: str = "amd64") -> tuple[s
 def get_status(container: ServiceContainer) -> StatusSummary:
     """Report service health and the masked persisted state without taking the write lock."""
     state = StateStore(container.fs, container.paths).load_state()
+    spec = get_topology(state.protocol)
     return StatusSummary(
         protocol=state.protocol,
         proxy_service_active=container.systemd.is_active(container.proxy_unit(state)),
         caddy_service_active=container.systemd.is_active(CADDY_UNIT),
-        traffic_usage=read_traffic_usage(container),
+        traffic_usage=read_traffic_usage(container) if spec.traffic_guard else None,
         masked_state=state.to_json_dict(include_secrets=False),
         skyline_status=(
             container.skyline.status() if state.tcp_acceleration == "skyline" else None

@@ -9,7 +9,7 @@ from easy_x.domain.models import InstallProgress, SecretStr
 from easy_x.domain.topology import get_topology
 from easy_x.workflows._common import delete_scoped_dns_records
 from easy_x.workflows.container import ServiceContainer
-from easy_x.workflows.journal import LOCAL_STEP_ORDER, InstallJournal, RollbackReport
+from easy_x.workflows.journal import APPLICATION_STEP_ORDER, InstallJournal, RollbackReport
 from easy_x.workflows.state_store import StateStore
 
 
@@ -121,12 +121,10 @@ def run_uninstall(
             schema_version=INSTALL_PROGRESS_SCHEMA_VERSION,
             protocol=state.protocol,
             stage="uninstall",
-            completed_local_steps=LOCAL_STEP_ORDER,
+            completed_local_steps=APPLICATION_STEP_ORDER,
             retained_cloud_inventory=(),
         )
-        rollback = InstallJournal(store, container).rollback_local(
-            progress, remove_state_on_success=False
-        )
+        rollback = InstallJournal(store, container).rollback_local(progress)
         if not errors:
             # Local rollback warnings are reported by ``rollback``; only a cloud failure
             # keeps the state file, which is what makes a retry possible.
@@ -148,6 +146,4 @@ def run_cleanup_partial(container: ServiceContainer) -> RollbackReport:
             raise StateError(
                 f"没有 {container.paths.install_progress_file.name}，无需清理"
             )
-        return InstallJournal(store, container).rollback_local(
-            progress, remove_state_on_success=False
-        )
+        return InstallJournal(store, container).rollback_local(progress)

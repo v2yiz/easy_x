@@ -4,18 +4,27 @@ import hmac
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, cast
 
 from easy_x.domain.constants import (
+    HOST_INIT_SCHEMA_VERSION,
     INSTALL_PROGRESS_SCHEMA_VERSION,
     STATE_SCHEMA_VERSION,
+    TCP_ACCELERATION_MODES,
     TOKEN_VALUE_RE,
 )
 from easy_x.domain.errors import StateError, ValidationError
 from easy_x.domain.topology import ProtocolId, get_topology, required_state_fields
 
+TcpAcceleration = Literal["skyline", "bbr", "default"]
+_HOST_INIT_KEYS: tuple[str, ...] = ("schema_version", "tcp_acceleration", "ssh_port")
+
 _MASK = "***"
 _OMIT = object()
+_HOST_INIT_MODE_ERROR = (
+    f"host init marker tcp_acceleration must be one of {sorted(TCP_ACCELERATION_MODES)}"
+)
+_HOST_INIT_PORT_ERROR = "host init marker ssh_port must be null or an integer in 1..65535"
 
 
 def _document_value(value: object, *, include_secrets: bool) -> object:
@@ -400,6 +409,71 @@ class InstallIdentity:
             raise
         except (ValidationError, TypeError, ValueError, KeyError) as exc:
             raise StateError(f"invalid install identity: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class HostInitMarker:
+    """Host-level initialization facts that outlive every application deployment."""
+
+    schema_version: int
+    tcp_acceleration: TcpAcceleration
+    ssh_port: int | None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.schema_version, bool) or self.schema_version != HOST_INIT_SCHEMA_VERSION:
+            raise StateError("host init marker schema version must be 1")
+        if self.tcp_acceleration not in TCP_ACCELERATION_MODES:
+            raise StateError(_HOST_INIT_MODE_ERROR)
+        if self.ssh_port is not None and (
+            isinstance(self.ssh_port, bool) or not 1 <= self.ssh_port <= 65535
+        ):
+            raise StateError(_HOST_INIT_PORT_ERROR)
+
+    def to_json_dict(self) -> dict[str, object]:
+        """Encode all three keys; an unmigrated host keeps an explicit null port."""
+        return {
+            "schema_version": self.schema_version,
+            "tcp_acceleration": self.tcp_acceleration,
+            "ssh_port": self.ssh_port,
+        }
+
+    @classmethod
+    def from_json_dict(cls, raw: Mapping[str, object]) -> "HostInitMarker":
+        from easy_x.domain import validators
+
+        try:
+            validators.reject_unknown_keys(
+                raw, _HOST_INIT_KEYS, "host init marker", error=StateError
+            )
+            missing = [key for key in _HOST_INIT_KEYS if key not in raw]
+            if missing:
+                raise StateError(f"missing document key: {missing[0]}")
+            schema_version = raw["schema_version"]
+            invalid_version = (
+                isinstance(schema_version, bool)
+                or not isinstance(schema_version, int)
+                or schema_version != HOST_INIT_SCHEMA_VERSION
+            )
+            if invalid_version:
+                raise StateError("host init marker schema version must be 1")
+            tcp_acceleration = raw["tcp_acceleration"]
+            if tcp_acceleration not in TCP_ACCELERATION_MODES:
+                raise StateError(_HOST_INIT_MODE_ERROR)
+            ssh_port = raw["ssh_port"]
+            invalid_port = ssh_port is not None and (
+                isinstance(ssh_port, bool)
+                or not isinstance(ssh_port, int)
+                or not 1 <= ssh_port <= 65535
+            )
+            if invalid_port:
+                raise StateError(_HOST_INIT_PORT_ERROR)
+        except StateError as exc:
+            raise StateError(f"invalid host init marker: {exc}") from None
+        return cls(
+            schema_version=HOST_INIT_SCHEMA_VERSION,
+            tcp_acceleration=cast(TcpAcceleration, tcp_acceleration),
+            ssh_port=cast(int | None, ssh_port),
+        )
 
 
 @dataclass(frozen=True)

@@ -4,7 +4,6 @@ import secrets
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Literal
 
 from easy_x.adapters.cloudflare import validate_cf_token
 from easy_x.domain.constants import (
@@ -51,9 +50,8 @@ from easy_x.workflows._common import (
 from easy_x.workflows.container import (
     CADDY_UNIT,
     ServiceContainer,
-    install_skyline_setup_unit,
-    remove_skyline_setup_unit,
 )
+from easy_x.workflows.host_init import require_initialized
 from easy_x.workflows.journal import InstallJournal
 from easy_x.workflows.state_store import StateStore
 from easy_x.workflows.subscription_txn import (
@@ -68,7 +66,7 @@ REBOOT_SERVICE = "easy_x-reboot.service"
 REBOOT_TIMER = "easy_x-reboot.timer"
 CERT_RENEW_SERVICE = "easy_x-certbot-renew.service"
 CERT_RENEW_TIMER = "easy_x-certbot-renew.timer"
-_TRAFFIC_POLL_SECONDS = "15"
+_TRAFFIC_POLL_SECONDS = "15s"
 
 
 @dataclass(frozen=True)
@@ -91,9 +89,6 @@ class InstallRequest:
     cf_origin_domain: str | None = None
     aws_access_key_id: str | None = None
     aws_secret_access_key: SecretStr | None = None
-    ssh_port: int | None = None
-    enable_bbr: bool = True
-    tcp_acceleration: Literal["skyline", "bbr", "default"] | None = None
     scheduled_reboot_enabled: bool = False
     scheduled_reboot_hour: int | None = None
     camouflage_archetype: CamouflageArchetype = "studio"
@@ -111,8 +106,6 @@ class InstallRequest:
         aws_access_key_id: str | None,
         aws_secret_access_key: SecretStr | None,
         arch: str,
-        ssh_port: int | None,
-        tcp_acceleration: Literal["skyline", "bbr", "default"],
         scheduled_reboot_hour: int | None,
         camouflage: CamouflageArchetype,
         camouflage_seed: int,
@@ -138,9 +131,6 @@ class InstallRequest:
             cf_origin_domain=answers.get("cf_origin_domain"),
             aws_access_key_id=aws_access_key_id,
             aws_secret_access_key=aws_secret_access_key,
-            ssh_port=ssh_port,
-            enable_bbr=tcp_acceleration == "bbr",
-            tcp_acceleration=tcp_acceleration,
             scheduled_reboot_enabled=scheduled_reboot_hour is not None,
             scheduled_reboot_hour=scheduled_reboot_hour,
             camouflage_archetype=camouflage,
@@ -182,23 +172,6 @@ def aws_credentials(request: InstallRequest) -> tuple[str, SecretStr]:
     return key_id, secret
 
 
-def current_ssh_ports(container: ServiceContainer) -> tuple[int, ...]:
-    """The ports sshd currently listens on, refusing an unreadable configuration."""
-    result = container.runner.run(["sshd", "-T"])
-    if result.returncode != 0:
-        raise ExternalCommandError(f"无法检测当前 sshd 端口：sshd -T 退出码 {result.returncode}")
-    ports: list[int] = []
-    for line in result.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[0] == "port" and parts[1].isdigit():
-            port = int(parts[1])
-            if 1 <= port <= 65535 and port not in ports:
-                ports.append(port)
-    if not ports:
-        raise ExternalCommandError("sshd -T 未返回有效的 port 字段")
-    return tuple(ports)
-
-
 def direct_lineage_domains(
     protocol: ProtocolId, direct_domain: str | None, cf_origin_domain: str | None
 ) -> tuple[str, ...]:
@@ -224,10 +197,6 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
     # --- request validation -------------------------------------------------------
     if isinstance(request.camouflage_seed, bool) or request.camouflage_seed < 1:
         raise ValidationError("camouflage_seed 必须是 >= 1 的整数")
-    if request.ssh_port is not None and (
-        isinstance(request.ssh_port, bool) or not 1 <= request.ssh_port <= 65535
-    ):
-        raise ValidationError("ssh_port 必须是 1..65535 的整数")
     if request.scheduled_reboot_enabled:
         reboot_hour = request.scheduled_reboot_hour
         if (
@@ -278,17 +247,11 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
         subscription_domain=subscription_domain,
         cf_origin_domain=cf_origin_domain,
     )
-    mode = (
-        request.tcp_acceleration
-        if request.tcp_acceleration is not None
-        else ("bbr" if request.enable_bbr else "default")
-    )
     with container.lock.acquire(paths.runtime_write_lock):
         store = StateStore(container.fs, paths)
         if store.state_exists():
             raise StateError("已存在 state.json，拒绝覆盖已安装节点")
-        if request.ssh_port is not None and request.ssh_port not in current_ssh_ports(container):
-            container.host_init.assert_ssh_port_changeable()
+        mode = require_initialized(container).tcp_acceleration
         journal = InstallJournal(store, container)
         progress = journal.start_or_resume(request.protocol)
         # --- install identity (resume compatible, otherwise fresh) -----------------
@@ -350,17 +313,9 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
                 store.save_identity(identity)
         packages = [
             "ca-certificates",
-            "curl",
-            "openssl",
-            "ufw",
-            "iptables",
-            "iproute2",
-            "fail2ban",
             "certbot",
             "python3-certbot-dns-cloudflare",
         ]
-        if mode == "skyline":
-            packages.append("gnupg")
         if spec.cdn_provider == "cloudfront":
             packages.append("awscli")
         container.host_init.install_apt_packages(tuple(packages))
@@ -484,34 +439,8 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
                 cloud = replace(
                     cloud, transform_ruleset_id=ruleset_id, transform_rule_id=rule_id
                 )
-            # --- local host prerequisites -----------------------------------------
+            # --- application runtime ----------------------------------------------
             progress = journal.record_stage(progress, "local")
-            progress = journal.record_local_step(progress, "ufw_snapshot")
-            if not container.fs.exists(paths.ufw_snapshot_file):
-                container.firewall.save_preinstall_snapshot(paths.ufw_snapshot_file)
-            container.firewall.disable_ipv6()
-            container.host_init.ensure_swap()
-            progress = journal.record_local_step(progress, "ipv4_bbr")
-            if mode == "skyline":
-                container.host_init.configure_ipv4_and_bbr(enable_bbr=False)
-                if container.skyline.install_and_enable(arch=request.arch) == "pending_reboot":
-                    install_skyline_setup_unit(container)
-                    local_warnings.append(
-                        "已准备 Zabbly 6.12+ 内核与 Skyline 开机续装任务，"
-                        "请重启服务器（或手动执行 sudo easy_x tcp-resume）以激活加速"
-                    )
-                else:
-                    remove_skyline_setup_unit(container)
-            else:
-                container.host_init.configure_ipv4_and_bbr(enable_bbr=mode == "bbr")
-            ssh_ports = current_ssh_ports(container)
-            if request.ssh_port is not None:
-                container.firewall.allow_tcp_port(request.ssh_port)
-                progress = journal.record_local_step(progress, "ssh_port")
-                container.host_init.configure_ssh_port(request.ssh_port)
-                ssh_ports = (request.ssh_port,)
-            progress = journal.record_local_step(progress, "fail2ban")
-            container.host_init.configure_fail2ban(ssh_port=ssh_ports[0])
             progress = journal.record_local_step(progress, "core_services")
             container.core_installer.install_caddy(arch=request.arch)
             container.core_installer.install_xray(arch=request.arch)
@@ -706,6 +635,8 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
                             description="easy_x CDN traffic guard timer",
                             unit=TRAFFIC_GUARD_SERVICE,
                             on_unit_active_sec=_TRAFFIC_POLL_SECONDS,
+                            on_boot_sec=_TRAFFIC_POLL_SECONDS,
+                            accuracy_sec="1s",
                         ),
                     ),
                 ]
@@ -740,9 +671,7 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
                 progress = journal.record_local_step(progress, "mangle")
                 container.mangle.ensure_rules()
             progress = journal.record_local_step(progress, "ufw_rules")
-            for port in (*ssh_ports, PORT_PUBLIC_HTTPS):
-                container.firewall.allow_tcp_port(port)
-            container.firewall.enable()
+            container.firewall.allow_tcp_port(PORT_PUBLIC_HTTPS)
             if spec.probe_log:
                 # After ufw on purpose: enabling the firewall rebuilds INPUT and would
                 # drop a LOG rule inserted before it.
@@ -757,9 +686,7 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
             store.remove_identity()
         except BaseException as exc:
             latest = store.load_progress()
-            report = journal.rollback_local(
-                latest if latest is not None else progress, remove_state_on_success=False
-            )
+            report = journal.rollback_local(latest if latest is not None else progress)
             if report.retained_cloud_inventory and isinstance(exc, EasyXError):
                 retained = ", ".join(report.retained_cloud_inventory)
                 raise type(exc)(f"{exc}；已保留云端资源：{retained}") from exc

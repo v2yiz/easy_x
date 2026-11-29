@@ -67,27 +67,24 @@ Host *
 
 ## 一键安装与一行运行
 
-登录 VPS 后，通过一行命令自举并启动交互安装：
+部署分两个阶段：**先初始化主机，再安装节点**。主机初始化（基础 apt 包、Swap、IPv6/TCP 加速、SSH 端口、Fail2ban、UFW 基线、装前快照）只在 `init` 执行一次，并写入 `/var/lib/easy_x/host-init.json`；`install` 只部署节点并**校验**该初始化，`uninstall` 只回滚节点侧、永久保留主机基线。因此重复部署只需重跑 `install`，不需要也不允许重做初始化。
 
-- **已是 `root` 用户时**：
-  ```bash
-  bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh) install
-  ```
-- **普通用户通过 `sudo` 执行时**：
-  ```bash
-  sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh) install'
-  ```
+```bash
+# 1) 自举 + 主机初始化（一次性；重复执行是幂等 no-op）
+bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh) init
+sudo bootstrap.sh init --tcp-acceleration bbr        # 例：改用 BBR
+sudo bootstrap.sh init --ssh-port 22222              # 例：同时迁移 SSH 端口
+# 2) 安装节点（交互式；亦可用 --non-interactive + 环境变量）
+sudo easy_x install
+```
 
-按交互提示完成配置（亦可通过 `--non-interactive` 配合环境变量 `EASY_X_CF_TOKEN`、`EASY_X_OWNER_TOKEN`、`EASY_X_AWS_ACCESS_KEY_ID`、`EASY_X_AWS_SECRET_ACCESS_KEY` 自动化部署）：
-1. **选择模式**：输入 `1`–`2` 或协议标识。
-2. **填写参数**：输入域名、Cloudflare Token、Owner Token 与节点参数（模式 1 另需 AWS 密钥）。
-3. **全自动部署**：自动完成主机初始化（Swap、TCP 加速、Fail2ban、SSH 端口可选迁移）、核心下载校验、证书签发、云端配置下发与验收。
+`install` 按交互提示完成配置（亦可通过 `--non-interactive` 配合环境变量 `EASY_X_CF_TOKEN`、`EASY_X_OWNER_TOKEN`、`EASY_X_AWS_ACCESS_KEY_ID`、`EASY_X_AWS_SECRET_ACCESS_KEY` 自动化部署）：选择模式 → 填写域名与凭据 → 核心下载校验、证书签发、云端配置下发与验收。未完成初始化时 `install` 会直接以退出码 `4` 拒绝，并提示先执行 `sudo easy_x init`。
 
 > [!NOTE]
-> **TCP 加速模式**：`install` 默认 `--tcp-acceleration skyline`（Skyline Speeder `v0.5.1` + `skyline_cc` + `fq` 队列）。若当前内核低于 `6.12`，安装会先配置 Zabbly 6.12+ LTS 内核与 `easy_x-skyline-setup.service`，并提示重启；重启后由 `sudo easy_x tcp-resume`（或该单元自动）完成 Skyline 安装。可改用 `--tcp-acceleration bbr` 保留传统 BBR，或 `--tcp-acceleration default` / `--no-bbr` 跳过拥塞控制调整；`--no-bbr` 与显式 `bbr`/`skyline` 不能同时指定。
+> **TCP 加速模式**：由 `easy_x init` 决定，默认 `--tcp-acceleration skyline`（Skyline Speeder `v0.5.1` + `skyline_cc` + `fq` 队列）。若当前内核低于 `6.12`，初始化会先配置 Zabbly 6.12+ LTS 内核与 `easy_x-skyline-setup.service`，并提示重启；重启后由 `sudo easy_x tcp-resume`（或该单元自动）完成 Skyline 安装。可改用 `--tcp-acceleration bbr` 保留传统 BBR，或 `--tcp-acceleration default` / `--no-bbr` 跳过拥塞控制调整；`--no-bbr` 与显式 `bbr`/`skyline` 不能同时指定。加速模式一旦写入初始化标记即固定，不支持用 `init --force` 切换。
 
 > [!CAUTION]
-> **SSH 端口提醒**：若安装时指定了 `--ssh-port` 迁移 SSH 端口，新端口放行同时旧端口将被 UFW 与 Fail2ban 阻断，请务必使用 `ssh -p <新端口> <用户>@<IP>` 登录；使用 AWS / GCP 等外部安全组时，请先放行对应 TCP 新端口。若主机启用了 `ssh.socket` 套接字激活（部分 Ubuntu 24.04+ 镜像），端口由 socket 单元决定，安装会在云端阶段之前直接拒绝迁移并给出手动恢复步骤；基础镜像自带未注释的 `Port 22` 时新旧端口会并存监听。
+> **SSH 端口提醒**：SSH 端口迁移属于主机初始化，只能由 `easy_x init --ssh-port <端口>` 完成；迁移后 easy_x 会为**所有**当前生效端口幂等放行 UFW 规则，Fail2ban 的 jail 按本次迁移端口（省略时取 `min(sshd -T 端口)`）配置，因此**旧端口默认仍由 UFW 放行**，如确需封闭请人工核对后手工删除对应规则。请务必使用 `ssh -p <新端口> <用户>@<IP>` 登录；使用 AWS / GCP 等外部安全组时，请先放行对应 TCP 新端口。若主机启用了 `ssh.socket` 套接字激活（部分 Ubuntu 24.04+ 镜像），端口由 socket 单元决定，`init` 会在任何变更之前直接拒绝迁移并给出手动恢复步骤；基础镜像自带未注释的 `Port 22` 时新旧端口会并存监听。
 
 ---
 
@@ -113,6 +110,7 @@ sudo easy_x show --reveal-tokens
 
 | 命令 | 功能说明 |
 | :--- | :--- |
+| `easy_x init [--tcp-acceleration ...] [--ssh-port N] [--force]` | **主机初始化（一次性）**：基础 apt 包、Swap、IPv6/TCP 加速、SSH 端口、Fail2ban、UFW 基线与装前快照；重复执行是幂等 no-op，`--force` 才重放修复 |
 | `easy_x status` | 查看服务运行状态、本月 CDN 流量与脱敏后的 `state.json` |
 | `easy_x show`（别名 `subscription`） | 查看订阅链接（默认隐藏 token，加 `--reveal-tokens` 显示明文）与节点 URI |
 | `easy_x apply` | **纯本机重建**：刷新代理与 Caddy/订阅产物并验证（不请求云端 API） |

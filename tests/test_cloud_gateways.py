@@ -210,13 +210,38 @@ def _aws_result(payload: object) -> CommandResult:
     return CommandResult(returncode=0, stdout=json.dumps(payload), stderr="")
 
 
-def _distribution_document(
+def _distribution_summary(
     distribution_id: str,
     *,
     aliases: Sequence[str] = (),
     origin_domain: str = "origin.example.com",
     comment: str = CF_MANAGED_COMMENT,
 ) -> dict[str, object]:
+    """One list-distributions item: a flat DistributionSummary without DistributionConfig."""
+    return {
+        "Id": distribution_id,
+        "DomainName": f"{distribution_id}.cloudfront.net",
+        "Status": "Deployed",
+        "Comment": comment,
+        "Enabled": True,
+        "Aliases": {"Quantity": len(aliases), "Items": list(aliases)},
+        "Origins": {
+            "Quantity": 1,
+            "Items": [{"Id": "easy-x-origin", "DomainName": origin_domain}],
+        },
+        "DefaultCacheBehavior": {"TargetOriginId": "easy-x-origin"},
+        "ViewerCertificate": {"ACMCertificateArn": _ACM_ARN},
+    }
+
+
+def _distribution_description(
+    distribution_id: str,
+    *,
+    aliases: Sequence[str] = (),
+    origin_domain: str = "origin.example.com",
+    comment: str = CF_MANAGED_COMMENT,
+) -> dict[str, object]:
+    """One get/create/update-distribution payload: the config nested under DistributionConfig."""
     return {
         "Id": distribution_id,
         "DomainName": f"{distribution_id}.cloudfront.net",
@@ -775,7 +800,7 @@ def test_aws_list_distributions_pages_until_not_truncated() -> None:
             _aws_result(
                 {
                     "DistributionList": {
-                        "Items": [_distribution_document("dist-1", aliases=["a.example.com"])],
+                        "Items": [_distribution_summary("dist-1", aliases=["a.example.com"])],
                         "IsTruncated": True,
                         "NextMarker": "marker-2",
                     }
@@ -784,7 +809,7 @@ def test_aws_list_distributions_pages_until_not_truncated() -> None:
             _aws_result(
                 {
                     "DistributionList": {
-                        "Items": [_distribution_document("dist-2")],
+                        "Items": [_distribution_summary("dist-2")],
                         "IsTruncated": False,
                     }
                 }
@@ -817,7 +842,9 @@ def test_aws_ensure_distribution_creates_with_a_stdin_config() -> None:
             _aws_result({"DistributionList": {"Items": [], "IsTruncated": False}}),
             _aws_result(
                 {
-                    "Distribution": _distribution_document("dist-9", aliases=["cdn.example.com"]),
+                    "Distribution": _distribution_description(
+                        "dist-9", aliases=["cdn.example.com"]
+                    ),
                     "ETag": "E1",
                 }
             ),
@@ -919,7 +946,7 @@ def test_aws_ensure_distribution_reuses_a_matching_distribution() -> None:
             _aws_result(
                 {
                     "DistributionList": {
-                        "Items": [_distribution_document("dist-1", aliases=["cdn.example.com"])],
+                        "Items": [_distribution_summary("dist-1", aliases=["cdn.example.com"])],
                         "IsTruncated": False,
                     }
                 }
@@ -962,7 +989,7 @@ def test_aws_ensure_distribution_converges_drifted_policy_and_secret() -> None:
             _aws_result(
                 {
                     "DistributionList": {
-                        "Items": [_distribution_document("dist-1", aliases=["cdn.example.com"])],
+                        "Items": [_distribution_summary("dist-1", aliases=["cdn.example.com"])],
                         "IsTruncated": False,
                     }
                 }
@@ -970,7 +997,9 @@ def test_aws_ensure_distribution_converges_drifted_policy_and_secret() -> None:
             _aws_result({"ETag": "E1", "DistributionConfig": drifted_config}),
             _aws_result(
                 {
-                    "Distribution": _distribution_document("dist-1", aliases=["cdn.example.com"]),
+                    "Distribution": _distribution_description(
+                        "dist-1", aliases=["cdn.example.com"]
+                    ),
                     "ETag": "E2",
                 }
             ),
@@ -1052,7 +1081,7 @@ def test_aws_ensure_distribution_refuses_unmanaged_and_malformed_distribution() 
                 {
                     "DistributionList": {
                         "Items": [
-                            _distribution_document(
+                            _distribution_summary(
                                 "dist-1",
                                 aliases=["cdn.example.com"],
                                 comment="user-owned",
@@ -1081,7 +1110,7 @@ def test_aws_ensure_distribution_refuses_unmanaged_and_malformed_distribution() 
             _aws_result(
                 {
                     "DistributionList": {
-                        "Items": [_distribution_document("dist-1", aliases=["cdn.example.com"])],
+                        "Items": [_distribution_summary("dist-1", aliases=["cdn.example.com"])],
                         "IsTruncated": False,
                     }
                 }
@@ -1108,7 +1137,7 @@ def test_aws_ensure_distribution_refuses_an_alias_pointing_at_another_origin() -
                 {
                     "DistributionList": {
                         "Items": [
-                            _distribution_document(
+                            _distribution_summary(
                                 "dist-1",
                                 aliases=["cdn.example.com"],
                                 origin_domain="other.example.com",
@@ -1138,7 +1167,7 @@ def test_aws_delete_distribution_disables_waits_and_deletes() -> None:
         [
             _aws_result({"DistributionConfig": {"Enabled": True}, "ETag": "E1"}),
             _aws_result(
-                {"Distribution": _distribution_document("dist-1"), "ETag": "E2"}
+                {"Distribution": _distribution_description("dist-1"), "ETag": "E2"}
             ),
             _aws_result({"Distribution": {"Status": "InProgress"}, "ETag": "E2"}),
             _aws_result({"Distribution": {"Status": "Deployed"}, "ETag": "E2"}),
@@ -1167,7 +1196,7 @@ def test_aws_delete_distribution_times_out_waiting_for_deployment() -> None:
         [
             _aws_result({"DistributionConfig": {"Enabled": True}, "ETag": "E1"}),
             _aws_result(
-                {"Distribution": _distribution_document("dist-1"), "ETag": "E2"}
+                {"Distribution": _distribution_description("dist-1"), "ETag": "E2"}
             ),
             in_progress,
             in_progress,
@@ -1629,7 +1658,7 @@ def test_aws_ensure_distribution_converges_every_managed_field(
             _aws_result(
                 {
                     "DistributionList": {
-                        "Items": [_distribution_document("dist-1", aliases=["cdn.example.com"])],
+                        "Items": [_distribution_summary("dist-1", aliases=["cdn.example.com"])],
                         "IsTruncated": False,
                     }
                 }
@@ -1637,7 +1666,9 @@ def test_aws_ensure_distribution_converges_every_managed_field(
             _aws_result({"ETag": "E1", "DistributionConfig": drifted}),
             _aws_result(
                 {
-                    "Distribution": _distribution_document("dist-1", aliases=["cdn.example.com"]),
+                    "Distribution": _distribution_description(
+                        "dist-1", aliases=["cdn.example.com"]
+                    ),
                     "ETag": "E2",
                 }
             ),
@@ -1844,7 +1875,7 @@ def test_aws_ensure_distribution_removes_the_default_certificate() -> None:
             _aws_result(
                 {
                     "DistributionList": {
-                        "Items": [_distribution_document("dist-1", aliases=["cdn.example.com"])],
+                        "Items": [_distribution_summary("dist-1", aliases=["cdn.example.com"])],
                         "IsTruncated": False,
                     }
                 }
@@ -1852,7 +1883,9 @@ def test_aws_ensure_distribution_removes_the_default_certificate() -> None:
             _aws_result({"ETag": "E1", "DistributionConfig": drifted}),
             _aws_result(
                 {
-                    "Distribution": _distribution_document("dist-1", aliases=["cdn.example.com"]),
+                    "Distribution": _distribution_description(
+                        "dist-1", aliases=["cdn.example.com"]
+                    ),
                     "ETag": "E2",
                 }
             ),
@@ -2173,7 +2206,7 @@ def test_aws_ensure_distribution_rejects_empty_target_origin_id() -> None:
             _aws_result(
                 {
                     "DistributionList": {
-                        "Items": [_distribution_document("dist-1", aliases=["cdn.example.com"])],
+                        "Items": [_distribution_summary("dist-1", aliases=["cdn.example.com"])],
                         "IsTruncated": False,
                     }
                 }
@@ -2193,10 +2226,26 @@ def test_aws_ensure_distribution_rejects_empty_target_origin_id() -> None:
         )
 
 
+def test_aws_list_distributions_parses_a_flat_distribution_summary() -> None:
+    summary = _distribution_summary("dist-1", aliases=["a.example.com"])
+    assert "DistributionConfig" not in summary
+    runner = _ScriptedRunner(
+        [_aws_result({"DistributionList": {"Items": [summary], "IsTruncated": False}})]
+    )
+    (distribution,) = AwsCloudFrontAdapter(runner, _FakeClock()).list_distributions(
+        _ACCESS_KEY, _SECRET_KEY
+    )
+    assert distribution.distribution_id == "dist-1"
+    assert distribution.aliases == ("a.example.com",)
+    assert distribution.origin_domain == "origin.example.com"
+    assert distribution.acm_certificate_arn == _ACM_ARN
+    assert distribution.comment == CF_MANAGED_COMMENT
+    assert distribution.etag == ""
+
+
 def test_aws_list_distributions_rejects_ambiguous_origins_without_target_origin_id() -> None:
-    document = _distribution_document("dist-1", aliases=["a.example.com"])
-    assert isinstance(document["DistributionConfig"], dict)
-    document["DistributionConfig"]["Origins"] = {
+    document = _distribution_summary("dist-1", aliases=["a.example.com"])
+    document["Origins"] = {
         "Quantity": 2,
         "Items": [
             {"Id": "origin-a", "DomainName": "origin-a.example.com"},

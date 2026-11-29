@@ -44,7 +44,6 @@ from easy_x.domain.constants import (
 from easy_x.domain.errors import (
     ConfigError,
     ExternalCommandError,
-    StateError,
     ValidationError,
 )
 from easy_x.domain.models import SecretStr
@@ -268,6 +267,24 @@ def test_https_client_rejects_downgrade_and_cross_host_redirects() -> None:
         _redirect(_HttpsOnlyRedirectHandler("example.com"), "https://elsewhere.example/next")
 
 
+def test_https_client_drops_the_bearer_token_on_a_cross_host_redirect() -> None:
+    def follow(newurl: str) -> urllib.request.Request:
+        request = urllib.request.Request(
+            "https://api.cloudflare.com/client/v4/zones",
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        followed = _HttpsOnlyRedirectHandler(None).redirect_request(
+            request, io.BytesIO(b""), 302, "Found", http.client.HTTPMessage(), newurl
+        )
+        assert followed is not None
+        return followed
+
+    assert follow("https://api.cloudflare.com/client/v4/other").headers["Authorization"] == (
+        "Bearer secret-token"
+    )
+    assert "Authorization" not in follow("https://attacker.example/collect").headers
+
+
 def test_https_client_maps_connection_failures() -> None:
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -337,12 +354,23 @@ def test_systemd_renders_complete_units(tmp_path: Path) -> None:
         description="easy_x traffic sync",
         unit="easy_x-cdn-sync.service",
         on_unit_active_sec="15s",
+        on_boot_sec="15s",
+        accuracy_sec="1s",
     )
     assert "OnUnitActiveSec=15s" in timer
+    assert "OnBootSec=15s" in timer
+    assert "AccuracySec=1s" in timer
     assert "Unit=easy_x-cdn-sync.service" in timer
     assert "WantedBy=timers.target" in timer
     with pytest.raises(ValidationError):
         manager.render_timer_unit(description="broken timer", unit="easy_x-broken.service")
+    with pytest.raises(ValidationError):
+        manager.render_timer_unit(
+            description="broken timer",
+            unit="easy_x-broken.service",
+            on_unit_active_sec="15s",
+            accuracy_sec="1s\nExecStart=/bin/true",
+        )
 
 
 def test_systemd_install_unit_writes_file_and_reloads(tmp_path: Path) -> None:
@@ -468,18 +496,18 @@ def test_ufw_snapshot_round_trip_restores_ipv6_and_state(tmp_path: Path) -> None
     assert _mode(snapshot) == 0o600
     manager.disable_ipv6()
     assert config.read_text(encoding="utf-8") == "IPV6=no\n"
-    manager.restore_from_snapshot(snapshot)
-    assert config.read_text(encoding="utf-8") == "IPV6=yes\n"
-    assert ("ufw", "--force", "disable") in runner.calls
+    manager.validate_snapshot(snapshot)
+    assert config.read_text(encoding="utf-8") == "IPV6=no\n"
+    assert ("ufw", "--force", "disable") not in runner.calls
 
 
 def test_ufw_snapshot_rejects_unknown_schema(tmp_path: Path) -> None:
     snapshot = tmp_path / "snapshot.json"
     snapshot.write_text(json.dumps({"schema_version": 99}), encoding="utf-8")
-    with pytest.raises(StateError):
+    with pytest.raises(ConfigError, match="装前快照"):
         UfwFirewallManager(
             _RecordingRunner(), AtomicFileStore(), tmp_path / "ufw"
-        ).restore_from_snapshot(snapshot)
+        ).validate_snapshot(snapshot)
 
 
 def test_ufw_delete_stale_rules_deletes_by_rule_number(tmp_path: Path) -> None:
@@ -591,39 +619,44 @@ def test_ufw_delete_stale_rules_preserves_unmanaged_rules_on_the_same_port(
     assert deletes == [("ufw", "--force", "delete", "2")]
 
 
-def test_ufw_restore_from_snapshot_purges_only_managed_rules_on_a_shared_port(
-    tmp_path: Path,
-) -> None:
+def test_ufw_recover_corrupt_snapshot_keeps_the_original_bytes(tmp_path: Path) -> None:
     defaults = tmp_path / "ufw"
     defaults.write_text("IPV6=no\n", encoding="utf-8")
     snapshot = tmp_path / "snapshot.json"
-    snapshot.write_text(
-        json.dumps(
+    snapshot.write_text("{broken", encoding="utf-8")
+    runner = _RecordingRunner(
+        _table(
             {
-                "schema_version": 1,
-                "active": True,
-                "ufw_default_ipv6": "yes",
-                "rules_text": "Status: active\n",
+                ("ufw", "status", "verbose"): CommandResult(0, "Status: active\n", ""),
+                ("ufw", "status", "numbered"): CommandResult(0, "", ""),
             }
-        ),
-        encoding="utf-8",
+        )
     )
-    rules: list[tuple[int, str, str]] = [
-        (443, "Anywhere", ""),
-        (443, "Anywhere", "easy_x-managed"),
-        (10086, "Anywhere", "operator rule"),
-    ]
-    runner = _RecordingRunner(_ufw_backend(rules))
+    manager = UfwFirewallManager(runner, AtomicFileStore(), defaults)
 
-    UfwFirewallManager(runner, AtomicFileStore(), defaults).restore_from_snapshot(snapshot)
+    warning = manager.recover_corrupt_snapshot(snapshot, b"{broken")
 
-    assert rules == [(443, "Anywhere", ""), (10086, "Anywhere", "operator rule")]
-    assert defaults.read_text(encoding="utf-8") == "IPV6=yes\n"
-    assert [call for call in runner.calls if call == ("ufw", "reload")] == [("ufw", "reload")]
-    assert not any(
-        call in {("ufw", "--force", "enable"), ("ufw", "--force", "disable")}
-        for call in runner.calls
+    backup = Path(f"{snapshot}.invalid.bak")
+    assert backup.read_text(encoding="utf-8") == "{broken"
+    assert _mode(backup) == 0o600
+    assert "已另存为" in warning
+    manager.validate_snapshot(snapshot)
+
+
+def test_ufw_recover_corrupt_snapshot_refuses_a_foreign_backup(tmp_path: Path) -> None:
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text("{broken", encoding="utf-8")
+    backup = Path(f"{snapshot}.invalid.bak")
+    backup.write_text("other bytes", encoding="utf-8")
+    manager = UfwFirewallManager(
+        _RecordingRunner(), AtomicFileStore(), tmp_path / "ufw"
     )
+
+    with pytest.raises(ConfigError, match="备份位已被占用"):
+        manager.recover_corrupt_snapshot(snapshot, b"{broken")
+
+    assert snapshot.read_text(encoding="utf-8") == "{broken"
+    assert backup.read_text(encoding="utf-8") == "other bytes"
 
 
 def test_ufw_rejects_invalid_port_and_cidr(tmp_path: Path) -> None:
@@ -1177,16 +1210,7 @@ def test_host_init_configures_and_restores_sysctl(tmp_path: Path) -> None:
     assert runner.calls == [("sysctl", "--system")]
     initializer.configure_ipv4_and_bbr(enable_bbr=False)
     assert "bbr" not in sysctl_file.read_text(encoding="utf-8")
-    initializer.restore_ipv4_and_bbr()
-    assert not sysctl_file.exists()
-    assert runner.calls == [
-        ("sysctl", "--system"),
-        ("sysctl", "--system"),
-        ("sysctl", "--system"),
-        ("sysctl", "-w", "net.ipv6.conf.all.disable_ipv6=0"),
-        ("sysctl", "-w", "net.ipv6.conf.default.disable_ipv6=0"),
-        ("sysctl", "-w", "net.ipv6.conf.lo.disable_ipv6=0"),
-    ]
+    assert runner.calls == [("sysctl", "--system"), ("sysctl", "--system")]
 
 
 def test_host_init_applies_ssh_port_and_verifies_effective_config(tmp_path: Path) -> None:
@@ -1231,23 +1255,6 @@ def test_host_init_accepts_a_base_image_that_also_keeps_port_22(tmp_path: Path) 
     assert ("systemctl", "reload", "ssh") in runner.calls
 
 
-def test_host_init_restore_ssh_port_fails_loudly(tmp_path: Path) -> None:
-    dropin = tmp_path / "sshd_config.d" / "99-easy_x-port.conf"
-    dropin.parent.mkdir(parents=True)
-    dropin.write_text("Port 22222\n", encoding="utf-8")
-    runner = _RecordingRunner(_table({("sshd", "-t"): CommandResult(1, "", "bad config")}))
-    with pytest.raises(ExternalCommandError):
-        _host_initializer(tmp_path, runner).restore_ssh_port()
-    assert dropin.read_text(encoding="utf-8") == "Port 22222\n"
-
-    reload_runner = _RecordingRunner(
-        _table({("systemctl", "reload", "ssh"): CommandResult(1, "", "reload failed")})
-    )
-    with pytest.raises(ExternalCommandError):
-        _host_initializer(tmp_path, reload_runner).restore_ssh_port()
-    assert dropin.read_text(encoding="utf-8") == "Port 22222\n"
-
-
 def test_host_init_configures_fail2ban(tmp_path: Path) -> None:
     inactive = _RecordingRunner(
         _table(
@@ -1275,8 +1282,7 @@ def test_host_init_configures_fail2ban(tmp_path: Path) -> None:
     )
     _host_initializer(tmp_path, active).configure_fail2ban(ssh_port=22222)
     assert active.calls[-1] == ("systemctl", "reload-or-restart", "fail2ban")
-    _host_initializer(tmp_path, active).remove_fail2ban_config()
-    assert not jail.exists()
+    assert "port = 22222" in jail.read_text(encoding="utf-8")
 
 
 def _tar_gz(files: Mapping[str, bytes]) -> bytes:

@@ -11,6 +11,7 @@ from easy_x.domain.constants import (
     REALITY_SHORT_ID_RE,
     RESERVED_NODE_NAMES,
     SUB_DOWNLOAD_NAME_RE,
+    TCP_ACCELERATION_MODES,
     TOKEN_USERNAME_RE,
     TOKEN_VALUE_RE,
     UUID_RE,
@@ -76,7 +77,6 @@ _PRIVATE_NETWORKS: tuple[ipaddress.IPv4Network, ...] = tuple(
     ipaddress.IPv4Network(cidr) for cidr in PRIVATE_IPV4_CIDRS
 )
 
-_TCP_ACCELERATION_MODES: frozenset[str] = frozenset({"default", "bbr", "skyline"})
 _RESERVED_NODE_NAMES_LOWER: frozenset[str] = frozenset(
     name.lower() for name in RESERVED_NODE_NAMES
 )
@@ -117,10 +117,8 @@ def parse_bool(raw: Mapping[str, object], key: str, *, label: str) -> bool:
 
 def validate_tcp_acceleration(value: str) -> str:
     """Accept only the acceleration modes the host workflows can act on."""
-    if value not in _TCP_ACCELERATION_MODES:
-        raise ValidationError(
-            f"tcp_acceleration must be one of {sorted(_TCP_ACCELERATION_MODES)}"
-        )
+    if value not in TCP_ACCELERATION_MODES:
+        raise ValidationError(f"tcp_acceleration must be one of {sorted(TCP_ACCELERATION_MODES)}")
     return value
 
 

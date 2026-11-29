@@ -37,6 +37,10 @@ class PathLayout:
         )
 
     @property
+    def host_init_marker_file(self) -> Path:
+        return self.var_lib_dir / "host-init.json"
+
+    @property
     def state_file(self) -> Path:
         return self.etc_dir / "state.json"
 

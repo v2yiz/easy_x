@@ -38,7 +38,7 @@ from easy_x.renderers import (
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_TEMPLATE_DIR = _REPO_ROOT / "templates"
+_TEMPLATE_DIR = _REPO_ROOT / "src" / "easy_x" / "templates"
 _RENDERERS_DIR = _REPO_ROOT / "src" / "easy_x" / "renderers"
 
 _UUID = "0f0e0d0c-0b0a-4909-8807-060504030201"

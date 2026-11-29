@@ -46,7 +46,7 @@ from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_TEMPLATES = _REPO_ROOT / "templates"
+_TEMPLATES = _REPO_ROOT / "src" / "easy_x" / "templates"
 _CF_TOKEN = "cf-token-abcdefghijklmnopqrst"
 _OWNER_TOKEN = "owner-token-1234"
 _ALICE_TOKEN = "alice-token-1234"
@@ -246,20 +246,28 @@ class _Firewall:
     def enable(self) -> None:
         self._calls.add("firewall.enable")
 
-    def restore_from_snapshot(self, snapshot_path: Path) -> None:
-        self._calls.add("firewall.restore_snapshot")
-        if self.fail_delete is not None:
-            raise self.fail_delete
+    def validate_snapshot(self, snapshot_path: Path) -> None:
+        self._calls.add("firewall.validate_snapshot")
 
-    def delete_stale_rules(self) -> None:
-        self._calls.add("firewall.delete_stale")
+    def verify_initialized(self, snapshot_path: Path) -> None:
+        self._calls.add("firewall.verify_initialized")
+
+    def recover_corrupt_snapshot(self, snapshot_path: Path) -> str:
+        self._calls.add("firewall.recover_snapshot")
+        return "snapshot rebuilt"
+
+    def delete_stale_rules(
+        self, *, reserved_ports: Sequence[int] = (), only_port: int | None = None
+    ) -> None:
+        self._calls.add(f"firewall.delete:{only_port}")
         if self.fail_delete is not None:
             raise self.fail_delete
 
 
 class _HostInit:
-    def __init__(self, calls: _Calls) -> None:
+    def __init__(self, calls: _Calls, drop_in: Path) -> None:
         self._calls = calls
+        self.drop_in = drop_in
 
     def ensure_swap(self, **options: object) -> bool:
         self._calls.add("host.swap")
@@ -271,8 +279,12 @@ class _HostInit:
     def configure_ipv4_and_bbr(self, *, enable_bbr: bool = True) -> None:
         self._calls.add(f"host.sysctl:{enable_bbr}")
 
-    def restore_ipv4_and_bbr(self) -> None:
-        self._calls.add("host.restore_sysctl")
+    @property
+    def sshd_dropin_path(self) -> Path:
+        return self.drop_in
+
+    def verify_initialized(self, marker: object, *, ssh_ports: Sequence[int]) -> None:
+        self._calls.add("host.verify")
 
     def configure_ssh_port(self, port: int) -> None:
         self._calls.add(f"host.ssh:{port}")
@@ -280,14 +292,8 @@ class _HostInit:
     def assert_ssh_port_changeable(self) -> None:
         self._calls.add("host.ssh_socket_check")
 
-    def restore_ssh_port(self) -> None:
-        self._calls.add("host.restore_ssh")
-
     def configure_fail2ban(self, *, ssh_port: int) -> None:
         self._calls.add(f"host.fail2ban:{ssh_port}")
-
-    def remove_fail2ban_config(self) -> None:
-        self._calls.add("host.remove_fail2ban")
 
 
 class _Cores:
@@ -578,7 +584,9 @@ class _Host:
         self.runner = _Runner(self.calls)
         self.systemd = _Systemd(self.calls)
         self.firewall = _Firewall(self.calls)
-        self.host_init = _HostInit(self.calls)
+        self.host_init = _HostInit(
+            self.calls, root / 'etc' / 'ssh' / 'sshd_config.d' / '99-easy_x-port.conf'
+        )
         self.cores = _Cores(self.calls)
         self.mangle = _Mangle(self.calls)
         self.probe_log = _ProbeLog(self.calls)
@@ -757,6 +765,14 @@ def _install_argv(*extra: str) -> list[str]:
     ]
 
 
+def _init_host(host: _Host, *, mode: str = "bbr", ssh_port: int | None = None) -> None:
+    argv = ["init", "--tcp-acceleration", mode, "--json"]
+    if ssh_port is not None:
+        argv.extend(["--ssh-port", str(ssh_port)])
+    code, out, err = _run(argv, host=host)
+    assert code == 0, err or out
+
+
 def _install_env() -> dict[str, str]:
     return {
         "EASY_X_CF_TOKEN": _CF_TOKEN,
@@ -912,13 +928,31 @@ def test_external_command_error_maps_to_exit_code_five(tmp_path: Path) -> None:
 def test_cloud_api_error_maps_to_exit_code_six(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.cloudflare.fail_verify = CloudApiError("zone 校验失败")
-    code, _, err = _run(
+    code, out, err = _run(
         ["purge-cloud", "--zone", "example.com", "--yes", "--json"],
         host=host,
         env={"EASY_X_CF_TOKEN": _CF_TOKEN},
     )
     assert code == 6
-    assert "zone 校验失败" in err
+    assert "zone 校验失败" in json.loads(out)["error"]
+
+
+def test_json_failures_are_structured_documents(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    code, out, err = _run(["status", "--json"], host=host)
+    assert code == 4
+    assert err == ""
+    assert "state.json" in json.loads(out)["error"]
+
+
+def test_status_ignores_a_stray_traffic_checkpoint_on_mode_two(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    host.paths.traffic_state_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.traffic_state_file.write_text("{not json", encoding="utf-8")
+    code, out, err = _run(["status", "--json"], host=host)
+    assert code == 0, err
+    assert json.loads(out)["traffic_usage"] is None
 
 
 def test_verification_error_maps_to_exit_code_seven(tmp_path: Path) -> None:
@@ -1001,6 +1035,7 @@ def test_show_alias_subscription_dispatches(tmp_path: Path) -> None:
 
 def test_install_mode_two_hides_secrets(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
+    _init_host(host)
     code, out, err = _run(
         _install_argv(
             "--protocol",
@@ -1009,8 +1044,6 @@ def test_install_mode_two_hides_secrets(tmp_path: Path) -> None:
             "direct.example.com",
             "--direct-node-name",
             "direct-edge",
-            "--tcp-acceleration",
-            "bbr",
         ),
         host=host,
         env=_install_env(),
@@ -1031,7 +1064,7 @@ def test_install_mode_two_hides_secrets(tmp_path: Path) -> None:
 
 def test_install_requires_tokens_without_prompting(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    code, _, err = _run(
+    code, out, _ = _run(
         _install_argv(
             "--protocol",
             "reality-cloudflare",
@@ -1042,13 +1075,17 @@ def test_install_requires_tokens_without_prompting(tmp_path: Path) -> None:
         ),
         host=host,
     )
-    assert code == 2
-    assert "Cloudflare API Token" in err
-    assert host.calls.entries == []
+    assert code == 4
+    assert "sudo easy_x init" in json.loads(out)["error"]
+    assert not any(
+        entry.startswith(("host.apt", "cloudflare", "certbot", "cores"))
+        for entry in host.calls.entries
+    )
 
 
 def test_install_mode_one_reboot_hour_and_secrecy(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
+    _init_host(host)
     argv = _install_argv(
         "--protocol",
         "reality-cloudfront",
@@ -1062,8 +1099,6 @@ def test_install_mode_one_reboot_hour_and_secrecy(tmp_path: Path) -> None:
         "origin.example.com",
         "--reboot-hour",
         "4",
-        "--tcp-acceleration",
-        "bbr",
     )
     code, out, err = _run(argv, host=host, env=_install_env())
     assert code == 0, err
@@ -1311,10 +1346,10 @@ def test_update_core_installs_the_latest_xray_and_pinned_caddy(tmp_path: Path) -
 
 def test_cleanup_partial_reverts_a_half_install(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    host.state_store.save_progress(_progress(("ufw_snapshot",)))
+    host.state_store.save_progress(_progress(("ufw_rules",)))
     code, out, err = _run(["cleanup-partial", "--yes", "--json"], host=host)
     assert code == 0, err
-    assert json.loads(out)["reverted_steps"] == ["ufw_snapshot"]
+    assert json.loads(out)["reverted_steps"] == ["ufw_rules"]
 
 
 def test_purge_cloud_deletes_scoped_records(tmp_path: Path) -> None:
@@ -1511,6 +1546,7 @@ def test_cleanup_partial_json_reports_a_structured_rollback_error(tmp_path: Path
 
 def test_edit_sub_rejects_an_invalid_document_without_touching_state(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
+    _init_host(host)
     code, _, err = _run(
         _install_argv(
             "--protocol",
@@ -1519,8 +1555,6 @@ def test_edit_sub_rejects_an_invalid_document_without_touching_state(tmp_path: P
             "direct.example.com",
             "--direct-node-name",
             "direct-edge",
-            "--tcp-acceleration",
-            "bbr",
         ),
         host=host,
         env=_install_env(),

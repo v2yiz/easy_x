@@ -37,7 +37,14 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
             raise ValidationError("https request must not redirect to a non-https url")
         if self._pinned_host is not None and target.hostname != self._pinned_host:
             raise ValidationError("pinned https request must not redirect to another host")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            return None
+        if target.hostname != urllib.parse.urlsplit(req.full_url).hostname:
+            # urllib copies every request header onto the new hop; a bearer token must not
+            # travel to a host that merely redirected us.
+            redirected.remove_header("Authorization")
+        return redirected
 
 
 class _PinnedHttpsConnection(http.client.HTTPSConnection):

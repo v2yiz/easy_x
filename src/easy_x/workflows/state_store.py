@@ -5,11 +5,18 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from easy_x.domain.errors import ConfigError, StateError
-from easy_x.domain.models import InstallIdentity, InstallProgress, SecretStr, State
+from easy_x.domain.models import (
+    HostInitMarker,
+    InstallIdentity,
+    InstallProgress,
+    SecretStr,
+    State,
+)
 from easy_x.paths import PathLayout
 from easy_x.ports.system import FileStore
 
 _SECRET_MODE = 0o600
+_MARKER_HINT = "请修复 {path}，或执行 sudo easy_x init --force 重建初始化标记"
 
 
 class StateStore:
@@ -30,6 +37,37 @@ class StateStore:
 
     def state_exists(self) -> bool:
         return self._fs.exists(self._paths.state_file)
+
+    def load_host_init_marker(self) -> HostInitMarker | None:
+        """Load the host initialization marker; None when the host was never initialized."""
+        path = self._paths.host_init_marker_file
+        try:
+            text = self._fs.read_text(path)
+        except FileNotFoundError:
+            return None
+        except UnicodeDecodeError as exc:
+            raise StateError(f"初始化标记无效：{exc}；{_MARKER_HINT.format(path=path)}") from exc
+        except OSError as exc:
+            raise ConfigError(
+                f"服务器初始化校验失败：无法读取 {path}：{exc}；"
+                "请执行 sudo easy_x init --force 修复后重试"
+            ) from exc
+        try:
+            loaded: object = json.loads(text)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise StateError(f"初始化标记无效：{exc}；{_MARKER_HINT.format(path=path)}") from exc
+        if not isinstance(loaded, Mapping):
+            raise StateError(
+                f"初始化标记无效：host init marker must be a JSON object；请修复 {path}，"
+                "或执行 sudo easy_x init --force 重建初始化标记"
+            )
+        try:
+            return HostInitMarker.from_json_dict(loaded)
+        except StateError as exc:
+            raise StateError(f"初始化标记无效：{exc}；{_MARKER_HINT.format(path=path)}") from exc
+
+    def save_host_init_marker(self, marker: HostInitMarker) -> None:
+        self._write_json(self._paths.host_init_marker_file, marker.to_json_dict())
 
     def load_identity(self) -> InstallIdentity | None:
         if not self._fs.exists(self._paths.install_identity_file):

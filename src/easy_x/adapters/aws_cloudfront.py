@@ -166,9 +166,11 @@ def _validation_cnames(described: object) -> tuple[tuple[str, str], ...]:
 def _distribution_document(value: object) -> CloudFrontDistribution:
     if not isinstance(value, Mapping):
         raise CloudApiError("cloudfront returned a malformed distribution")
+    # list-distributions answers with a flat DistributionSummary; get/create/update nest the
+    # same managed fields under DistributionConfig.
     config = value.get("DistributionConfig")
     if not isinstance(config, Mapping):
-        raise CloudApiError("cloudfront returned a malformed distribution")
+        config = value
     enabled = config.get("Enabled")
     if not isinstance(enabled, bool):
         raise CloudApiError("cloudfront returned a malformed distribution")

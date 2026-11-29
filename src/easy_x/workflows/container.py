@@ -136,7 +136,9 @@ class ServiceContainer:
         """Assemble the container with production adapters for a real host."""
         resolved_paths = PathLayout.default() if paths is None else paths
         resolved_templates = (
-            resolved_paths.install_dir / "templates" if templates_dir is None else templates_dir
+            Path(__file__).resolve().parents[1] / "templates"
+            if templates_dir is None
+            else templates_dir
         )
         fs = AtomicFileStore()
         runner = SubprocessCommandRunner()
@@ -218,7 +220,10 @@ def install_skyline_setup_unit(container: ServiceContainer) -> None:
             exec_start=f"{paths.command_path} tcp-resume",
             unit_type="oneshot",
             restart="no",
-            condition_path_exists=(str(paths.state_file), str(paths.kernel_reboot_marker)),
+            condition_path_exists=(
+                str(paths.host_init_marker_file),
+                str(paths.kernel_reboot_marker),
+            ),
         ),
     )
     container.systemd.enable(SKYLINE_SETUP_UNIT)

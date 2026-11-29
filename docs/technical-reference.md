@@ -63,25 +63,41 @@
 
 ---
 
+## 3.1 主机初始化生命周期与应用事务边界
+
+部署拆成两个阶段，状态归属互不重叠：
+
+| 阶段 | 入口 | 产物 | 补偿语义 |
+| :--- | :--- | :--- | :--- |
+| 主机初始化 | `easy_x init` | 基础 apt 包、Swap、`/etc/sysctl.d/99-easy_x.conf`、Skyline/Zabbly/qdisc、SSH drop-in、Fail2ban jail、UFW enabled 与 SSH 规则、装前快照、`/var/lib/easy_x/host-init.json` | 不回退；失败后重跑 `init` 幂等收敛，`--force` 才重放 |
+| 应用部署 | `easy_x install` | Caddy/Xray 二进制与单元、证书 lineage、订阅产物、伪装站受管文件、维护 timer、mangle 链、probe-log、`443` 规则、`state.json` | `journal.py` 的 `APPLICATION_STEP_ORDER` 逆序补偿；`uninstall`/`cleanup-partial` 同样只回滚本阶段 |
+
+- 初始化标记 `/var/lib/easy_x/host-init.json`（`0600`）：`{"schema_version": 1, "tcp_acceleration": "skyline|bbr|default", "ssh_port": <int|null>}`。`ssh_port` 用显式 `null` 表示“未做过 SSH 端口迁移”，三个键必须齐备，未知键、缺键或类型不符均为 `StateError`。
+- `install` 的前置校验（`workflows/host_init.py::require_initialized`）：标记可解析 → 低内存主机有已激活 swap → sysctl 文件与运行值符合模式 → `sshd -T` 监听标记端口且 drop-in 双向一致（存在 ⇔ 标记非空）→ Fail2ban jail 与 `min(sshd -T 端口)` 一致且服务 active → UFW active 且 `/etc/default/ufw` 的 `IPV6` 不为 `yes`（ufw 读取时统一转小写并去掉引号，`IPV6="NO"` 同样视为关闭 IPv6；缺行时不启用 IPv6） → 装前快照可解析。任一不符以退出码 `4` 拒绝并指向 `easy_x init --force`；Skyline 健康、证书与核心二进制等应用态不在其中。
+- `tcp_acceleration` 的真源是标记；`state.json` 保留部署时的快照供 `apply`/`status` 使用。`easy_x tcp-resume` 只读标记，因此未安装或已卸载主机的待重启加速也能续装（`easy_x-skyline-setup.service` 的条件是标记 + `kernel-reboot-required`）。
+- 损坏的装前快照在 `--force` 重建前会先另存 `ufw-preinstall.snapshot.json.invalid.bak`（`0600`，不参与校验、不随卸载删除）；备份位已被不同内容占用时拒绝重建并零变更。
+
+---
+
 ## 4. CDN 流量计量与双层阻断（模式 1）
 
 1. **计量来源**：`adapters/mangle.py` 读取 iptables `mangle` 链上针对 `127.0.0.1:10086` 的字节计数器，仅累计下行出站字节。
 2. **状态文件**：`/var/lib/easy_x/cdn-traffic.json` 记录 `schema_version`、`period`（UTC `YYYY-MM`）、`used_bytes`、`last_uplink`、`last_downlink`、`blocked`、`enforced`。
 3. **双层阻断**：达到 `cdn_traffic_protection_gb`（默认 `985` GiB）时，同步重写并重载 Xray 配置（移除 CDN 入站）且发布 `503` 阻断态订阅。首次或后续读取计数器失败均立即 fail-closed 阻断（瞬时故障可用 `easy_x apply --unblock` 恢复）；首次采样即失败时以当前 UTC 月份 `used_bytes=0` 建立基准后照样阻断，不留计数盲区。
 4. **检查点先行**：`apply --blocked` / `--unblock` 都先写 `cdn-traffic.json`（`blocked=<目标>, enforced=false`）再改写运行态；`enforced` 是**目标完成标志**——订阅头、Xray、Caddy/订阅全部成功后才置 `enforced=true`（**两个方向都是如此**，成功解封同样落为 `false,true`）。`cdn-traffic-sync` 依据上一检查点的 `enforced=false` 决定是否重放，实际目标恒取本期已计算出的 `blocked`，因此同月 `true,false` 重放阻断、跨月 `true,false` 随新期解封、跨月/同月 `false,false` 重放解封；首次采样、无需切换的普通采样都在成功保存前规范化为 `enforced=true`，收敛完成后的下一次同步不再重载 Xray/Caddy。任意一步崩溃由下一次 `cdn-traffic-sync`、无参 `apply` 或 `edit-sub` 收敛。`status --json` 的 `traffic_usage.enforced` 与 `cdn-traffic-sync --json` 的 `enforced` 使用同一语义：`false` 表示待收敛，与 `blocked` 组合可看出方向。
-5. **模式 2 无流量保护**：`reality-cloudflare` 没有流量检查点概念，也不读取游离的 `cdn-traffic.json`；`apply --blocked` 与 `apply --unblock` 均以 `ConfigError` 拒绝（CLI 退出码 4，不创建检查点、不调用云端、不改写 Xray）。
+5. **模式 2 无流量保护**：`reality-cloudflare` 没有流量检查点概念，也不读取游离的 `cdn-traffic.json`（`status` 同样不读，`traffic_usage` 恒为 `null`）；`apply --blocked` 与 `apply --unblock` 均以 `ConfigError` 拒绝（CLI 退出码 4，不创建检查点、不调用云端、不改写 Xray）。
 6. **跨月重置**：采样按 UTC 月份切分，月份变化时新建检查点会把 `blocked` 重置为 `false`（阻断是月度配额语义，不跨月保留）；手工 `--blocked` 也会被该重置解除。
 
 ---
 
 ## 5. TCP 加速：Skyline Speeder、Zabbly 内核与 `fq` 队列
 
-1. **模式解析**：`InstallRequest.tcp_acceleration`（`skyline` / `bbr` / `default`）未给出时按旧字段 `enable_bbr` 推导（`True -> bbr`、`False -> default`），解析结果写入 `state.json` 的 `tcp_acceleration`，因此既有 BBR 契约不变。
+1. **模式解析**：加速模式由 `easy_x init` 解析并写入 `/var/lib/easy_x/host-init.json` 的 `tcp_acceleration`（真源），`install` 从标记取值写入 `state.json` 的快照字段供 `apply`/`status` 使用；`install` 不再接受 `--tcp-acceleration` / `--no-bbr` / `--ssh-port`。
 2. **单一 sysctl 来源**：`adapters/skyline.py` 与 `adapters/host_init.py` 共用 `/etc/sysctl.d/99-easy_x.conf`。`skyline` 模式下先由 `HostInitializer` 写入 IPv6 禁用项（`enable_bbr=False`），再由 `SkylineManager.apply_tcp_tuning()` 覆盖为 IPv6 + `fq` + 保守 TCP 参数（**不写** `tcp_congestion_control = bbr`），避免第二个文件按字典序被覆盖。
 3. **内核门控**：运行内核 `< 6.12` 时先配置 Zabbly 6.12+ LTS 内核（`adapters/zabbly.py` 校验 `/etc/os-release` 代号、GPG 主密钥指纹、`boot/vmlinuz-*zabbly*` 与 initrd；apt 失败回滚 sources/keyring 后重跑一次 `apt-get update`，临时密钥文件在 `finally` 中删除），写入 `/var/lib/easy_x/kernel-reboot-required` 并返回 `pending_reboot`；启用 UEFI Secure Boot 时直接拒绝。
 4. **物理队列**：`ensure_physical_fq()` 由 `ip -o -4 route show to default` 取默认出口网卡，用标准库 `json.loads` 解析 `tc -j qdisc`（不依赖 `jq`），仅在可逆无类队列且无 `tc` 过滤器时快照到 `/var/lib/easy_x/qdisc-backups/` 后替换为 `fq`，失败按快照回滚。快照只在文件不存在时写入，反复 `apply` 不会把「安装前队列」覆盖成 `fq`。
 5. **运行态验收**：`skyline-speederd.service` 与 `skyline-speeder-enable.service` 均 active、`net.ipv4.tcp_congestion_control = skyline_cc`、`net.core.default_qdisc = fq` 且物理队列判定为 `fq`；任一失败则停用服务、恢复 sysctl 并报错。`easy_x status` 输出 `skyline_status`（`active` / `pending_reboot` / `pending_activation` / `degraded`）。
-6. **回滚与卸载**：安装回滚与 `uninstall` 共用 `journal.ipv4_bbr` 补偿步骤，仅在检测到 Skyline 痕迹（内核标记、源码目录或 `easy_x-skyline-setup.service`）时停用服务、按快照尽力恢复根队列并清理快照与 sysctl 文件。恢复失败不阻塞卸载完成：快照损坏或接口已消失时直接跳过（损坏会附跳过告警），`tc qdisc replace` 失败附手工恢复命令，`sysctl --system` 失败附处置指引（修复 `/etc/sysctl.d` 后手动执行或重启）。
+6. **回滚与卸载**：初始化不回退：`uninstall` 与 `cleanup-partial` 只按 `journal.APPLICATION_STEP_ORDER` 回滚应用步骤，Skyline 服务/内核/qdisc 快照/sysctl 文件一律保留；需要还原主机基线时由操作者按现场手工处理（`--force` 只重放初始化，不做反向恢复）。`SkylineManager.uninstall`（停服务 + 按快照恢复 qdisc + 清理痕迹）作为保留原语仍存在，但已不在 `uninstall`/`cleanup-partial` 路径上执行；需要还原加速栈时由操作者手工调用等价命令。
 7. **`apply` 短路自愈**：`.easy-x-installed` 存在且内核达标时，`apply` 只重放 sysctl/队列、拉起单元，健康才清理待重启标记并移除续装单元；不健康时回落一次 `install_and_enable`（幂等重装）以自愈，仍不健康则报错并保留待重启标记，不再无条件重跑安装。
 
 ---
@@ -94,15 +110,15 @@
 easy_x/
 ├── bootstrap.sh                     # 最小环境自举（root/OS/Python>=3.10/git 检查与启动器安装）
 ├── pyproject.toml                   # 包配置、easy_x 脚本入口、ruff/mypy strict/pytest 配置
-├── templates/                       # 静态模板（mihomo.yaml、camouflage-*.html、aggregation.example.json）
 ├── src/easy_x/
 │   ├── __main__.py                  # python3 -m easy_x 入口
 │   ├── paths.py                     # 运行时路径布局 PathLayout
+│   ├── templates/                   # 随包发布的静态模板（mihomo.yaml、camouflage-*.html、aggregation.example.json）
 │   ├── domain/                      # 纯领域层（仅依赖 stdlib）：constants, topology, models, validators, errors
 │   ├── ports/                       # 抽象端口协议（typing.Protocol）：system, cloud
 │   ├── renderers/                   # 100% 纯函数渲染器（_shared, xray_server, caddy, subscription, camouflage）
 │   ├── adapters/                    # 薄外部适配器（_common, fs, process, http, lock, systemd, firewall, mangle, probe_log, host_init, skyline, zabbly, core_installer, cloudflare, aws_cloudfront, certbot）
-│   ├── workflows/                   # 用例编排与事务状态机（_common, install, lifecycle, uninstall, cloud_purge, traffic_guard, journal, subscription_txn, verification）
+│   ├── workflows/                   # 用例编排与事务状态机（_common, host_init, install, lifecycle, uninstall, cloud_purge, container, state_store, traffic_guard, journal, subscription_txn, verification）
 │   └── cli/                         # 薄 CLI 外壳（app.py, prompts.py）
 └── tests/                           # 架构门禁、纯渲染器、本机/云端适配器、端到端工作流与 CLI 契约测试
 ```

@@ -420,12 +420,24 @@ def test_refuses_a_physical_interface_carrying_tc_filters(tmp_path: Path) -> Non
     assert ("tc", "qdisc", "replace", "dev", "eth0", "root", "fq") not in runner.calls
 
 
+def _save_init_marker(host: object, mode: str) -> None:
+    paths = host.paths  # type: ignore[attr-defined]
+    fs = host.fs  # type: ignore[attr-defined]
+    fs.write_atomic(
+        paths.host_init_marker_file,
+        json.dumps(
+            {"schema_version": 1, "tcp_acceleration": mode, "ssh_port": None}
+        ).encode("utf-8"),
+        mode=0o600,
+    )
+
+
 def test_tcp_resume_finishes_the_install_and_drops_the_setup_unit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _pin_digests(monkeypatch, _source_archive(), _artifact_archive())
     host = _container(tmp_path, _healthy_host())
-    StateStore(host.fs, host.paths).save_state(_state())
+    _save_init_marker(host, "skyline")
     host.fs.write_atomic(host.paths.kernel_reboot_marker, b"pending\n", mode=0o644)
     host.fs.write_atomic(
         host.paths.systemd_dir / SKYLINE_SETUP_UNIT, b"[Unit]\n", mode=0o644
@@ -441,24 +453,34 @@ def test_tcp_resume_finishes_the_install_and_drops_the_setup_unit(
 
 def test_tcp_resume_refuses_to_upgrade_the_kernel_twice(tmp_path: Path) -> None:
     host = _container(tmp_path, _healthy_host(kernel="6.8.0-40-generic"))
-    StateStore(host.fs, host.paths).save_state(_state())
+    _save_init_marker(host, "skyline")
     host.fs.write_atomic(host.paths.kernel_reboot_marker, b"pending\n", mode=0o644)
 
     code, out, err = _run_cli(["tcp-resume", "--json"], container=host)
 
     assert code == 4
-    assert out == ""
-    assert "6.12" in err
+    assert "6.12" in json.loads(out)["error"]
+    assert err == ""
 
 
-def test_tcp_resume_skips_when_the_marker_is_gone(tmp_path: Path) -> None:
+def test_tcp_resume_skips_when_the_kernel_marker_is_gone(tmp_path: Path) -> None:
     host = _container(tmp_path, _healthy_host())
-    StateStore(host.fs, host.paths).save_state(_state())
+    _save_init_marker(host, "skyline")
 
     code, out, err = _run_cli(["tcp-resume", "--json"], container=host)
 
     assert code == 0, err
     assert json.loads(out)["skyline_status"] == "skipped"
+
+
+def test_tcp_resume_refuses_without_a_host_init_marker(tmp_path: Path) -> None:
+    host = _container(tmp_path, _healthy_host())
+    StateStore(host.fs, host.paths).save_state(_state())
+
+    code, out, _ = _run_cli(["tcp-resume", "--json"], container=host)
+
+    assert code == 4
+    assert "sudo easy_x init" in json.loads(out)["error"]
 
 
 def test_status_reports_the_skyline_state(
@@ -487,14 +509,19 @@ def test_status_omits_skyline_for_a_bbr_deployment(tmp_path: Path) -> None:
     assert json.loads(out)["skyline_status"] is None
 
 
-def test_install_rejects_no_bbr_together_with_an_explicit_mode() -> None:
-    code, out, err = _run_cli(
-        ["install", "--no-bbr", "--tcp-acceleration", "bbr", "--non-interactive"]
-    )
+def test_init_rejects_no_bbr_together_with_an_explicit_mode() -> None:
+    code, out, err = _run_cli(["init", "--no-bbr", "--tcp-acceleration", "bbr"])
 
     assert code == 2
     assert out == ""
     assert "--no-bbr" in err
+
+
+def test_install_no_longer_accepts_host_initialization_flags() -> None:
+    code, out, _ = _run_cli(["install", "--no-bbr"])
+
+    assert code == 2
+    assert out == ""
 
 
 _ZABBLY_PUBLIC_KEY_BUNDLE = "\n".join(
