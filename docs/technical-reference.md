@@ -1,0 +1,108 @@
+# 系统架构与技术参考
+
+本文档介绍 `easy_x` 的四层单向依赖架构、两种部署拓扑与回源链路、安全边界（UFW / Fail2ban / SSRF / 密钥保护）、订阅渲染、CDN 流量计量保护及核心源码布局。
+
+---
+
+## 1. 架构总览与网络拓扑
+
+`easy_x` 基于单一静态能力矩阵 `TOPOLOGIES`（[topology.py](../src/easy_x/domain/topology.py)）驱动两种部署拓扑，共用同一套安装状态机、订阅事务引擎与回滚框架。
+
+### 双模式关键特性对比
+
+| 特性 | 模式 1 (`reality-cloudfront`) | 模式 2 (`reality-cloudflare`) |
+| :--- | :--- | :--- |
+| **代理核心** | Xray Core（最新官方 Release） | Xray Core（最新官方 Release） |
+| **CDN 提供方** | AWS CloudFront | Cloudflare 橙云 |
+| **直连 Reality** | TCP `443` | TCP `443` |
+| **CDN 传输协议** | VLESS WebSocket | VLESS XHTTP |
+| **源站边缘守卫** | `X-Easy-X-Origin-Key`（CloudFront 源站头） | `X-Easy-X-Origin-Key`（Cloudflare 请求头 Transform Rule） |
+| **证书拓扑** | 单 lineage (`single_le`) | 双 lineage (`split_le`) |
+| **985 GiB 流量熔断** | 启用 | 不适用 |
+| **443 主动探测日志** | 启用 | 启用 |
+
+### 1.1 模式 1：Reality + CloudFront（单 `443` 合一）
+- **公网监听**：公网仅开放 TCP `443`，由 Xray Core 统一监听（Let's Encrypt 单证书 `easy_x`）。
+- **分流链路**：
+  - 合法 Reality 握手直接进入直连入站；
+  - 非 Reality 握手（CloudFront 回源、订阅请求、主动探测）透明回落至 `127.0.0.1:9443` Caddy；
+  - Caddy 校验 `X-Easy-X-Origin-Key` 后将代理流量转发至 `127.0.0.1:10086`，订阅请求交由 `/subscribe` / `/sub` 处理，其余公网访问静默展示 `/var/www/easy_x/camouflage` 伪装站。
+
+### 1.2 模式 2：Reality + CloudFlare
+- **公网监听**：Xray Core 监听 `443`（Reality 直连，非 Reality 握手回落 `127.0.0.1:9443`）；Caddy 仅在回环 `127.0.0.1:9443` 双证书双站点，Cloudflare Transform Rule（`http_request_late_transform`）注入 `X-Easy-X-Origin-Key` 后经 `h2c` 反代到 `127.0.0.1:10086`，不另开公网回源端口。
+- **证书隔离**：`easy_x` lineage 仅覆盖直连域名，`easy_x-cdn` lineage 仅覆盖橙云节点域名。
+
+---
+
+## 2. 防火墙、端口与安全边界
+
+- **SSRF 与保留网段阻断**：所有服务端配置均从 `domain/constants.py` 单源读取 12 条 `PRIVATE_IPV4_CIDRS`（含回环、私网、CGNAT `100.64.0.0/10`、链路本地 `169.254.0.0/16`、多播与保留段，以及已弃用 6to4 中继任播段 `192.88.99.0/24`；不含 RFC 5737 测试网段）并强制定向路由阻断（外加 `::/0` 封禁全部 IPv6 出口），同时对外部聚合节点（`nodes`）强制执行相同 CIDR 与域内节点名冲突校验。
+- **密钥与状态隔离**：
+  - 内存密钥统一包装为 `SecretStr`，`__str__` / `__repr__` / `__format__` 恒返回掩码；
+  - `State.to_json_dict(include_secrets=False)` 用于 `easy_x status` 输出，脱敏所有顶层密钥、`allowedTokens` 与 `MieruNode.password`；
+  - `install-identity.json` 严格不含 `reality_private_key` 等运行密钥；
+  - 所有命令行均禁止通过参数传入密钥，仅接受环境变量或隐藏交互输入（`getpass`）。
+- **核心下载与校验**：Caddy 固定 `2.11.9` 与内置 SHA-512；Xray Core 取官方 `latest` Release，解压前用随同 Release 发布的 `.dgst` 校验 SHA-256，写入后执行 `xray version` 自检。摘要与二进制同源（GitHub Release），因此该链路只提供传输完整性与版本自检，**不构成对上游发布链被攻破的防护**。
+- **云资源四重归属守卫**：Cloudflare DNS 更新与删除严格校验名称、类型、内容与注释前缀（`easy_x`），拒绝静默接管或误删非 `easy_x` 管理的现有记录。
+- **安装原子锁与阶段回滚**：写操作统一经 `flock` 文件锁（`/var/lib/easy_x/runtime-write.lock`）串行化；安装进度记录于 `/var/lib/easy_x/install-progress.json`，本地步骤失败时按逆序精准回滚（UFW 快照恢复、systemd、mangle、probe-log、伪装站受管清单、二进制文件）。非关键步骤失败只记为告警（不阻止清理），关键步骤失败会中止回滚并保留进度与身份文件供重试。
+- **探测规则持久化**：`GFW_CHK` 的 iptables `LOG` 规则只存在于当前内核，因此安装/`apply` 会写入并启用 `easy_x-probe-log.service`（oneshot，`After=ufw.service`，执行 `easy_x probe-log-apply`），开机时幂等重建；卸载与安装回滚一并移除该单元。
+
+---
+
+## 3. 订阅分发与渲染
+
+订阅发布由 `workflows/subscription_txn.py` 事务执行（快照 → 纯函数渲染 → 核心配置结构校验 → 原子写入 → 重载/验收）：
+
+- **路径匹配**：Caddy 仅精准放行 `/subscribe` 与 `/sub`，带无效 Token 返回 `403`，其余路径返回 `404`，全部响应附带 `X-Robots-Tag: noindex, nofollow, noarchive`。
+- **多端自适应**：
+  - `User-Agent` 或 `&flag=clash|mihomo|yaml` → Mihomo YAML（支持 `&os=ios` 低内存精简变体）；
+  - `&flag=base64|uri|v2ray` → 通用 Base64 节点列表；
+  - 默认回退 → 通用 Base64 节点列表；
+  - `&node=all` → 合并 `SubscriptionConfig.nodes` 中的外部聚合节点。
+- **固定 6 份产物**：`base64.txt` / `base64-all.txt` / `mihomo.yaml` / `mihomo-all.yaml` / `mihomo-ios.yaml` / `mihomo-ios-all.yaml`。
+
+---
+
+## 4. CDN 流量计量与双层阻断（模式 1）
+
+1. **计量来源**：`adapters/mangle.py` 读取 iptables `mangle` 链上针对 `127.0.0.1:10086` 的字节计数器，仅累计下行出站字节。
+2. **状态文件**：`/var/lib/easy_x/cdn-traffic.json` 记录 `schema_version`、`period`（UTC `YYYY-MM`）、`used_bytes`、`last_uplink`、`last_downlink`、`blocked`、`enforced`。
+3. **双层阻断**：达到 `cdn_traffic_protection_gb`（默认 `985` GiB）时，同步重写并重载 Xray 配置（移除 CDN 入站）且发布 `503` 阻断态订阅。首次或后续读取计数器失败均立即 fail-closed 阻断（瞬时故障可用 `easy_x apply --unblock` 恢复）；首次采样即失败时以当前 UTC 月份 `used_bytes=0` 建立基准后照样阻断，不留计数盲区。
+4. **检查点先行**：`apply --blocked` / `--unblock` 都先写 `cdn-traffic.json`（`blocked=<目标>, enforced=false`）再改写运行态；`enforced` 是**目标完成标志**——订阅头、Xray、Caddy/订阅全部成功后才置 `enforced=true`（**两个方向都是如此**，成功解封同样落为 `false,true`）。`cdn-traffic-sync` 依据上一检查点的 `enforced=false` 决定是否重放，实际目标恒取本期已计算出的 `blocked`，因此同月 `true,false` 重放阻断、跨月 `true,false` 随新期解封、跨月/同月 `false,false` 重放解封；首次采样、无需切换的普通采样都在成功保存前规范化为 `enforced=true`，收敛完成后的下一次同步不再重载 Xray/Caddy。任意一步崩溃由下一次 `cdn-traffic-sync`、无参 `apply` 或 `edit-sub` 收敛。`status --json` 的 `traffic_usage.enforced` 与 `cdn-traffic-sync --json` 的 `enforced` 使用同一语义：`false` 表示待收敛，与 `blocked` 组合可看出方向。
+5. **模式 2 无流量保护**：`reality-cloudflare` 没有流量检查点概念，也不读取游离的 `cdn-traffic.json`；`apply --blocked` 与 `apply --unblock` 均以 `ConfigError` 拒绝（CLI 退出码 4，不创建检查点、不调用云端、不改写 Xray）。
+6. **跨月重置**：采样按 UTC 月份切分，月份变化时新建检查点会把 `blocked` 重置为 `false`（阻断是月度配额语义，不跨月保留）；手工 `--blocked` 也会被该重置解除。
+
+---
+
+## 5. TCP 加速：Skyline Speeder、Zabbly 内核与 `fq` 队列
+
+1. **模式解析**：`InstallRequest.tcp_acceleration`（`skyline` / `bbr` / `default`）未给出时按旧字段 `enable_bbr` 推导（`True -> bbr`、`False -> default`），解析结果写入 `state.json` 的 `tcp_acceleration`，因此既有 BBR 契约不变。
+2. **单一 sysctl 来源**：`adapters/skyline.py` 与 `adapters/host_init.py` 共用 `/etc/sysctl.d/99-easy_x.conf`。`skyline` 模式下先由 `HostInitializer` 写入 IPv6 禁用项（`enable_bbr=False`），再由 `SkylineManager.apply_tcp_tuning()` 覆盖为 IPv6 + `fq` + 保守 TCP 参数（**不写** `tcp_congestion_control = bbr`），避免第二个文件按字典序被覆盖。
+3. **内核门控**：运行内核 `< 6.12` 时先配置 Zabbly 6.12+ LTS 内核（`adapters/zabbly.py` 校验 `/etc/os-release` 代号、GPG 主密钥指纹、`boot/vmlinuz-*zabbly*` 与 initrd；apt 失败回滚 sources/keyring 后重跑一次 `apt-get update`，临时密钥文件在 `finally` 中删除），写入 `/var/lib/easy_x/kernel-reboot-required` 并返回 `pending_reboot`；启用 UEFI Secure Boot 时直接拒绝。
+4. **物理队列**：`ensure_physical_fq()` 由 `ip -o -4 route show to default` 取默认出口网卡，用标准库 `json.loads` 解析 `tc -j qdisc`（不依赖 `jq`），仅在可逆无类队列且无 `tc` 过滤器时快照到 `/var/lib/easy_x/qdisc-backups/` 后替换为 `fq`，失败按快照回滚。快照只在文件不存在时写入，反复 `apply` 不会把「安装前队列」覆盖成 `fq`。
+5. **运行态验收**：`skyline-speederd.service` 与 `skyline-speeder-enable.service` 均 active、`net.ipv4.tcp_congestion_control = skyline_cc`、`net.core.default_qdisc = fq` 且物理队列判定为 `fq`；任一失败则停用服务、恢复 sysctl 并报错。`easy_x status` 输出 `skyline_status`（`active` / `pending_reboot` / `pending_activation` / `degraded`）。
+6. **回滚与卸载**：安装回滚与 `uninstall` 共用 `journal.ipv4_bbr` 补偿步骤，仅在检测到 Skyline 痕迹（内核标记、源码目录或 `easy_x-skyline-setup.service`）时停用服务、按快照尽力恢复根队列并清理快照与 sysctl 文件。恢复失败不阻塞卸载完成：快照损坏或接口已消失时直接跳过（损坏会附跳过告警），`tc qdisc replace` 失败附手工恢复命令，`sysctl --system` 失败附处置指引（修复 `/etc/sysctl.d` 后手动执行或重启）。
+7. **`apply` 短路自愈**：`.easy-x-installed` 存在且内核达标时，`apply` 只重放 sysctl/队列、拉起单元，健康才清理待重启标记并移除续装单元；不健康时回落一次 `install_and_enable`（幂等重装）以自愈，仍不健康则报错并保留待重启标记，不再无条件重跑安装。
+
+---
+
+## 6. 四层代码目录与依赖边界
+
+代码位于 `src/easy_x/`，并由 [test_architecture.py](../tests/test_architecture.py) 通过 AST 门禁强制保证单向依赖 DAG、Python 3.10+ 兼容性、零第三方依赖、函数/方法控制流嵌套深度 `<= 4`，以及「仅复用 >= 2 次才拆函数」——除 `_HANDLERS`/`_STEP_HANDLERS` 分发表目标、`main`/`_build_parser`、`typing.Protocol` 与标准库多态重写、`__dunder__` 外，任何在定义模块内只被引用 1 次且模块外零引用的函数（无论公有私有）都会判失败，必须内联回唯一调用点：
+
+```text
+easy_x/
+├── bootstrap.sh                     # 最小环境自举（root/OS/Python>=3.10/git 检查与启动器安装）
+├── pyproject.toml                   # 包配置、easy_x 脚本入口、ruff/mypy strict/pytest 配置
+├── templates/                       # 静态模板（mihomo.yaml、camouflage-*.html、aggregation.example.json）
+├── src/easy_x/
+│   ├── __main__.py                  # python3 -m easy_x 入口
+│   ├── paths.py                     # 运行时路径布局 PathLayout
+│   ├── domain/                      # 纯领域层（仅依赖 stdlib）：constants, topology, models, validators, errors
+│   ├── ports/                       # 抽象端口协议（typing.Protocol）：system, cloud
+│   ├── renderers/                   # 100% 纯函数渲染器（_shared, xray_server, caddy, subscription, camouflage）
+│   ├── adapters/                    # 薄外部适配器（_common, fs, process, http, lock, systemd, firewall, mangle, probe_log, host_init, skyline, zabbly, core_installer, cloudflare, aws_cloudfront, certbot）
+│   ├── workflows/                   # 用例编排与事务状态机（_common, install, lifecycle, uninstall, cloud_purge, traffic_guard, journal, subscription_txn, verification）
+│   └── cli/                         # 薄 CLI 外壳（app.py, prompts.py）
+└── tests/                           # 架构门禁、纯渲染器、本机/云端适配器、端到端工作流与 CLI 契约测试
+```

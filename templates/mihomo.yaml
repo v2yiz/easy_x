@@ -1,0 +1,620 @@
+# COMMON 默认精简版：面向低内存客户端，目标 50MB（未计嗅探开销，开启后需复测），非 iOS 峰值保证。
+# 采用 Mihomo 常用的 Fake-IP、分流 DNS、MRS 与域名优先/IP 兜底组合。
+# 小型内联集合同时用于 DNS 与路由，核心服务不依赖首次下载成功。
+# 不加载整库 DAT；默认加载 cn 与 geolocation-cn 域名库（约 11 万 + 5 千条），不加载 geolocation-!cn 域名库。
+# 未收录域名默认走 PROXY；LAN/CN IP 兜底仅匹配已有真实目标 IP。
+# 与原配置不同：移除宽泛关键字和 ssl.gstatic.com 直连，Google 统一代理。
+# MRS 下载失败保留可用缓存；冷启动依靠内联基础规则，不等价于完整规则覆盖。
+# 内存必须以实际客户端、节点数、TUN 和并发流量的峰值为准，见客户端指南。
+# 注意：本模板要求客户端内核支持 rule-providers 的 format: mrs、size-limit 与 direct-nameserver（mihomo 1.19.0+）。
+mixed-port: 1080
+allow-lan: false
+mode: rule
+log-level: warning
+ipv6: false
+external-controller: '127.0.0.1:9090'
+unified-delay: true
+tcp-concurrent: true
+profile:
+    store-selected: true
+    store-fake-ip: true
+
+sniffer:
+    enable: true
+    force-dns-mapping: true
+    parse-pure-ip: true
+    # 把浏览器自行解析的数字 IP 恢复为嗅探域名，确保分流仍按域名生效；iOS 下发时会自动剔除本段。
+    override-destination: true
+    sniff:
+      HTTP:
+        ports: [80, 8080-8880]
+        override-destination: true
+      TLS:
+        ports: [443, 8443]
+      # 不嗅探 QUIC：嗅探要解析握手，只会给 UDP 首包白加等待与内存开销；
+      # 直连流量保留原生 QUIC，走 PROXY 的 UDP/443 由规则拒绝回退 TCP。
+    skip-domain:
+      # 非标准 SNI 与主流智能家居 / IoT
+      - 'Mijia Cloud'
+      - 'dlg.io.mi.com'
+      - '+.io.mi.com'
+      - '+.home.midea.com'
+      - '+.tuyacn.com'
+      - '+.tuyaus.com'
+      - '+.lechange.cn'
+      - '+.ezvizlife.com'
+      # 系统推送长连接（APNs / FCM）
+      - '+.push.apple.com'
+      - '+.mtalk.google.com'
+      # 远程控制 / 内网穿透 / 异地组网（私有协议常复用 443 端口）
+      - '+.oray.com'
+      - '+.orayimg.com'
+      - '+.todesk.com'
+      - '+.anydesk.com'
+      - '+.parsec.app'
+      - '+.tailscale.com'
+      - '+.tailscale.io'
+      - '+.zerotier.com'
+      # 局域网 / 内网自签服务与 NAS
+      - 'localhost'
+      - '+.local'
+      - '+.lan'
+      - '+.home.arpa'
+      - '+.internal'
+      - '+.synology.me'
+      - '+.direct.quickconnect.to'
+
+tun:
+    enable: true
+    stack: mixed
+    mtu: 1500
+    udp-timeout: 60
+    auto-route: true
+    auto-detect-interface: true
+    inet4-address:
+      - 198.19.0.1/30
+    dns-hijack:
+      - any:53
+      - tcp://any:53
+    strict-route: false
+    route-exclude-address:
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 169.254.0.0/16
+      - 100.64.0.0/10
+      - 224.0.0.0/4
+
+dns:
+    enable: true
+    ipv6: false
+    respect-rules: false
+    use-system-hosts: true
+    listen: '127.0.0.1:5335'
+    enhanced-mode: fake-ip
+    fake-ip-range: 198.18.0.1/16
+    fake-ip-filter-mode: blacklist
+    fake-ip-filter:
+      - 'rule-set:private-fallback'
+      - 'rule-set:geosite-private'
+      - 'rule-set:captive-portal'
+      - 'rule-set:wechat-services'
+      - '+.push.apple.com'
+      - '+.oray.com'
+      - '+.orayimg.com'
+      - '+.tailscale.com'
+      - '+.tailscale.io'
+      - 'stun.*.*.*'
+      - 'stun.*.*'
+      - 'time.windows.com'
+      - 'time.nist.gov'
+      - 'time.apple.com'
+      - 'time.asia.apple.com'
+      - '+.ntp.org.cn'
+      - '+.openwrt.pool.ntp.org'
+      - 'time1.cloud.tencent.com'
+      - 'time.ustc.edu.cn'
+      - 'pool.ntp.org'
+      - 'ntp.ubuntu.com'
+      - 'ntp.aliyun.com'
+      - 'ntp1.aliyun.com'
+      - 'ntp2.aliyun.com'
+      - 'ntp3.aliyun.com'
+      - 'ntp4.aliyun.com'
+      - 'ntp5.aliyun.com'
+      - 'ntp6.aliyun.com'
+      - 'ntp7.aliyun.com'
+      - 'time1.aliyun.com'
+      - 'time2.aliyun.com'
+      - 'time3.aliyun.com'
+      - 'time4.aliyun.com'
+      - 'time5.aliyun.com'
+      - 'time6.aliyun.com'
+      - 'time7.aliyun.com'
+      - '+.time.edu.cn'
+      - 'time1.apple.com'
+      - 'time2.apple.com'
+      - 'time3.apple.com'
+      - 'time4.apple.com'
+      - 'time5.apple.com'
+      - 'time6.apple.com'
+      - 'time7.apple.com'
+      - 'time1.google.com'
+      - 'time2.google.com'
+      - 'time3.google.com'
+      - 'time4.google.com'
+      - '+.music.163.com'
+      - '+.126.net'
+      - 'musicapi.taihe.com'
+      - 'music.taihe.com'
+      - 'songsearch.kugou.com'
+      - 'trackercdn.kugou.com'
+      - '+.kuwo.cn'
+      - 'api-jooxtt.sanook.com'
+      - 'api.joox.com'
+      - 'joox.com'
+      - '+.y.qq.com'
+      - 'streamoc.music.tc.qq.com'
+      - 'mobileoc.music.tc.qq.com'
+      - 'isure.stream.qqmusic.qq.com'
+      - 'dl.stream.qqmusic.qq.com'
+      - 'aqqmusic.tc.qq.com'
+      - 'amobile.music.tc.qq.com'
+      - '+.xiami.com'
+      - '+.music.migu.cn'
+      - '+.msftconnecttest.com'
+      - '+.msftncsi.com'
+      - 'localhost.ptlogin2.qq.com'
+      - '*.*.*.srv.nintendo.net'
+      - '*.*.stun.playstation.net'
+      - 'xbox.*.*.microsoft.com'
+      - '+.ipv6.microsoft.com'
+      - '*.*.xboxlive.com'
+      - 'speedtest.cros.wr.pvp.net'
+      - '+.mtalk.google.com'
+      - 'android.clients.google.com'
+      - 'mtalk4.google.com'
+      - 'mtalk-staging.google.com'
+      - 'mtalk-dev.google.com'
+      - 'alt1-mtalk.google.com'
+      - 'alt2-mtalk.google.com'
+      - 'alt3-mtalk.google.com'
+      - 'alt4-mtalk.google.com'
+      - 'alt5-mtalk.google.com'
+      - 'alt6-mtalk.google.com'
+      - 'alt7-mtalk.google.com'
+      - 'alt8-mtalk.google.com'
+    # 纯 IP 引导解析器：Mihomo 用它解析 DNS 服务器自身的域名（如 doh.pub），不走自身 DNS 链、也不进 TUN 的 dns-hijack。
+    # 显式写出可避免回落到内置列表（114.114.114.114、223.5.5.5、8.8.8.8、1.0.0.1）里的境外源。
+    default-nameserver: [223.5.5.5, 119.29.29.29]
+    # 节点引导独立直连，避免海外 DoH 与代理节点解析互相依赖。
+    proxy-server-nameserver: ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query']
+    # 直连出口重新解析使用国内 DoH，避免漏在 nameserver-policy 外的国内长尾域名拿到境外 CDN IP；
+    # 配合 direct-nameserver-follow-policy: true，私网与认证门户仍沿用上方 system DNS（需 mihomo 1.18.10+）。
+    direct-nameserver: ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query']
+    direct-nameserver-follow-policy: true
+    nameserver: ['https://1.1.1.1/dns-query#PROXY', 'https://8.8.8.8/dns-query#PROXY']
+    nameserver-policy:
+      'rule-set:private-fallback,geosite-private': system
+      'rule-set:captive-portal': system
+      'testingcf.jsdelivr.net': ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query']
+      # 代理域名优先于国内集合（例如 services.googleapis.cn）。
+      'rule-set:proxy-services,geosite-google': ['https://1.1.1.1/dns-query#PROXY', 'https://8.8.8.8/dns-query#PROXY']
+      # 微信资源与 Steam 下载优先于完整版的通用境外域名集合。
+      'rule-set:wechat-services,steam-download': ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query']
+      'rule-set:apple-cn-fallback,geosite-apple-cn': ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query']
+      'rule-set:direct-services,geosite-cn,geosite-geolocation-cn': ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query']
+
+# 代理节点（VLESS Reality 直连 / VLESS CDN / 聚合节点）由订阅按模式注入，模板本身不放置占位凭据。
+proxies:
+# EASY_X_PROXY_NODE
+
+proxy-groups:
+    - name: PROXY
+      type: select
+      proxies:
+# EASY_X_PROXY_NAME
+    - name: GLOBAL
+      hidden: true
+      type: select
+      proxies:
+        - PROXY
+# EASY_X_PROXY_GROUP
+
+rule-providers:
+    # 基础集合始终可用；远程 MRS 仅扩充覆盖，避免单镜像失败使全部规则失效。
+    private-fallback:
+        type: inline
+        behavior: domain
+        payload:
+          - 'localhost'
+          - '+.localhost'
+          - '+.lan'
+          - '+.local'
+          - '+.internal'
+          - '+.localdomain'
+          - '+.home.arpa'
+    # 认证门户/连接性检测域名：直连并使用系统 DNS，避免被代理规则改道。
+    captive-portal:
+        type: inline
+        behavior: domain
+        payload:
+          - 'connectivitycheck.gstatic.com'
+          - 'connectivitycheck.gstatic.cn'
+          - 'connectivitycheck.android.com'
+          - 'clients3.google.com'
+          - 'captive.apple.com'
+          - 'detectportal.firefox.com'
+          - 'nmcheck.gnome.org'
+          - 'networkcheck.kde.org'
+          - 'www.msftconnecttest.com'
+          - 'ipv6.msftconnecttest.com'
+          - 'www.msftncsi.com'
+          - 'dns.msftncsi.com'
+          - 'wifi.vivo.com.cn'
+          - 'connect.rom.miui.com'
+          - 'connectivitycheck.platform.hicloud.com'
+          - 'connectivitycheck.platform.hihonorcloud.com'
+          - 'connectivitycheck.oppomobile.com'
+          - 'conn1.oppomobile.com'
+          - 'connectivitycheck.heytap.com'
+    proxy-services:
+        type: inline
+        behavior: domain
+        payload:
+          - '+.gstatic.com'
+          - '+.ipleak.net'
+          - '+.browserscan.net'
+          - '+.surfsharkdns.com'
+          - '+.edns.ip-api.com'
+          - '+.dnsleaktest.com'
+          - '+.dnsleak.com'
+          - '+.expressvpn.com'
+          - '+.nordvpn.com'
+          - '+.surfshark.com'
+          - '+.perfect-privacy.com'
+          - '+.browserleaks.com'
+          - '+.browserleaks.org'
+          - '+.browserleaks.net'
+          - '+.vpnunlimited.com'
+          - '+.whoer.net'
+          - '+.whrq.net'
+          - '+.asmr.one'
+          - 'browser-intake-datadoghq.com'
+          - 'chat.openai.com.cdn.cloudflare.net'
+          - 'openai-api.arkoselabs.com'
+          - 'openaicom-api-bdcpf8c6d2e9atf6.z01.azurefd.net'
+          - 'openaicomproductionae4b.blob.core.windows.net'
+          - 'production-openaicom-storage.azureedge.net'
+          - 'static.cloudflareinsights.com'
+          - '+.ai.com'
+          - '+.algolia.net'
+          - '+.api.statsig.com'
+          - '+.auth0.com'
+          - '+.chatgpt.com'
+          - '+.chatgpt.livekit.cloud'
+          - '+.client-api.arkoselabs.com'
+          - '+.events.statsigapi.net'
+          - '+.featuregates.org'
+          - '+.host.livekit.cloud'
+          - '+.identrust.com'
+          - '+.intercom.io'
+          - '+.intercomcdn.com'
+          - '+.launchdarkly.com'
+          - '+.oaistatic.com'
+          - '+.oaiusercontent.com'
+          - '+.observeit.net'
+          - '+.openai.com'
+          - '+.openaiapi-site.azureedge.net'
+          - '+.openaicom.imgix.net'
+          - '+.segment.io'
+          - '+.sentry.io'
+          - '+.stripe.com'
+          - '+.turn.livekit.cloud'
+          - '+.sora.com'
+          - 'api.msn.com'
+          - 'assets.msn.com'
+          - 'copilot.microsoft.com'
+          - 'gateway.bingviz.microsoft.net'
+          - 'gateway.bingviz.microsoftapp.net'
+          - 'in.appcenter.ms'
+          - 'location.microsoft.com'
+          - 'odc.officeapps.live.com'
+          - 'r.bing.com'
+          - 'self.events.data.microsoft.com'
+          - 'services.bingapis.com'
+          - 'sydney.bing.com'
+          - 'www.bing.com'
+          - '+.api.microsoftapp.net'
+          - '+.bing-shopping.microsoft-falcon.io'
+          - '+.challenges.cloudflare.com'
+          - '+.edgeservices.bing.com'
+          - '+.githubcopilot.com'
+          - '+.gvt2.com'
+          - 'ai.google.dev'
+          - 'alkalimakersuite-pa.clients6.google.com'
+          - 'makersuite.google.com'
+          - '+.bard.google.com'
+          - '+.deepmind.com'
+          - '+.deepmind.google'
+          - '+.gemini.google.com'
+          - '+.generativeai.google'
+          - '+.proactivebackend-pa.googleapis.com'
+          - '+.apis.google.com'
+          - 'cdn.usefathom.com'
+          - '+.anthropic.com'
+          - '+.claude.ai'
+          - '+.grazie.ai'
+          - '+.grazie.aws.intellij.net'
+          - '+.jetbrains.ai'
+          - '+.meta.com'
+          - '+.services.googleapis.cn'
+          - '+.xn--ngstr-lra8j.com'
+          - '+.google.com'
+          - '+.google.cn'
+          - '+.googleapis.com'
+          - '+.googleapis.cn'
+          - '+.googleusercontent.com'
+          - '+.gstatic.cn'
+          - '+.googlevideo.com'
+          - '+.youtube.com'
+          - '+.youtu.be'
+          - '+.ytimg.com'
+          - '+.ggpht.com'
+          - '+.gvt1.com'
+          - '+.gvt3.com'
+          - '+.google.dev'
+          - '+.google.ai'
+          - '+.googleblog.com'
+          - '+.googleadservices.com'
+          - '+.googlesyndication.com'
+          - '+.github.com'
+          - '+.github.io'
+          - '+.githubusercontent.com'
+          - '+.githubassets.com'
+          - '+.githubstatus.com'
+          - '+.gitlab.com'
+          - '+.steamcommunity.com'
+          - '+.aka.ms'
+          - '+.1drv.ms'
+          - '+.onedrive.com'
+          - '+.telegram.org'
+          - '+.telegram.me'
+          - '+.t.me'
+          - '+.telegra.ph'
+          - '+.tdesktop.com'
+          - '+.telesco.pe'
+          - '+.wikipedia.org'
+          - '+.wikimedia.org'
+          - '+.twitter.com'
+          - '+.x.com'
+          - '+.t.co'
+          - '+.twimg.com'
+          - '+.facebook.com'
+          - '+.fbcdn.net'
+          - '+.instagram.com'
+          - '+.cdninstagram.com'
+          - '+.whatsapp.com'
+          - '+.whatsapp.net'
+          - '+.signal.org'
+          - '+.discord.com'
+          - '+.discord.gg'
+          - '+.discordapp.com'
+          - '+.discordapp.net'
+    wechat-services:
+        type: inline
+        behavior: domain
+        payload:
+          - '+.qpic.cn'
+          - '+.qlogo.cn'
+          - '+.wxqcloud.qq.com.cn'
+          - '+.servicewechat.com'
+          - '+.weixin.qq.com'
+          - '+.wxs.qq.com'
+          - '+.res.wx.qq.com'
+          - '+.wechat.com'
+    steam-download:
+        type: inline
+        behavior: domain
+        payload:
+          - '+.steamcontent.com'
+          - '+.cm.steampowered.com'
+          - '+.steamserver.net'
+    apple-cn-fallback:
+        type: inline
+        behavior: domain
+        payload:
+          - 'www.apple.com'
+          - 'apps.apple.com'
+          - 'itunes.apple.com'
+          - 'music.apple.com'
+          - 'mesu.apple.com'
+          - 'swcdn.apple.com'
+          - 'swdist.apple.com'
+          - 'swscan.apple.com'
+          - 'updates.cdn-apple.com'
+          - 'updates-http.cdn-apple.com'
+          - 'is1-ssl.mzstatic.com'
+          - 'is2-ssl.mzstatic.com'
+    direct-services:
+        type: inline
+        behavior: domain
+        payload:
+          - '+.cn'
+          - '+.qq.com'
+          - '+.weixin.com'
+          - '+.gtimg.com'
+          - '+.tencent.com'
+          - '+.tencent-cloud.net'
+          - '+.myqcloud.com'
+          - '+.qcloud.com'
+          - '+.tencentcs.com'
+          - '+.amap.com'
+          - '+.gaode.com'
+          - '+.autonav.com'
+          - '+.alibaba.com'
+          - '+.alicdn.com'
+          - '+.aliyun.com'
+          - '+.aliyuncs.com'
+          - '+.alipay.com'
+          - '+.alipayobjects.com'
+          - '+.taobao.com'
+          - '+.tmall.com'
+          - '+.jd.com'
+          - '+.360buyimg.com'
+          - '+.baidu.com'
+          - '+.bdstatic.com'
+          - '+.bdimg.com'
+          - '+.bilibili.com'
+          - '+.bilivideo.com'
+          - '+.hdslb.com'
+          - '+.163.com'
+          - '+.126.com'
+          - '+.netease.com'
+          - '+.127.net'
+          - '+.bytedance.com'
+          - '+.byteimg.com'
+          - '+.bytecdn.cn'
+          - '+.ibytedtos.com'
+          - '+.pstatp.com'
+          - '+.douyin.com'
+          - '+.doubaopay.com'
+          - '+.doubao.com'
+          - '+.toutiao.com'
+          - '+.snssdk.com'
+          - '+.zijieapi.com'
+          - '+.vivo.com'
+          - '+.oppo.com'
+          - '+.heytap.com'
+          - '+.xiaomi.com'
+          - '+.mi.com'
+          - '+.mi-img.com'
+          - '+.huawei.com'
+          - '+.hicloud.com'
+          - '+.meituan.com'
+          - '+.dianping.com'
+          - '+.zhihu.com'
+          - '+.zhimg.com'
+          - '+.weibo.com'
+          - '+.sina.com.cn'
+          - '+.xiaohongshu.com'
+          - '+.xhscdn.com'
+          - '+.kimi.com'
+          - '+.moonshot.cn'
+          - '+.minimaxi.com'
+          - '+.cmpassport.com'
+          - '+.httpdns.pro'
+          - '+.ctobsnssdk.com'
+          - '+.ugdtimg.com'
+          - '+.id6.me'
+    telegram-fallback:
+        type: inline
+        behavior: ipcidr
+        payload:
+          - '91.105.192.0/23'
+          - '91.108.4.0/22'
+          - '91.108.8.0/21'
+          - '91.108.16.0/21'
+          - '91.108.56.0/22'
+          - '95.161.64.0/20'
+          - '149.154.160.0/20'
+          - '185.76.151.0/24'
+    geosite-private:
+        type: http
+        behavior: domain
+        format: mrs
+        proxy: DIRECT
+        url: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/private.mrs'
+        path: ./ruleset/geosite-private.mrs
+        interval: 86400
+        size-limit: 262144
+    geosite-apple-cn:
+        type: http
+        behavior: domain
+        format: mrs
+        proxy: DIRECT
+        url: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/apple-cn.mrs'
+        path: ./ruleset/geosite-apple-cn.mrs
+        interval: 86400
+        size-limit: 262144
+    # 国内域名长尾（含非 .cn 顶级域名）；MRS 常驻约 6 MiB，冷启动失败时回退内联集合。
+    geosite-cn:
+        type: http
+        behavior: domain
+        format: mrs
+        proxy: DIRECT
+        url: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs'
+        path: ./ruleset/geosite-cn.mrs
+        interval: 86400
+        size-limit: 2097152
+    # 国内 SDK/推送/统计等域名；与 cn 互补，体积小，覆盖 getui/jpush/umeng 等。
+    geosite-geolocation-cn:
+        type: http
+        behavior: domain
+        format: mrs
+        proxy: DIRECT
+        url: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/geolocation-cn.mrs'
+        path: ./ruleset/geosite-geolocation-cn.mrs
+        interval: 86400
+        size-limit: 262144
+    geosite-google:
+        type: http
+        behavior: domain
+        format: mrs
+        proxy: DIRECT
+        url: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/google.mrs'
+        path: ./ruleset/geosite-google.mrs
+        interval: 86400
+        size-limit: 262144
+    geoip-cn:
+        type: http
+        behavior: ipcidr
+        format: mrs
+        proxy: DIRECT
+        url: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs'
+        path: ./ruleset/geoip-cn.mrs
+        interval: 86400
+        size-limit: 262144
+    geoip-telegram:
+        type: http
+        behavior: ipcidr
+        format: mrs
+        proxy: DIRECT
+        url: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/telegram.mrs'
+        path: ./ruleset/geoip-telegram.mrs
+        interval: 86400
+        size-limit: 262144
+
+rules:
+    - 'RULE-SET,private-fallback,DIRECT'
+    - 'RULE-SET,geosite-private,DIRECT'
+    # 零地址拒绝优先于 LAN，避免 0.0.0.0 被当作本地地址直连。
+    - 'IP-CIDR,0.0.0.0/8,REJECT,no-resolve'
+    - 'GEOIP,LAN,DIRECT,no-resolve'
+    # 单标签主机名不是公网域名；认证门户检测必须在本地直连。
+    - 'DOMAIN-REGEX,^[^.]+$,DIRECT'
+    - 'RULE-SET,captive-portal,DIRECT'
+    - 'DOMAIN,clash.razord.top,DIRECT'
+    - 'DOMAIN,yacd.haishan.me,DIRECT'
+    # 保留 FCM 无域名连接的端口兜底，仅 TCP；局域网例外已经优先处理。
+    - 'AND,((NETWORK,TCP),(DST-PORT,5228-5230)),PROXY'
+    # 仅针对走 PROXY 的流量拒绝 UDP/443（QUIC），强迫回退 HTTP/2 over TCP，避免代理 TCP 隧道内 QUIC-over-TCP 拥塞冲突；所有 DIRECT 流量完整放行 UDP/443。
+    - 'AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,geosite-google)),REJECT'
+    - 'AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,proxy-services)),REJECT'
+    - 'RULE-SET,proxy-services,PROXY'
+    - 'RULE-SET,geosite-google,PROXY'
+    - 'RULE-SET,wechat-services,DIRECT'
+    - 'RULE-SET,steam-download,DIRECT'
+    - 'RULE-SET,apple-cn-fallback,DIRECT'
+    - 'RULE-SET,geosite-apple-cn,DIRECT'
+    - 'RULE-SET,direct-services,DIRECT'
+    - 'RULE-SET,geosite-cn,DIRECT'
+    - 'RULE-SET,geosite-geolocation-cn,DIRECT'
+    - 'RULE-SET,telegram-fallback,PROXY,no-resolve'
+    - 'RULE-SET,geoip-telegram,PROXY,no-resolve'
+    # LAN 已在前面按已有目标 IP 直连；CN GeoIP 兜底同样不触发解析。
+    # 未命中域名集合的未知域名不会仅为 GEOIP 判断额外解析，默认交给 MATCH,PROXY。
+    - 'RULE-SET,geoip-cn,DIRECT,no-resolve'
+    # 所有 DIRECT 规则之后拦截兜底代理流量的 UDP/443（QUIC），强迫回退 HTTP/2 over TCP。
+    - 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'
+    - 'MATCH,PROXY'

@@ -1,0 +1,378 @@
+"""Local and cloud apply, subscription edits, certificate renewal and read-only status."""
+
+import platform
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+
+from easy_x.adapters.core_installer import resolve_local_arch
+from easy_x.domain.constants import (
+    CERTBOT_LINEAGE_CDN,
+    CERTBOT_LINEAGE_DIRECT,
+    ORIGIN_KEY_HEADER,
+)
+from easy_x.domain.errors import ConfigError, StateError, UserInputError, ValidationError
+from easy_x.domain.models import SecretStr, State
+from easy_x.domain.topology import ProtocolId, get_topology
+from easy_x.domain.validators import (
+    validate_subscription_config,
+    validate_subscription_domain_conflict,
+)
+from easy_x.renderers import build_xray_cdn_uri, build_xray_reality_uri
+from easy_x.workflows._common import (
+    converge_cloudfront_distribution,
+    ensure_probe_log_ready,
+)
+from easy_x.workflows.container import (
+    CADDY_UNIT,
+    ServiceContainer,
+    install_skyline_setup_unit,
+    remove_skyline_setup_unit,
+)
+from easy_x.workflows.install import direct_lineage_domains
+from easy_x.workflows.state_store import StateStore
+from easy_x.workflows.subscription_txn import (
+    SubscriptionPublishResult,
+    publish_subscription_transaction,
+)
+from easy_x.workflows.traffic_guard import (
+    TrafficUsage,
+    apply_cdn_traffic_state,
+    limit_bytes_for,
+    read_traffic_usage,
+)
+
+
+@dataclass(frozen=True)
+class StatusSummary:
+    """Read-only view of one deployment with every secret masked."""
+
+    protocol: ProtocolId
+    proxy_service_active: bool
+    caddy_service_active: bool
+    traffic_usage: TrafficUsage | None
+    masked_state: Mapping[str, object]
+    skyline_status: str | None = None
+
+
+@dataclass(frozen=True)
+class ShowSummary:
+    """Subscription endpoints and local node URIs for sharing."""
+
+    protocol: ProtocolId
+    subscription_urls: Mapping[str, str]
+    node_uris: tuple[str, ...]
+
+
+def apply_local(
+    container: ServiceContainer, *, blocked: bool = False, unblock: bool = False
+) -> SubscriptionPublishResult:
+    """Rebuild the local proxy configuration and republish without touching any cloud API."""
+    if blocked and unblock:
+        raise UserInputError("--blocked 与 --unblock 不能同时指定")
+    with container.lock.acquire(container.paths.runtime_write_lock):
+        state = StateStore(container.fs, container.paths).load_state()
+        spec = get_topology(state.protocol)
+        if (blocked or unblock) and not spec.traffic_guard:
+            raise ConfigError(f"{state.protocol.value} 不使用 CDN 流量保护")
+        checkpoint: TrafficUsage | None = None
+        effective_blocked = blocked
+        counters_ready = False
+        if spec.traffic_guard:
+            current_period = container.clock.now_utc().strftime("%Y-%m")
+            usage = read_traffic_usage(container)
+            limit = limit_bytes_for(state)
+            exhausted = (
+                usage is not None
+                and usage.period == current_period
+                and usage.used_bytes >= limit
+            )
+            if unblock and exhausted:
+                raise ConfigError("本月已达到 CDN 流量上限，不能通过 --unblock 解除配额熔断")
+            if unblock:
+                if usage is None:
+                    usage = TrafficUsage(1, current_period, 0, 0, 0, False, False)
+                checkpoint = replace(
+                    usage,
+                    period=current_period,
+                    used_bytes=0 if usage.period != current_period else usage.used_bytes,
+                    blocked=False,
+                    enforced=False,
+                )
+                effective_blocked = False
+            if blocked:
+                if usage is None:
+                    # The first checkpoint needs the live counters as its baseline.
+                    container.mangle.ensure_rules()
+                    counters_ready = True
+                    counters = container.mangle.read_counters()
+                    usage = TrafficUsage(
+                        1,
+                        current_period,
+                        0,
+                        counters.uplink_bytes,
+                        counters.downlink_bytes,
+                        False,
+                        False,
+                    )
+                checkpoint = replace(
+                    usage,
+                    period=current_period,
+                    used_bytes=0 if usage.period != current_period else usage.used_bytes,
+                    blocked=True,
+                    enforced=False,
+                )
+                effective_blocked = True
+            if not blocked and not unblock and usage is not None:
+                effective_blocked = usage.blocked
+                if not usage.enforced:
+                    checkpoint = replace(usage, blocked=usage.blocked, enforced=False)
+        if state.tcp_acceleration == "skyline":
+            status = container.skyline.ensure_applied(
+                arch=resolve_local_arch(platform.machine())
+            )
+            if status == "active":
+                remove_skyline_setup_unit(container)
+            if status == "pending_reboot":
+                install_skyline_setup_unit(container)
+        if spec.traffic_guard and not counters_ready:
+            container.mangle.ensure_rules()
+        if spec.probe_log:
+            ensure_probe_log_ready(container)
+        if checkpoint is not None:
+            # Every checkpoint direction refreshes userinfo and re-publishes once.
+            _, published = apply_cdn_traffic_state(
+                container,
+                state,
+                checkpoint,
+                blocked=checkpoint.blocked,
+                verify=True,
+            )
+            return published
+        container.write_proxy_config(state, blocked=effective_blocked)
+        container.systemd.reload_or_restart(container.proxy_unit(state))
+        return publish_subscription_transaction(
+            container, state, blocked=effective_blocked, verify=True
+        )
+
+
+def restore_probe_log_rule(container: ServiceContainer) -> None:
+    """Re-insert the probe LOG rule; the journald drop-in is an already persisted file."""
+    with container.lock.acquire(container.paths.runtime_write_lock):
+        container.probe_log.ensure_rule()
+
+
+def resume_skyline_after_reboot(
+    container: ServiceContainer, *, arch: str = "amd64"
+) -> str:
+    """Finish the deferred Skyline install once the host runs the upgraded kernel."""
+    with container.lock.acquire(container.paths.runtime_write_lock):
+        state = StateStore(container.fs, container.paths).load_state()
+        if (
+            state.tcp_acceleration != "skyline"
+            or not container.fs.exists(container.paths.kernel_reboot_marker)
+        ):
+            remove_skyline_setup_unit(container, stop_first=False)
+            return "skipped"
+        if not container.skyline.running_kernel_supported():
+            raise ConfigError("重启后内核仍低于 6.12，拒绝重复触发内核升级")
+        status = container.skyline.install_and_enable(arch=arch)
+        remove_skyline_setup_unit(container, stop_first=False)
+        return status
+
+
+def apply_cloud(
+    container: ServiceContainer,
+    *,
+    cf_token: SecretStr | None = None,
+    aws_access_key_id: str | None = None,
+    aws_secret_access_key: SecretStr | None = None,
+) -> State:
+    """Converge the cloud DNS, ruleset and distribution records onto the current host."""
+    with container.lock.acquire(container.paths.runtime_write_lock):
+        store = StateStore(container.fs, container.paths)
+        state = store.load_state()
+        spec = get_topology(state.protocol)
+        token = _cloudflare_token(store, cf_token)
+        zone_id = container.cloudflare.verify_token_and_zone(token, state.cf_zone)
+        key_id = aws_access_key_id.strip() if aws_access_key_id else None
+        if spec.cdn_provider == "cloudfront":
+            origin_domain = state.cf_origin_domain
+            subscription_domain = state.subscription_domain
+            cert_arn = state.aws_acm_certificate_arn
+            origin_secret = state.origin_header_secret
+            if origin_domain is None or subscription_domain is None or cert_arn is None:
+                raise StateError(f"{state.protocol.value} 缺少 CloudFront 状态字段")
+            if origin_secret is None:
+                raise ConfigError(f"{state.protocol.value} 缺少源站头密钥")
+            validate_subscription_domain_conflict(
+                subscription_domain=subscription_domain,
+                cf_origin_domain=origin_domain,
+                direct_domain=state.direct_domain,
+            )
+            if key_id is None or aws_secret_access_key is None:
+                raise ValidationError(f"{state.protocol.value} 需要 AWS 凭据")
+            distribution = converge_cloudfront_distribution(
+                container,
+                token,
+                zone_id,
+                aws_access_key_id=key_id,
+                aws_secret_access_key=aws_secret_access_key,
+                origin_domain=origin_domain,
+                subscription_domain=subscription_domain,
+                certificate_arn=cert_arn,
+                origin_secret=origin_secret,
+                origin_ipv4=state.vps_public_ipv4,
+                origin_header_name=ORIGIN_KEY_HEADER,
+            )
+            state = replace(
+                state,
+                aws_cloudfront_distribution_id=distribution.distribution_id,
+                aws_cloudfront_domain=distribution.domain_name,
+            )
+        else:
+            container.cloudflare.upsert_dns_record(
+                token,
+                zone_id,
+                record_type="A",
+                name=state.cf_node_domain,
+                content=state.vps_public_ipv4,
+                proxied=True,
+            )
+        if (
+            spec.direct_reality
+            and state.direct_domain is not None
+            and state.direct_domain != state.cf_origin_domain
+        ):
+            container.cloudflare.upsert_dns_record(
+                token,
+                zone_id,
+                record_type="A",
+                name=state.direct_domain,
+                content=state.vps_public_ipv4,
+                proxied=False,
+            )
+        if spec.cf_rule_kind == "transform_rule_header":
+            secret = state.origin_header_secret
+            if secret is None:
+                raise ConfigError(f"{state.protocol.value} 缺少源站头密钥")
+            ruleset_id, rule_id = container.cloudflare.ensure_transform_rule_header(
+                token, zone_id, state.cf_node_domain, secret
+            )
+            state = replace(
+                state,
+                cloudflare_transform_ruleset_id=ruleset_id,
+                cloudflare_transform_rule_id=rule_id,
+            )
+        store.save_state(state)
+        return state
+
+
+def edit_subscription(
+    container: ServiceContainer, raw: Mapping[str, object]
+) -> SubscriptionPublishResult:
+    """Validate a new subscription document and publish it under the write lock."""
+    with container.lock.acquire(container.paths.runtime_write_lock):
+        store = StateStore(container.fs, container.paths)
+        state = store.load_state()
+        local_names = tuple(
+            name for name in (state.cf_node_prefix, state.direct_node_name) if name is not None
+        )
+        config = validate_subscription_config(raw, local_node_names=local_names)
+        updated = replace(state, subscription_config=config)
+        usage = (
+            read_traffic_usage(container)
+            if get_topology(state.protocol).traffic_guard
+            else None
+        )
+        if usage is not None and not usage.enforced:
+            _, result = apply_cdn_traffic_state(
+                container, updated, usage, blocked=usage.blocked, verify=True
+            )
+        else:
+            result = publish_subscription_transaction(
+                container,
+                updated,
+                blocked=bool(usage is not None and usage.blocked),
+                verify=True,
+            )
+        store.save_state(updated)
+        return result
+
+
+def renew_certificates(
+    container: ServiceContainer, *, cf_token: SecretStr | None = None
+) -> tuple[str, ...]:
+    """Renew or rotate every certificate this topology owns and reload Caddy."""
+    with container.lock.acquire(container.paths.runtime_write_lock):
+        store = StateStore(container.fs, container.paths)
+        state = store.load_state()
+        token = _cloudflare_token(store, cf_token)
+        spec = get_topology(state.protocol)
+        lineages: dict[str, tuple[str, ...]] = {}
+        if spec.cert_topology == "single_le":
+            lineages[CERTBOT_LINEAGE_DIRECT] = direct_lineage_domains(
+                state.protocol, state.direct_domain, state.cf_origin_domain
+            )
+        else:
+            if state.direct_domain is None:
+                raise ConfigError(f"{state.protocol.value} 缺少直连域名")
+            lineages[CERTBOT_LINEAGE_DIRECT] = (state.direct_domain,)
+            lineages[CERTBOT_LINEAGE_CDN] = (state.cf_node_domain,)
+        renewed: list[str] = []
+        for lineage, domains in lineages.items():
+            container.certbot.issue_or_renew_dns_cf(lineage, domains, cf_token=token)
+            renewed.append(lineage)
+        container.systemd.reload_or_restart(CADDY_UNIT)
+        return tuple(renewed)
+
+
+def _cloudflare_token(store: StateStore, explicit: SecretStr | None) -> SecretStr:
+    """The explicit token for this run, or the one persisted at install time."""
+    token = explicit if explicit is not None else store.load_cf_token()
+    if token is None:
+        raise StateError("缺少 Cloudflare API Token")
+    return token
+
+
+def update_cores(container: ServiceContainer, *, arch: str = "amd64") -> tuple[str, ...]:
+    """Install the pinned Caddy release and the topology's proxy core, then restart both."""
+    with container.lock.acquire(container.paths.runtime_write_lock):
+        state = StateStore(container.fs, container.paths).load_state()
+        versions = [container.core_installer.install_caddy(arch=arch).version]
+        versions.append(container.core_installer.install_xray(arch=arch).version)
+        container.systemd.reload_or_restart(container.proxy_unit(state))
+        container.systemd.reload_or_restart(CADDY_UNIT)
+        return tuple(versions)
+
+
+def get_status(container: ServiceContainer) -> StatusSummary:
+    """Report service health and the masked persisted state without taking the write lock."""
+    state = StateStore(container.fs, container.paths).load_state()
+    return StatusSummary(
+        protocol=state.protocol,
+        proxy_service_active=container.systemd.is_active(container.proxy_unit(state)),
+        caddy_service_active=container.systemd.is_active(CADDY_UNIT),
+        traffic_usage=read_traffic_usage(container),
+        masked_state=state.to_json_dict(include_secrets=False),
+        skyline_status=(
+            container.skyline.status() if state.tcp_acceleration == "skyline" else None
+        ),
+    )
+
+
+def get_show_info(container: ServiceContainer) -> ShowSummary:
+    """Return the subscription endpoints and local node URIs for this deployment."""
+    state = StateStore(container.fs, container.paths).load_state()
+    spec = get_topology(state.protocol)
+    host = state.subscription_domain if spec.cdn_provider == "cloudfront" else state.cf_node_domain
+    if host is None:
+        raise ConfigError(f"{state.protocol.value} 缺少订阅域名")
+    urls = {
+        username: f"https://{host}/subscribe?token={secret.reveal()}"
+        for username, secret in sorted(state.subscription_config.allowed_tokens.items())
+    }
+    uris: list[str] = []
+    if spec.direct_reality:
+        uris.append(build_xray_reality_uri(state))
+    uris.append(build_xray_cdn_uri(state))
+    return ShowSummary(protocol=state.protocol, subscription_urls=urls, node_uris=tuple(uris))

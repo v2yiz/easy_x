@@ -1,0 +1,104 @@
+"""Shared plumbing for the adapters: command checks, ports, downloads and failures."""
+
+import shlex
+from collections.abc import Mapping, Sequence
+from pathlib import PurePosixPath
+
+from easy_x.domain.errors import CloudApiError, EasyXError, ExternalCommandError, ValidationError
+from easy_x.ports.system import CommandResult, CommandRunner, HttpClient
+
+_TRUNCATED_DETAIL = 200
+
+
+_IPV6_KEYS = (
+    "net.ipv6.conf.all.disable_ipv6",
+    "net.ipv6.conf.default.disable_ipv6",
+    "net.ipv6.conf.lo.disable_ipv6",
+)
+
+
+def restore_ipv6_sysctls(runner: CommandRunner) -> None:
+    """Best-effort re-enable of IPv6 in the running kernel after the drop-in is gone."""
+    for key in _IPV6_KEYS:
+        runner.run(["sysctl", "-w", f"{key}=0"])
+
+
+def run_checked(
+    runner: CommandRunner,
+    argv: Sequence[str],
+    *,
+    timeout: float | None = None,
+    env: Mapping[str, str] | None = None,
+) -> CommandResult:
+    """Run one command and raise ``ExternalCommandError`` on any non-zero exit."""
+    result = runner.run(argv, timeout=timeout, env=env)
+    if result.returncode != 0:
+        raise ExternalCommandError(
+            f"{argv[0]} failed with exit code {result.returncode}: {result.stderr.strip()}"
+        )
+    return result
+
+
+def is_systemd_active(runner: CommandRunner, unit: str) -> bool:
+    """Whether one systemd unit is currently active."""
+    return runner.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
+
+
+def delete_iptables_parts(line: str) -> list[str]:
+    """Turn one ``iptables -S`` append rule into the equivalent ``-D`` argv."""
+    parts = shlex.split(line)
+    if parts and parts[0] == "-A":
+        parts[0] = "-D"
+    return parts
+
+
+def validate_port(port: int, *, label: str = "port") -> None:
+    """Refuse anything that cannot be a TCP/UDP port number."""
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValidationError(f"{label} must be an integer between 1 and 65535")
+
+
+def download_bytes(
+    http: HttpClient,
+    url: str,
+    *,
+    timeout: float = 30.0,
+    error: type[EasyXError] = ExternalCommandError,
+) -> bytes:
+    """Fetch one URL and demand a 200 body, naming the url on failure."""
+    response = http.request("GET", url, timeout=timeout)
+    if response.status != 200:
+        raise error(f"download failed with status {response.status}: {url}")
+    return response.body
+
+
+def failure_message(label: str, detail: str, redact: Sequence[str] = ()) -> str:
+    """One-line, truncated and redacted failure text that never echoes a secret."""
+    text = " ".join(detail.split())
+    for value in redact:
+        if value:
+            text = text.replace(value, "***")
+    return f"{label} failed: {text[:_TRUNCATED_DETAIL]}"
+
+
+def json_string_field(value: object, key: str, label: str) -> str:
+    """Read one required string field out of a provider JSON document."""
+    if not isinstance(value, Mapping):
+        raise CloudApiError(f"{label} is malformed")
+    field = value.get(key)
+    if not isinstance(field, str) or not field:
+        raise CloudApiError(f"{label} is missing {key}")
+    return field
+
+
+def safe_archive_path(
+    name: str,
+    *,
+    error: type[EasyXError] = ExternalCommandError,
+    message: str = "archive member has an unsafe path",
+) -> PurePosixPath:
+    """Refuse archive members with an absolute or parent-escaping path."""
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts:
+        raise error(f"{message}: {name}")
+    return path

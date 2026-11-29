@@ -1,0 +1,735 @@
+"""AWS CLI adapter: ACM certificates and CloudFront distributions."""
+
+import copy
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+
+from easy_x.adapters._common import failure_message, json_string_field
+from easy_x.domain.constants import CF_MANAGED_COMMENT, CF_MANAGED_TAG_VALUE
+from easy_x.domain.errors import CloudApiError, ExternalCommandError, ValidationError
+from easy_x.domain.models import SecretStr
+from easy_x.domain.validators import validate_fqdn
+from easy_x.ports.cloud import AcmCertificateSummary, CloudFrontDistribution
+from easy_x.ports.system import Clock, CommandRunner
+
+_AWS_REGION = "us-east-1"
+_ACM_TERMINAL_FAILURES = frozenset({"FAILED", "VALIDATION_TIMED_OUT", "REVOKED", "EXPIRED"})
+_ORIGIN_ID = "easy-x-origin"
+_CACHE_POLICY_ID = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"
+_ORIGIN_REQUEST_POLICY_ID = "b689b0a8-53d0-40ab-baf2-68738e2966ac"
+_VIEWER_PROTOCOL_POLICY = "https-only"
+_HTTP_VERSION = "http2"
+_IPV6_ENABLED = False
+_SSL_SUPPORT_METHOD = "sni-only"
+_MINIMUM_PROTOCOL_VERSION = "TLSv1.2_2021"
+_PENDING_VALIDATION_MAX_AGE = timedelta(hours=24)
+_MANAGED_TOP: Mapping[str, object] = {
+    "Comment": CF_MANAGED_COMMENT,
+    "Enabled": True,
+    "HttpVersion": _HTTP_VERSION,
+    "IsIPV6Enabled": _IPV6_ENABLED,
+}
+_EASY_X_TAG_KEY = CF_MANAGED_COMMENT
+_EASY_X_TAG_VALUE = CF_MANAGED_TAG_VALUE
+_ACM_RETRY_LIMIT = 3
+
+
+def _custom_origin_config() -> dict[str, object]:
+    return {
+        "HTTPPort": 80,
+        "HTTPSPort": 443,
+        "OriginProtocolPolicy": "https-only",
+        "OriginSslProtocols": {"Quantity": 1, "Items": ["TLSv1.2"]},
+    }
+
+
+def _custom_headers(header_name: str, header_value: str) -> dict[str, object]:
+    """The single custom origin header block easy_x manages on every distribution."""
+    return {
+        "Quantity": 1,
+        "Items": [{"HeaderName": header_name, "HeaderValue": header_value}],
+    }
+
+
+def _managed_behavior() -> dict[str, object]:
+    """Cache behaviour settings easy_x converges on every distribution."""
+    return {
+        "ViewerProtocolPolicy": _VIEWER_PROTOCOL_POLICY,
+        "AllowedMethods": {
+            "Quantity": 7,
+            "Items": ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"],
+            "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]},
+        },
+        "CachePolicyId": _CACHE_POLICY_ID,
+        "OriginRequestPolicyId": _ORIGIN_REQUEST_POLICY_ID,
+    }
+
+
+def _managed_viewer(certificate_arn: str) -> dict[str, object]:
+    """Viewer certificate settings easy_x converges on every distribution."""
+    return {
+        "ACMCertificateArn": certificate_arn,
+        "SSLSupportMethod": _SSL_SUPPORT_METHOD,
+        "MinimumProtocolVersion": _MINIMUM_PROTOCOL_VERSION,
+    }
+
+
+def _differs(actual: Mapping[str, object], expected: Mapping[str, object]) -> bool:
+    """Whether any managed key of ``expected`` disagrees with ``actual``."""
+    return any(actual.get(key) != value for key, value in expected.items())
+
+
+def _target_origin(config: Mapping[str, object]) -> dict[str, object]:
+    """The origin ``DefaultCacheBehavior.TargetOriginId`` selects.
+
+    Payloads without a cache behaviour still resolve to their only origin, which keeps
+    the listing path usable on the summarised documents AWS returns there.
+    """
+    origins = config.get("Origins")
+    items = origins.get("Items") if isinstance(origins, Mapping) else None
+    candidates = [
+        entry for entry in (items if isinstance(items, list) else []) if isinstance(entry, dict)
+    ]
+    if not candidates:
+        raise CloudApiError("cloudfront returned malformed origins")
+    behavior = config.get("DefaultCacheBehavior")
+    if behavior is None:
+        if len(candidates) == 1:
+            return candidates[0]
+        raise CloudApiError("cloudfront returned malformed origins")
+    if not isinstance(behavior, Mapping):
+        raise CloudApiError("cloudfront returned malformed origins")
+    target = behavior.get("TargetOriginId")
+    if isinstance(target, str) and target:
+        origin = next((entry for entry in candidates if entry.get("Id") == target), None)
+        if origin is not None:
+            return origin
+    raise CloudApiError("cloudfront returned malformed origins")
+
+
+def _origin_header_values(config: Mapping[str, object]) -> tuple[str, ...]:
+    """Every custom origin header value of one distribution, for redaction."""
+    origins = config.get("Origins")
+    items = origins.get("Items") if isinstance(origins, Mapping) else None
+    values: list[str] = []
+    for origin in items if isinstance(items, list) else []:
+        headers = origin.get("CustomHeaders") if isinstance(origin, Mapping) else None
+        for header in (headers.get("Items") or []) if isinstance(headers, Mapping) else []:
+            value = header.get("HeaderValue") if isinstance(header, Mapping) else None
+            if isinstance(value, str) and value:
+                values.append(value)
+    return tuple(values)
+
+
+def _is_not_found(exc: CloudApiError, marker: str) -> bool:
+    """AWS names a missing resource in stderr; deleting it again is success."""
+    return marker in str(exc)
+
+
+def _aws_label(args: Sequence[str]) -> str:
+    service = args[0] if args else "aws"
+    operation = args[1] if len(args) > 1 else ""
+    return f"aws {service} {operation}".strip()
+
+
+def _mapping_field(value: object, key: str, label: str) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        raise CloudApiError(f"{label} returned a malformed document")
+    field = value.get(key)
+    if not isinstance(field, Mapping):
+        raise CloudApiError(f"{label} is missing {key}")
+    return field
+
+
+def _validation_cnames(described: object) -> tuple[tuple[str, str], ...]:
+    """Every distinct DNS validation CNAME the certificate still needs."""
+    certificate = _mapping_field(described, "Certificate", "acm describe-certificate")
+    options = certificate.get("DomainValidationOptions", [])
+    if not isinstance(options, list):
+        raise CloudApiError("acm describe-certificate returned malformed validation options")
+    cnames: list[tuple[str, str]] = []
+    for option in options:
+        record = option.get("ResourceRecord") if isinstance(option, Mapping) else None
+        if not isinstance(record, Mapping) or record.get("Type") != "CNAME":
+            continue
+        name = record.get("Name")
+        value = record.get("Value")
+        if not isinstance(name, str) or not isinstance(value, str) or not name or not value:
+            raise CloudApiError("acm describe-certificate returned a malformed cname record")
+        if (name, value) not in cnames:
+            cnames.append((name, value))
+    return tuple(cnames)
+
+
+def _distribution_document(value: object) -> CloudFrontDistribution:
+    if not isinstance(value, Mapping):
+        raise CloudApiError("cloudfront returned a malformed distribution")
+    config = value.get("DistributionConfig")
+    if not isinstance(config, Mapping):
+        raise CloudApiError("cloudfront returned a malformed distribution")
+    enabled = config.get("Enabled")
+    if not isinstance(enabled, bool):
+        raise CloudApiError("cloudfront returned a malformed distribution")
+    aliases_block = config.get("Aliases")
+    aliases: tuple[str, ...] = ()
+    if isinstance(aliases_block, Mapping):
+        items = aliases_block.get("Items", [])
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+            raise CloudApiError("cloudfront returned malformed distribution aliases")
+        aliases = tuple(items)
+    origin = _target_origin(config)
+    viewer = config.get("ViewerCertificate")
+    certificate = viewer.get("ACMCertificateArn") if isinstance(viewer, Mapping) else None
+    etag = value.get("ETag")
+    comment = config.get("Comment")
+    return CloudFrontDistribution(
+        distribution_id=json_string_field(value, "Id", "cloudfront distribution"),
+        domain_name=json_string_field(value, "DomainName", "cloudfront distribution"),
+        status=json_string_field(value, "Status", "cloudfront distribution"),
+        enabled=enabled,
+        aliases=aliases,
+        origin_domain=json_string_field(origin, "DomainName", "cloudfront origin"),
+        acm_certificate_arn=certificate if isinstance(certificate, str) else "",
+        etag=etag if isinstance(etag, str) else "",
+        comment=comment if isinstance(comment, str) else "",
+    )
+
+
+@dataclass(frozen=True)
+class _DistributionRequest:
+    """The identity, alias and origin settings one ensure/converge run applies."""
+
+    access_key_id: str
+    secret_access_key: SecretStr
+    alias_host: str
+    origin_host: str
+    acm_certificate_arn: str
+    origin_header_name: str
+    header_value: str
+
+
+class AwsCloudFrontAdapter:
+    """AwsCloudFrontGateway implementation built on the AWS CLI and an injected runner."""
+
+    def __init__(
+        self, runner: CommandRunner, clock: Clock, *, poll_interval_seconds: float = 10.0
+    ) -> None:
+        self._runner = runner
+        self._clock = clock
+        self._poll_interval = poll_interval_seconds
+
+    def _run_aws_json(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        args: Sequence[str],
+        *,
+        region: str = _AWS_REGION,
+        input_data: bytes | None = None,
+        redact: Sequence[str] = (),
+    ) -> object:
+        """Run one AWS CLI call with only the explicit IAM credentials in the env."""
+        secret = secret_access_key.reveal()
+        if not access_key_id or not secret:
+            raise ValidationError("aws credentials must not be empty")
+        env = {
+            "AWS_ACCESS_KEY_ID": access_key_id,
+            "AWS_SECRET_ACCESS_KEY": secret,
+            "AWS_DEFAULT_REGION": region,
+            "AWS_PAGER": "",
+        }
+        argv = ["aws", *args, "--output", "json"]
+        secrets = (access_key_id, secret, *redact)
+        try:
+            result = self._runner.run(
+                argv, env=env, input_data=input_data, clear_env_prefixes=("AWS_",)
+            )
+        except ExternalCommandError as exc:
+            raise CloudApiError(
+                failure_message(_aws_label(args), str(exc), secrets)
+            ) from None
+        if result.returncode != 0:
+            raise CloudApiError(
+                failure_message(
+                    _aws_label(args), f"exit {result.returncode}: {result.stderr}", secrets
+                )
+            )
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError:
+            raise CloudApiError(f"{_aws_label(args)} returned invalid json") from None
+
+    def _describe_certificate(
+        self, access_key_id: str, secret_access_key: SecretStr, cert_arn: str
+    ) -> object:
+        return self._run_aws_json(
+            access_key_id,
+            secret_access_key,
+            [
+                "acm",
+                "describe-certificate",
+                "--region",
+                _AWS_REGION,
+                "--certificate-arn",
+                cert_arn,
+            ],
+        )
+
+    def _list_acm_summaries(
+        self, access_key_id: str, secret_access_key: SecretStr
+    ) -> list[object]:
+        """Every managed ACM summary, following NextToken."""
+        summaries: list[object] = []
+        next_token: str | None = None
+        while True:
+            args = [
+                "acm",
+                "list-certificates",
+                "--region",
+                _AWS_REGION,
+                "--certificate-statuses",
+                "ISSUED",
+                "PENDING_VALIDATION",
+            ]
+            if next_token is not None:
+                args.extend(["--next-token", next_token])
+            listing = self._run_aws_json(access_key_id, secret_access_key, args)
+            if not isinstance(listing, Mapping):
+                raise CloudApiError("acm list-certificates returned a malformed document")
+            page = listing.get("CertificateSummaryList", [])
+            if not isinstance(page, list):
+                raise CloudApiError("acm list-certificates returned a malformed document")
+            summaries.extend(page)
+            token = listing.get("NextToken")
+            if not isinstance(token, str) or not token:
+                return summaries
+            next_token = token
+
+    def ensure_acm_certificate(
+        self, access_key_id: str, secret_access_key: SecretStr, domain_name: str
+    ) -> tuple[str, tuple[tuple[str, str], ...]]:
+        """Reuse a live certificate for the domain, otherwise request and describe one."""
+        domain = validate_fqdn(domain_name, field_name="domain_name")
+        summaries = [
+            summary
+            for summary in self._list_acm_summaries(access_key_id, secret_access_key)
+            if isinstance(summary, Mapping) and summary.get("DomainName") == domain
+        ]
+        arn: str | None = None
+        for summary in sorted(summaries, key=lambda item: item.get("Status") != "ISSUED"):
+            candidate = summary.get("CertificateArn")
+            if not isinstance(candidate, str) or not candidate:
+                continue
+            if summary.get("Status") == "PENDING_VALIDATION":
+                created = summary.get("CreatedAt")
+                if isinstance(created, str):
+                    try:
+                        stamp = datetime.fromisoformat(created)
+                    except ValueError:
+                        continue
+                    if stamp.tzinfo is None:
+                        stamp = stamp.replace(tzinfo=timezone.utc)
+                    if self._clock.now_utc() - stamp >= _PENDING_VALIDATION_MAX_AGE:
+                        continue
+                described = self._describe_certificate(
+                    access_key_id, secret_access_key, candidate
+                )
+                certificate = _mapping_field(
+                    described, "Certificate", "acm describe-certificate"
+                )
+                validation = certificate.get("DomainValidationOptions", [])
+                statuses = {certificate.get("Status")}
+                if isinstance(validation, list):
+                    statuses.update(
+                        option.get("ValidationStatus")
+                        for option in validation
+                        if isinstance(option, Mapping)
+                    )
+                if any(
+                    isinstance(status, str) and status in _ACM_TERMINAL_FAILURES
+                    for status in statuses
+                ):
+                    # A certificate that already failed validation never comes back.
+                    continue
+                if not _validation_cnames(described):
+                    continue
+            arn = candidate
+            break
+        if arn is None:
+            created_certificate = self._run_aws_json(
+                access_key_id,
+                secret_access_key,
+                [
+                    "acm",
+                    "request-certificate",
+                    "--region",
+                    _AWS_REGION,
+                    "--domain-name",
+                    domain,
+                    "--validation-method",
+                    "DNS",
+                    "--tags",
+                    f"Key={_EASY_X_TAG_KEY},Value={_EASY_X_TAG_VALUE}",
+                ],
+            )
+            arn = json_string_field(
+                created_certificate, "CertificateArn", "acm request-certificate"
+            )
+        for attempt in range(5):
+            cnames = _validation_cnames(
+                self._describe_certificate(access_key_id, secret_access_key, arn)
+            )
+            if cnames or attempt == 4:
+                return arn, cnames
+            self._clock.sleep(self._poll_interval)
+        return arn, ()
+
+    def list_acm_certificates(
+        self, access_key_id: str, secret_access_key: SecretStr
+    ) -> tuple[AcmCertificateSummary, ...]:
+        """Every managed certificate with its tags, so purge can spot easy_x orphans."""
+        certificates: list[AcmCertificateSummary] = []
+        for summary in self._list_acm_summaries(access_key_id, secret_access_key):
+            if not isinstance(summary, Mapping):
+                raise CloudApiError("acm list-certificates returned a malformed document")
+            arn = json_string_field(summary, "CertificateArn", "acm certificate")
+            tag_payload = self._run_aws_json(
+                access_key_id,
+                secret_access_key,
+                [
+                    "acm",
+                    "list-tags-for-certificate",
+                    "--region",
+                    _AWS_REGION,
+                    "--certificate-arn",
+                    arn,
+                ],
+            )
+            entries = tag_payload.get("Tags") if isinstance(tag_payload, Mapping) else None
+            tags: dict[str, str] = {}
+            for entry in entries if isinstance(entries, list) else []:
+                if isinstance(entry, Mapping) and isinstance(entry.get("Key"), str):
+                    tags[entry["Key"]] = str(entry.get("Value", ""))
+            in_use = summary.get("InUseBy")
+            certificates.append(
+                AcmCertificateSummary(
+                    arn=arn,
+                    domain_name=json_string_field(summary, "DomainName", "acm certificate"),
+                    in_use_by=(
+                        tuple(str(item) for item in in_use) if isinstance(in_use, list) else ()
+                    ),
+                    tags=tags,
+                )
+            )
+        return tuple(certificates)
+
+    def wait_acm_issued(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        cert_arn: str,
+        *,
+        timeout_seconds: float = 300.0,
+    ) -> None:
+        if not cert_arn:
+            raise ValidationError("acm certificate arn must not be empty")
+        deadline = self._clock.monotonic() + timeout_seconds
+        while True:
+            certificate = _mapping_field(
+                self._describe_certificate(access_key_id, secret_access_key, cert_arn),
+                "Certificate",
+                "acm describe-certificate",
+            )
+            status = certificate.get("Status")
+            if status == "ISSUED":
+                return
+            if isinstance(status, str) and status in _ACM_TERMINAL_FAILURES:
+                raise CloudApiError(f"acm certificate {cert_arn} is {status}")
+            if self._clock.monotonic() >= deadline:
+                raise CloudApiError(
+                    f"acm certificate {cert_arn} was not issued within {timeout_seconds:g} seconds"
+                )
+            self._clock.sleep(self._poll_interval)
+
+    def delete_acm_certificate(
+        self, access_key_id: str, secret_access_key: SecretStr, cert_arn: str
+    ) -> None:
+        """Delete one certificate, retrying the transient in-use window a few times."""
+        if not cert_arn:
+            raise ValidationError("acm certificate arn must not be empty")
+        for attempt in range(_ACM_RETRY_LIMIT):
+            try:
+                self._run_aws_json(
+                    access_key_id,
+                    secret_access_key,
+                    [
+                        "acm",
+                        "delete-certificate",
+                        "--region",
+                        _AWS_REGION,
+                        "--certificate-arn",
+                        cert_arn,
+                    ],
+                )
+                return
+            except CloudApiError as exc:
+                if _is_not_found(exc, "ResourceNotFoundException"):
+                    return
+                if "ResourceInUseException" not in str(exc) or attempt == _ACM_RETRY_LIMIT - 1:
+                    raise
+                self._clock.sleep(self._poll_interval)
+
+    def list_distributions(
+        self, access_key_id: str, secret_access_key: SecretStr
+    ) -> tuple[CloudFrontDistribution, ...]:
+        distributions: list[CloudFrontDistribution] = []
+        marker: str | None = None
+        while True:
+            args = ["cloudfront", "list-distributions"]
+            if marker is not None:
+                args.extend(["--marker", marker])
+            payload = self._run_aws_json(access_key_id, secret_access_key, args)
+            listing = _mapping_field(
+                payload, "DistributionList", "cloudfront list-distributions"
+            )
+            items = listing.get("Items", [])
+            if not isinstance(items, list):
+                raise CloudApiError("cloudfront list-distributions returned malformed items")
+            distributions.extend(_distribution_document(item) for item in items)
+            if listing.get("IsTruncated") is not True:
+                return tuple(distributions)
+            next_marker = listing.get("NextMarker")
+            if not isinstance(next_marker, str) or not next_marker:
+                raise CloudApiError("cloudfront pagination is missing NextMarker")
+            marker = next_marker
+
+    def ensure_distribution(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        *,
+        alias: str,
+        origin_domain: str,
+        acm_certificate_arn: str,
+        origin_header_name: str,
+        origin_header_secret: SecretStr,
+    ) -> CloudFrontDistribution:
+        """Create the distribution for this alias, then converge it onto every policy."""
+        alias_host = validate_fqdn(alias, field_name="alias")
+        origin_host = validate_fqdn(origin_domain, field_name="origin_domain")
+        header_value = origin_header_secret.reveal()
+        if not acm_certificate_arn or not origin_header_name or not header_value:
+            raise ValidationError("acm certificate arn and origin header must not be empty")
+        request = _DistributionRequest(
+            access_key_id=access_key_id,
+            secret_access_key=secret_access_key,
+            alias_host=alias_host,
+            origin_host=origin_host,
+            acm_certificate_arn=acm_certificate_arn,
+            origin_header_name=origin_header_name,
+            header_value=header_value,
+        )
+        for distribution in self.list_distributions(access_key_id, secret_access_key):
+            if alias_host in distribution.aliases:
+                return self._converge_distribution(distribution, request)
+        config: dict[str, object] = {
+            "CallerReference": f"easy-x-{alias_host}-{int(self._clock.now_utc().timestamp())}",
+            "Comment": CF_MANAGED_COMMENT,
+            "Enabled": True,
+            "Aliases": {"Quantity": 1, "Items": [alias_host]},
+            "Origins": {
+                "Quantity": 1,
+                "Items": [
+                    {
+                        "Id": _ORIGIN_ID,
+                        "DomainName": origin_host,
+                        "CustomOriginConfig": _custom_origin_config(),
+                        "CustomHeaders": _custom_headers(origin_header_name, header_value),
+                    }
+                ],
+            },
+            "DefaultCacheBehavior": {"TargetOriginId": _ORIGIN_ID, **_managed_behavior()},
+            "ViewerCertificate": _managed_viewer(acm_certificate_arn),
+            "HttpVersion": _HTTP_VERSION,
+            "IsIPV6Enabled": _IPV6_ENABLED,
+        }
+        created = self._run_aws_json(
+            access_key_id, secret_access_key,
+            ["cloudfront", "create-distribution", "--distribution-config", "file:///dev/stdin"],
+            input_data=json.dumps(config).encode("utf-8"), redact=(header_value,),
+        )
+        payload = dict(_mapping_field(created, "Distribution", "cloudfront create-distribution"))
+        payload["ETag"] = created.get("ETag") if isinstance(created, Mapping) else ""
+        return self._converge_distribution(_distribution_document(payload), request)
+
+    def _distribution_config(
+        self, access_key_id: str, secret_access_key: SecretStr, distribution_id: str
+    ) -> tuple[str, dict[str, object]]:
+        """The current ETag and a mutable copy of the distribution config."""
+        label = "cloudfront get-distribution-config"
+        payload = self._run_aws_json(
+            access_key_id,
+            secret_access_key,
+            ["cloudfront", "get-distribution-config", "--id", distribution_id],
+        )
+        return json_string_field(payload, "ETag", label), copy.deepcopy(
+            dict(_mapping_field(payload, "DistributionConfig", label))
+        )
+
+    def _update_distribution(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        distribution_id: str,
+        etag: str,
+        config: Mapping[str, object],
+        *,
+        redact: Sequence[str],
+    ) -> CloudFrontDistribution:
+        """Write one distribution config back and decode the refreshed distribution."""
+        updated = self._run_aws_json(
+            access_key_id,
+            secret_access_key,
+            [
+                "cloudfront",
+                "update-distribution",
+                "--id",
+                distribution_id,
+                "--if-match",
+                etag,
+                "--distribution-config",
+                "file:///dev/stdin",
+            ],
+            input_data=json.dumps(config).encode("utf-8"),
+            redact=redact,
+        )
+        refreshed_etag = updated.get("ETag") if isinstance(updated, Mapping) else None
+        return replace(
+            _distribution_document(
+                _mapping_field(updated, "Distribution", "cloudfront update-distribution")
+            ),
+            etag=refreshed_etag if isinstance(refreshed_etag, str) else "",
+        )
+
+    def _converge_distribution(
+        self, distribution: CloudFrontDistribution, request: _DistributionRequest
+    ) -> CloudFrontDistribution:
+        """Rewrite every managed field of the owned distribution and re-issue the update."""
+        label = f"cloudfront distribution {distribution.distribution_id}"
+        if not distribution.comment.startswith("easy_x"):
+            raise CloudApiError(f"{label} for {request.alias_host} is not managed by easy_x")
+        if distribution.origin_domain != request.origin_host:
+            raise CloudApiError(f"{label} serves {request.alias_host} from another origin")
+        access_key_id = request.access_key_id
+        secret_access_key = request.secret_access_key
+        etag, config = self._distribution_config(
+            access_key_id, secret_access_key, distribution.distribution_id
+        )
+        expected_headers = _custom_headers(request.origin_header_name, request.header_value)
+        behavior = config.get("DefaultCacheBehavior")
+        viewer = config.get("ViewerCertificate")
+        origin = _target_origin(config)
+        custom = origin.get("CustomOriginConfig")
+        if (
+            not isinstance(behavior, dict)
+            or not isinstance(viewer, dict)
+            or not isinstance(custom, dict)
+        ):
+            raise CloudApiError("cloudfront get-distribution-config returned malformed origins")
+        managed = dict(_MANAGED_TOP)
+        expected_behavior = _managed_behavior()
+        expected_viewer = _managed_viewer(request.acm_certificate_arn)
+        expected_origin = _custom_origin_config()
+        drifted = (
+            _differs(config, managed)
+            or _differs(behavior, expected_behavior)
+            or _differs(viewer, expected_viewer)
+            or _differs(custom, expected_origin)
+            or origin.get("CustomHeaders") != expected_headers
+            or "CloudFrontDefaultCertificate" in viewer
+        )
+        if not drifted:
+            return replace(distribution, etag=etag)
+        config.update(managed)
+        behavior.update(expected_behavior)
+        viewer.update(expected_viewer)
+        custom.update(expected_origin)
+        origin["CustomHeaders"] = expected_headers
+        viewer.pop("CloudFrontDefaultCertificate", None)
+        updated = self._update_distribution(
+            access_key_id,
+            secret_access_key,
+            distribution.distribution_id,
+            etag,
+            config,
+            redact=(*_origin_header_values(config), request.header_value),
+        )
+        return updated
+
+    def delete_distribution(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        distribution_id: str,
+        *,
+        timeout_seconds: float = 900.0,
+    ) -> None:
+        """Disable, wait for the deployment, then delete, tolerating a vanished one."""
+        if not distribution_id:
+            raise ValidationError("cloudfront distribution id must not be empty")
+        try:
+            etag, config = self._distribution_config(
+                access_key_id, secret_access_key, distribution_id
+            )
+            if config.get("Enabled") is True:
+                config["Enabled"] = False
+                self._update_distribution(
+                    access_key_id,
+                    secret_access_key,
+                    distribution_id,
+                    etag,
+                    config,
+                    redact=_origin_header_values(config),
+                )
+            # Even an already-disabled distribution must be Deployed before it is deleted.
+            deadline = self._clock.monotonic() + timeout_seconds
+            while True:
+                payload = self._run_aws_json(
+                    access_key_id,
+                    secret_access_key,
+                    ["cloudfront", "get-distribution", "--id", distribution_id],
+                )
+                document = _mapping_field(
+                    payload, "Distribution", "cloudfront get-distribution"
+                )
+                deployed = payload.get("ETag") if isinstance(payload, Mapping) else None
+                if (
+                    document.get("Status") == "Deployed"
+                    and isinstance(deployed, str)
+                    and deployed
+                ):
+                    etag = deployed
+                    break
+                if self._clock.monotonic() >= deadline:
+                    raise CloudApiError(
+                        f"cloudfront distribution {distribution_id} did not reach Deployed "
+                        f"within {timeout_seconds:g} seconds"
+                    )
+                self._clock.sleep(self._poll_interval)
+            self._run_aws_json(
+                access_key_id,
+                secret_access_key,
+                [
+                    "cloudfront",
+                    "delete-distribution",
+                    "--id",
+                    distribution_id,
+                    "--if-match",
+                    etag,
+                ],
+            )
+        except CloudApiError as exc:
+            if not _is_not_found(exc, "NoSuchDistribution"):
+                raise

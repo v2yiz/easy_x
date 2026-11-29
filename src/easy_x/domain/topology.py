@@ -1,0 +1,153 @@
+"""Declarative dual-mode capability matrix: the only place topologies are enumerated."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import Enum
+from typing import Literal
+
+from easy_x.domain.constants import (
+    PORT_LOCAL_CDN_BACKEND,
+    PORT_LOCAL_REALITY_CAMOUFLAGE,
+    PORT_PUBLIC_HTTPS,
+)
+from easy_x.domain.errors import ValidationError
+
+
+class ProtocolId(str, Enum):
+    """Stable identifiers for the two supported deployment topologies."""
+
+    REALITY_CLOUDFRONT = "reality-cloudfront"
+    REALITY_CLOUDFLARE = "reality-cloudflare"
+
+
+ProxyCore = Literal["xray"]
+CdnProvider = Literal["cloudflare", "cloudfront"]
+CdnTransport = Literal["ws", "xhttp"]
+EdgeGuard = Literal["origin_secret"]
+CfRuleKind = Literal["none", "transform_rule_header"]
+CertTopology = Literal["single_le", "split_le"]
+
+
+@dataclass(frozen=True)
+class TopologySpec:
+    """Declarative capability switches for one topology."""
+
+    protocol: ProtocolId
+    mode_number: int
+    proxy_core: ProxyCore
+    cdn_provider: CdnProvider
+    direct_reality: bool
+    cdn_transport: CdnTransport
+    edge_guard: EdgeGuard
+    cf_rule_kind: CfRuleKind
+    cert_topology: CertTopology
+    traffic_guard: bool
+    probe_log: bool
+
+
+TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
+    ProtocolId.REALITY_CLOUDFRONT: TopologySpec(
+        protocol=ProtocolId.REALITY_CLOUDFRONT,
+        mode_number=1,
+        proxy_core="xray",
+        cdn_provider="cloudfront",
+        direct_reality=True,
+        cdn_transport="ws",
+        edge_guard="origin_secret",
+        cf_rule_kind="none",
+        cert_topology="single_le",
+        traffic_guard=True,
+        probe_log=True,
+    ),
+    ProtocolId.REALITY_CLOUDFLARE: TopologySpec(
+        protocol=ProtocolId.REALITY_CLOUDFLARE,
+        mode_number=2,
+        proxy_core="xray",
+        cdn_provider="cloudflare",
+        direct_reality=True,
+        cdn_transport="xhttp",
+        edge_guard="origin_secret",
+        cf_rule_kind="transform_rule_header",
+        cert_topology="split_le",
+        traffic_guard=False,
+        probe_log=True,
+    ),
+}
+
+_COMMON_STATE_FIELDS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "protocol",
+        "tcp_acceleration",
+        "vps_public_ipv4",
+        "cf_zone",
+        "cloudflare_zone_id",
+        "sub_download_name",
+        "owner_token",
+        "subscription_config",
+        "mihomo_template_snapshot",
+        "scheduled_reboot_enabled",
+        "cf_node_domain",
+        "cf_node_prefix",
+        "vless_uuid",
+        "vless_path",
+    }
+)
+
+_DIRECT_REALITY_FIELDS: frozenset[str] = frozenset(
+    {
+        "direct_domain",
+        "direct_node_name",
+        "reality_private_key",
+        "reality_public_key",
+        "reality_short_id",
+    }
+)
+
+_CLOUDFRONT_FIELDS: frozenset[str] = frozenset(
+    {
+        "subscription_domain",
+        "cf_origin_domain",
+        "aws_cloudfront_distribution_id",
+        "aws_cloudfront_domain",
+        "aws_acm_certificate_arn",
+        "cdn_traffic_protection_gb",
+    }
+)
+
+_TRANSFORM_RULE_FIELDS: frozenset[str] = frozenset(
+    {"cloudflare_transform_ruleset_id", "cloudflare_transform_rule_id"}
+)
+
+
+def get_topology(protocol: ProtocolId | str) -> TopologySpec:
+    """Return the capability matrix entry for a protocol identifier."""
+    try:
+        key = protocol if isinstance(protocol, ProtocolId) else ProtocolId(protocol)
+    except ValueError as exc:
+        raise ValidationError(f"unknown protocol: {protocol!r}") from exc
+    return TOPOLOGIES[key]
+
+
+def required_state_fields(protocol: ProtocolId) -> frozenset[str]:
+    """State field names that must hold a non-None value under this topology."""
+    spec = TOPOLOGIES[protocol]
+    fields = set(_COMMON_STATE_FIELDS)
+    if spec.direct_reality:
+        fields |= _DIRECT_REALITY_FIELDS
+    if spec.cdn_provider == "cloudfront":
+        fields |= _CLOUDFRONT_FIELDS
+    if spec.edge_guard == "origin_secret":
+        fields.add("origin_header_secret")
+    if spec.cf_rule_kind == "transform_rule_header":
+        fields |= _TRANSFORM_RULE_FIELDS
+    return frozenset(fields)
+
+
+def required_listen_ports(protocol: ProtocolId) -> tuple[int, ...]:
+    """Local ports that must be free before installing this topology."""
+    spec = TOPOLOGIES[protocol]
+    ports = {PORT_PUBLIC_HTTPS, PORT_LOCAL_CDN_BACKEND}
+    if spec.direct_reality:
+        ports.add(PORT_LOCAL_REALITY_CAMOUFLAGE)
+    return tuple(sorted(ports))

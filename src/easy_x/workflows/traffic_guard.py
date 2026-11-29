@@ -1,0 +1,202 @@
+"""985GB CDN traffic guard: sampling, fail-closed blocking and monthly recovery."""
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from typing import Literal
+
+from easy_x.adapters.mangle import TrafficCounters
+from easy_x.domain.constants import DEFAULT_CDN_TRAFFIC_PROTECTION_GB
+from easy_x.domain.errors import ConfigError, ExternalCommandError, StateError
+from easy_x.domain.models import State
+from easy_x.domain.topology import get_topology
+from easy_x.domain.validators import parse_bool, parse_int
+from easy_x.workflows.container import ServiceContainer
+from easy_x.workflows.state_store import StateStore
+from easy_x.workflows.subscription_txn import (
+    SubscriptionPublishResult,
+    publish_subscription_transaction,
+)
+
+TRAFFIC_USAGE_SCHEMA_VERSION = 1
+_GIB = 1024**3
+_LABEL = "cdn-traffic.json"
+
+Transition = Literal["none", "blocked", "unblocked_new_period"]
+
+
+@dataclass(frozen=True)
+class TrafficUsage:
+    """Persisted traffic checkpoint for one billing period."""
+
+    schema_version: int
+    period: str
+    used_bytes: int
+    last_uplink: int
+    last_downlink: int
+    blocked: bool
+    enforced: bool
+
+
+@dataclass(frozen=True)
+class TrafficGuardOutcome:
+    """Checkpoint after one sample plus the state transition it caused."""
+
+    usage: TrafficUsage
+    limit_bytes: int
+    transition: Transition
+
+
+def limit_bytes_for(state: State) -> int:
+    """The CDN traffic ceiling of this deployment, in bytes."""
+    return (state.cdn_traffic_protection_gb or DEFAULT_CDN_TRAFFIC_PROTECTION_GB) * _GIB
+
+
+def read_traffic_usage(container: ServiceContainer) -> TrafficUsage | None:
+    """Read the persisted checkpoint, or None when the guard never sampled yet."""
+    usage_path = container.paths.traffic_state_file
+    if not container.fs.exists(usage_path):
+        return None
+    try:
+        loaded: object = json.loads(container.fs.read_text(usage_path))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise StateError("cdn-traffic.json 无法读取或不是合法 JSON") from exc
+    if not isinstance(loaded, Mapping):
+        raise StateError("cdn-traffic.json 必须是 JSON 对象")
+    schema_version = parse_int(loaded, "schema_version", label=_LABEL)
+    if schema_version != TRAFFIC_USAGE_SCHEMA_VERSION:
+        raise StateError(f"cdn-traffic.json schema_version 必须是 {TRAFFIC_USAGE_SCHEMA_VERSION}")
+    period = loaded.get("period")
+    if not isinstance(period, str) or not period:
+        raise StateError("cdn-traffic.json period 缺失")
+    return TrafficUsage(
+        schema_version=schema_version,
+        period=period,
+        used_bytes=parse_int(loaded, "used_bytes", label=_LABEL),
+        last_uplink=parse_int(loaded, "last_uplink", label=_LABEL),
+        last_downlink=parse_int(loaded, "last_downlink", label=_LABEL),
+        blocked=parse_bool(loaded, "blocked", label=_LABEL),
+        enforced=parse_bool(loaded, "enforced", label=_LABEL),
+    )
+
+
+def save_traffic_usage(container: ServiceContainer, usage: TrafficUsage) -> None:
+    """Persist an updated traffic checkpoint inside the active write lock."""
+    document = {
+        "schema_version": usage.schema_version,
+        "period": usage.period,
+        "used_bytes": usage.used_bytes,
+        "last_uplink": usage.last_uplink,
+        "last_downlink": usage.last_downlink,
+        "blocked": usage.blocked,
+        "enforced": usage.enforced,
+    }
+    payload = json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    container.fs.write_atomic(
+        container.paths.traffic_state_file, payload.encode("utf-8"), mode=0o600
+    )
+
+
+def apply_cdn_traffic_state(
+    container: ServiceContainer,
+    state: State,
+    usage: TrafficUsage,
+    *,
+    blocked: bool,
+    verify: bool = False,
+) -> tuple[TrafficUsage, SubscriptionPublishResult]:
+    """Switch the runtime to ``blocked`` in the mandated checkpoint-first order.
+
+    The checkpoint is durable before any runtime change, so a crash mid-switch always
+    leaves a state that ``cdn-traffic-sync`` or ``apply`` can converge from.
+    """
+    checkpoint = replace(usage, blocked=blocked, enforced=False)
+    save_traffic_usage(container, checkpoint)
+    write_userinfo(container, checkpoint, limit_bytes_for(state))
+    container.write_proxy_config(state, blocked=blocked)
+    container.systemd.reload_or_restart(container.proxy_unit(state))
+    published = publish_subscription_transaction(
+        container, state, blocked=blocked, verify=verify
+    )
+    enforced = replace(checkpoint, enforced=True)
+    save_traffic_usage(container, enforced)
+    return enforced, published
+
+
+def write_userinfo(container: ServiceContainer, usage: TrafficUsage, limit_bytes: int) -> None:
+    """Publish the subscription-userinfo header: download-only usage, no uplink."""
+    container.fs.write_atomic(
+        container.userinfo_file(),
+        f"upload=0; download={usage.used_bytes}; total={limit_bytes}; expire=0\n".encode(),
+        mode=0o600,
+    )
+
+
+def sync_cdn_traffic(container: ServiceContainer, state: State) -> TrafficGuardOutcome:
+    """Sample the mangle counters and enforce the CDN traffic ceiling."""
+    if not get_topology(state.protocol).traffic_guard:
+        raise ConfigError(f"{state.protocol.value} 不使用 CDN 流量保护")
+    with container.lock.acquire(container.paths.runtime_write_lock):
+        locked_state = StateStore(container.fs, container.paths).load_state()
+        limit_bytes = limit_bytes_for(locked_state)
+        previous = read_traffic_usage(container)
+        period = container.clock.now_utc().strftime("%Y-%m")
+        try:
+            container.mangle.ensure_rules()
+            counters = container.mangle.read_counters()
+        except ExternalCommandError:
+            # Without counters the guard cannot prove usage is safe: fail closed once.
+            baseline = previous if previous is not None else _period_usage(
+                period, TrafficCounters(uplink_bytes=0, downlink_bytes=0)
+            )
+            if not (baseline.blocked and baseline.enforced):
+                apply_cdn_traffic_state(
+                    container, locked_state, replace(baseline, blocked=True), blocked=True
+                )[0]
+            raise
+        transition: Transition = "none"
+        if previous is None:
+            usage = _period_usage(period, counters)
+        elif previous.period != period:
+            if previous.blocked:
+                transition = "unblocked_new_period"
+            usage = _period_usage(period, counters)
+        else:
+            increment = counters.downlink_bytes - previous.last_downlink
+            if counters.downlink_bytes < previous.last_downlink:
+                # The chain was rebuilt and restarted counting: take the absolute value.
+                increment = counters.downlink_bytes
+            usage = replace(
+                previous,
+                used_bytes=previous.used_bytes + increment,
+                last_uplink=counters.uplink_bytes,
+                last_downlink=counters.downlink_bytes,
+            )
+        if not usage.blocked and usage.used_bytes >= limit_bytes:
+            usage = replace(usage, blocked=True)
+            transition = "blocked"
+        previous_blocked = False if previous is None else previous.blocked
+        previous_pending = previous is not None and not previous.enforced
+        if usage.blocked != previous_blocked or previous_pending:
+            usage = apply_cdn_traffic_state(
+                container, locked_state, usage, blocked=usage.blocked
+            )[0]
+        else:
+            # Nothing to switch: this successful sample completes the current target.
+            usage = replace(usage, enforced=True)
+            write_userinfo(container, usage, limit_bytes)
+            save_traffic_usage(container, usage)
+        return TrafficGuardOutcome(usage=usage, limit_bytes=limit_bytes, transition=transition)
+
+
+def _period_usage(period: str, counters: TrafficCounters) -> TrafficUsage:
+    """A zero-usage checkpoint that restarts counting from the current counters."""
+    return TrafficUsage(
+        schema_version=TRAFFIC_USAGE_SCHEMA_VERSION,
+        period=period,
+        used_bytes=0,
+        last_uplink=counters.uplink_bytes,
+        last_downlink=counters.downlink_bytes,
+        blocked=False,
+        enforced=False,
+    )

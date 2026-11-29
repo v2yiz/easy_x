@@ -1,0 +1,177 @@
+# 前置准备手册
+
+本手册介绍使用 `easy_x` 部署各个模式前，需要在域名注册商、Cloudflare 和 AWS 准备的资源与凭据：**域名注册与 Cloudflare 托管**、**Cloudflare API Token**（全模式）与 **AWS 访问密钥**（仅模式 1）。
+
+## 凭据需求一览
+
+| 部署模式 | Cloudflare API Token 权限要求 | AWS 访问密钥（IAM） |
+| :--- | :--- | :---: |
+| **模式 1 Reality + CloudFront** | Zone Read + DNS Edit | **需要** |
+| **模式 2 Reality + CloudFlare** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | 不需要 |
+
+---
+
+## 1. 域名注册与 Cloudflare 托管
+
+### 1.1 域名注册（Spaceship）
+
+部署代理服务需要一个由你控制的顶级域名（根域名，例如 `example.xyz`），推荐使用 [Spaceship](https://www.spaceship.com/) 注册：
+
+> [!TIP]
+> **核心技巧：6 位数字及以上 `.xyz`（注册首年 + 续费 9 年）**
+> - **必须是 6 位数字及以上纯数字**（例如 `123456.xyz`、`891234.xyz`）。这是 `.xyz` 注册局的专属特惠规则，**字母、英文单词或 5 位及以下数字不享受该优惠**。
+> - **购买策略：注册首年，续费 9 年**。在 Spaceship 搜索未被注册的 6 位及以上纯数字 `.xyz`，加入购物车后选择注册 1 年并续费 9 年（一次性购满 10 年）。
+
+注册完成后，保存好 Spaceship 账号、到期日与恢复邮箱。
+
+![Spaceship 注册账号示例](img/spaceship/spaceship-signup.svg)
+
+![Spaceship 搜索可注册域名示例](img/spaceship/spaceship-domain-search.svg)
+
+### 1.2 在 Cloudflare 添加域名
+
+`easy_x` 依赖 Cloudflare 权威 DNS 自动化管理解析记录及签发证书（免费计划即可满足全模式需求）：
+
+1. 打开 [Cloudflare 注册页](https://dash.cloudflare.com/sign-up)，注册并登录账号。
+2. 进入 [Cloudflare Dashboard](https://dash.cloudflare.com/)，点击 **Add a domain**，输入刚注册的根域名（例如 `example.com`）。
+3. 方案选择 **Free**（免费计划即可）。
+
+![Cloudflare 添加域名示例](img/cloudflare/cloudflare-add-domain.svg)
+
+4. Cloudflare 会自动为该域名分配两条专属权威名称服务器（Nameservers，例如 `ns1.cloudflare.com` 与 `ns2.cloudflare.com`），复制这两条服务器地址。
+
+![Cloudflare 名称服务器示例](img/cloudflare/cloudflare-nameservers.svg)
+
+### 1.3 在域名注册商修改名称服务器（DNS 委派）
+
+1. 回到你的域名注册商控制面板，找到域名的 **DNS / Nameservers** 管理页面。
+2. 将默认的名称服务器修改为自定义，完整填入 Cloudflare 给出的两条名称服务器并保存。
+
+![Spaceship 域名管理器中修改名称服务器示例](img/spaceship/spaceship-nameservers.svg)
+
+3. 等待全球 DNS 传播生效，刷新 Cloudflare 控制台，直到域名状态出现绿色勾选并显示 **Active**（或提示 **Your domain is now protected by Cloudflare**）。必须确认状态变为 Active 后再继续后续步骤。
+
+![Cloudflare 域名托管成功标记](img/cloudflare/cloudflare-domain-protected.svg)
+
+### 1.4 本项目对域名的规划与要求
+
+- **全模式使用同一 Zone 下的一级子域名**：所有模式都使用同一个 Zone 下的子域名（如 `node.example.com`、`cf.example.com`），根域名（apex）本身仅用于托管 Zone，不作为客户端节点域名。
+- **切勿提前在控制台手动添加同名子域名 DNS 记录**：`easy_x` 在创建/更新 DNS 记录时会检查记录归属注释（`easy_x-managed`），若存在非 `easy_x` 管理的同名记录将拒绝静默接管并报错中止。
+- **旧记录冲突清理**：若域名此前留有同名 A、AAAA 或 CNAME 记录，请在安装前先在 Cloudflare 控制台手动清理。
+
+---
+
+## 2. Cloudflare API Token 准备（全模式）
+
+部署时需提供已托管目标域名的 Cloudflare API Token，用于自动化 DNS 解析、证书签发与回源规则配置。
+
+### 2.1 权限明细对照
+
+请遵循最小权限原则，仅授予目标 Zone（`Specific zone`）所需的权限：
+
+| 权限分类与项目 | 适用模式 | 作用说明 |
+| :--- | :--- | :--- |
+| `Zone / Zone / Read` | 全模式 (1-2) | 读取目标 Zone 状态与 ID |
+| `DNS / Zone / Edit` | 全模式 (1-2) | 自动管理 A、CNAME 及 ACM/Certbot DNS 验证记录 |
+| `Zone Settings / Zone / Read` | 模式 2 | 校验 Zone SSL/TLS 是否为 `Full (strict)` |
+| `Transform Rules / Zone / Edit` | 模式 2 | 写入 `X-Easy-X-Origin-Key` 请求头改写规则（`http_request_late_transform`） |
+
+> [!NOTE]
+> - **模式 1** 边缘证书由 AWS ACM 托管，Cloudflare 仅作权威 DNS，**只需 Zone Read 与 DNS Edit**。
+> - **模式 2** 橙云回源仍走公网 `443`：Cloudflare 边缘通过请求头改写规则注入 `X-Easy-X-Origin-Key`，Xray 将非 Reality 握手回落给本机 Caddy 校验，不另开回源端口，也不需要 `WebSockets` 开关。`easy_x` 只读校验 `Full (strict)`，不会自动修改 Zone 级设置。
+> - Token 在安装时通过环境变量 `EASY_X_CF_TOKEN` 或隐藏交互输入，以 `0600` 权限安全保存于 `/etc/easy_x/cloudflare.token`。
+
+### 2.2 控制台创建步骤
+
+1. 登录 [Cloudflare 控制台](https://dash.cloudflare.com/)，进入右上角头像 → **My Profile** → **API Tokens** → **Create Token**。
+2. 选择 **Start with a Zone policy**（或 Create Custom Token）。
+3. **Scope 范围**：`Zone Resources` 选 `Include` → `Specific zone` → 选择本次部署使用的域名 Zone。
+4. **Permissions 权限**：根据上表添加所选模式需要的权限项。
+5. 点击 **Continue to summary** 并创建，妥善保存生成的 Token。
+
+![Cloudflare Token Zone policy 配置示意图](img/cloudflare/cloudflare-api-token-easy-x.svg)
+
+---
+
+## 3. AWS 凭证准备（仅模式 1）
+
+模式 1 使用 AWS CloudFront 分发与 AWS Certificate Manager (ACM) viewer 证书。模式 2 无需 AWS 凭据。
+
+### 3.1 注册与登录 AWS 账号
+
+1. **注册使用根用户邮箱**：打开 [AWS 独立账号注册入口](https://signin.aws.amazon.com/signup?request_type=register) 完成注册（不适用于 AWS 中国区账号）。
+2. **首次登录选 Root user**：打开 [AWS 管理控制台](https://console.aws.amazon.com/)，用根用户邮箱登录（如显示 IAM 登录页，点击 **Sign in using root user email** 切换）。
+
+- **内存安全使用**：AWS 密钥在安装时输入，**仅暂存于当前进程内存，不落盘**（不写入 `state.json`、日志或订阅）；亦可通过环境变量 `EASY_X_AWS_ACCESS_KEY_ID` 与 `EASY_X_AWS_SECRET_ACCESS_KEY` 预先传入。
+- **费用保护**：本机内置 985 GiB 近似流量计量保护，达到阈值自动阻断 CDN 入口（直连、订阅与伪装站不受影响），降低超额扣费风险。
+
+### 3.2 创建 IAM 策略与专用用户
+
+#### 第一步：创建最小权限策略
+
+1. 登录 AWS 控制台后，进入 **IAM** → **Policies（策略）** → **Create policy**。
+2. 切换到 **JSON** 标签页，粘贴以下策略并命名为 `EasyXCloudFrontPolicy`：
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ACMCertificateManagement",
+      "Effect": "Allow",
+      "Action": [
+        "acm:RequestCertificate",
+        "acm:DescribeCertificate",
+        "acm:AddTagsToCertificate",
+        "acm:ListCertificates",
+        "acm:ListTagsForCertificate",
+        "acm:DeleteCertificate"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1"
+        }
+      }
+    },
+    {
+      "Sid": "CallerIdentity",
+      "Effect": "Allow",
+      "Action": ["sts:GetCallerIdentity"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CloudFrontDistributionManagement",
+      "Effect": "Allow",
+      "Action": [
+        "cloudfront:CreateDistribution",
+        "cloudfront:GetDistribution",
+        "cloudfront:GetDistributionConfig",
+        "cloudfront:UpdateDistribution",
+        "cloudfront:ListDistributions",
+        "cloudfront:DeleteDistribution"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+#### 第二步：创建用户并附加策略
+
+1. 在 IAM 中进入 **Users（用户）** → **Create user**，用户名填写 `easy_x-cloudfront-deployer`（**切勿勾选**提供控制台访问权限）。
+2. 选择 **Attach policies directly（直接附加策略）**，搜索并勾选 `EasyXCloudFrontPolicy`，点击 **下一步**，在审核页面确认并创建用户。
+
+   ![AWS IAM 添加权限：选择直接附加策略](img/aws/aws-iam-attach-policy.svg)
+
+#### 第三步：创建并保存访问密钥
+
+1. 在 **IAM → Users（用户）** 打开 `easy_x-cloudfront-deployer`，进入 **Security credentials（安全凭证）** → **Access keys（访问密钥）** → **Create access key（创建访问密钥）**。
+2. 在 **使用案例** 中选 **在 AWS 之外运行的应用程序**，然后点击 **下一步**。
+
+   ![AWS IAM 创建访问密钥：选择在 AWS 之外运行的应用程序](img/aws/aws-iam-create-access-key.svg)
+
+3. **设置描述标签**可填 `easy_x-cloudfront`，点击 **创建访问密钥**。
+4. 在 **检索访问密钥** 页面妥善保存密钥对，部署时提供给安装器：
+   - **Access Key ID** → `EASY_X_AWS_ACCESS_KEY_ID`
+   - **Secret Access Key** → `EASY_X_AWS_SECRET_ACCESS_KEY`（仅创建时可查看，离开页面前保存）
