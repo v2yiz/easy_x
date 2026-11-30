@@ -9,6 +9,35 @@ from easy_x.ports.system import CommandResult, CommandRunner, HttpClient
 
 _TRUNCATED_DETAIL = 200
 
+# IPv6 关闭是产品基线；TCP 调优集与 easy_all 的 debian-init 对齐。
+IPV6_BASELINE_SETTINGS: tuple[str, ...] = (
+    "net.ipv6.conf.all.disable_ipv6 = 1",
+    "net.ipv6.conf.default.disable_ipv6 = 1",
+    "net.ipv6.conf.lo.disable_ipv6 = 1",
+)
+TCP_TUNING_SETTINGS: tuple[str, ...] = (
+    *IPV6_BASELINE_SETTINGS,
+    "net.core.default_qdisc = fq",
+    "net.core.rmem_max = 33554432",
+    "net.core.wmem_max = 33554432",
+    "net.ipv4.tcp_rmem = 4096 131072 33554432",
+    "net.ipv4.tcp_wmem = 4096 16384 33554432",
+    "net.ipv4.tcp_moderate_rcvbuf = 1",
+    "net.ipv4.tcp_mtu_probing = 1",
+    "net.ipv4.tcp_slow_start_after_idle = 0",
+    "net.ipv4.tcp_keepalive_time = 300",
+    "net.ipv4.tcp_keepalive_intvl = 30",
+    "net.ipv4.tcp_keepalive_probes = 5",
+    "net.ipv4.ip_local_port_range = 13000 60999",
+    "net.ipv4.tcp_notsent_lowat = 32768",
+    "net.ipv4.tcp_retries2 = 8",
+    "net.ipv4.tcp_tw_reuse = 1",
+    "net.ipv4.tcp_fin_timeout = 15",
+    "net.core.somaxconn = 65535",
+    "net.core.netdev_max_backlog = 65535",
+)
+BBR_CONGESTION_SETTING = "net.ipv4.tcp_congestion_control = bbr"
+
 
 def run_checked(
     runner: CommandRunner,

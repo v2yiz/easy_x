@@ -57,11 +57,16 @@ def test_require_initialized_follows_ufw_on_an_upper_case_ipv6_value(tmp_path: P
     host = _Host(tmp_path)
     host_init.run_init(host.container, tcp_acceleration="bbr")
     defaults = host.root / "etc" / "default" / "ufw"
-    defaults.write_text('IPV6="NO"\n', encoding="utf-8")
+    policies = (
+        'DEFAULT_INPUT_POLICY="DROP"\n'
+        'DEFAULT_OUTPUT_POLICY="ACCEPT"\n'
+        'DEFAULT_FORWARD_POLICY="DROP"\n'
+    )
+    defaults.write_text(f'{policies}IPV6="NO"\n', encoding="utf-8")
 
     assert host_init.require_initialized(host.container).tcp_acceleration == "bbr"
 
-    defaults.write_text("IPV6=yes\n", encoding="utf-8")
+    defaults.write_text(f"{policies}IPV6=yes\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="IPv6"):
         host_init.require_initialized(host.container)
 
@@ -74,3 +79,13 @@ def test_require_initialized_accepts_a_lower_case_sshd_port_keyword(tmp_path: Pa
     drop_in.write_text("port 22222\n", encoding="utf-8")
 
     assert host_init.require_initialized(host.container).ssh_port == 22222
+
+
+def test_require_initialized_rejects_a_missing_ufw_default_policy(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host_init.run_init(host.container, tcp_acceleration="bbr")
+    defaults = host.root / "etc" / "default" / "ufw"
+    defaults.write_text('IPV6="NO"\n', encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="DEFAULT_INPUT_POLICY"):
+        host_init.require_initialized(host.container)

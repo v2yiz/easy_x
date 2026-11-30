@@ -55,8 +55,8 @@ class UfwFirewallManager:
         payload = json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode("utf-8")
         self._fs.write_atomic(snapshot_path, payload, mode=0o600)
 
-    def _managed_allow_rules(self) -> list[tuple[int, int]]:
-        """The easy_x-managed ALLOW IN rules as ``(ufw rule number, port)`` pairs."""
+    def _managed_rule_ports(self, action: str) -> list[tuple[int, int]]:
+        """The easy_x-managed ``action`` IN rules as ``(ufw rule number, port)`` pairs."""
         status = run_checked(self._runner, ["ufw", "status", "numbered"])
         rules: list[tuple[int, int]] = []
         for line in status.stdout.splitlines():
@@ -79,7 +79,7 @@ class UfwFirewallManager:
             port = int(raw_port) if raw_port.isdigit() else None
             if (
                 comment != self._rule_comment
-                or tokens[action_index] != "ALLOW"
+                or tokens[action_index] != action
                 or tokens[action_index + 1] != "IN"
                 or port is None
                 or not 1 <= port <= 65535
@@ -90,7 +90,19 @@ class UfwFirewallManager:
 
     def managed_allow_ports(self) -> set[int]:
         """Every TCP port that carries an easy_x-managed ALLOW IN rule."""
-        return {port for _, port in self._managed_allow_rules()}
+        return {port for _, port in self._managed_rule_ports("ALLOW")}
+
+    def managed_deny_ports(self) -> set[int]:
+        """Every TCP port that carries an easy_x-managed DENY IN rule."""
+        return {port for _, port in self._managed_rule_ports("DENY")}
+
+    def deny_tcp_port(self, port: int) -> None:
+        """Block one port ahead of every other rule; the old ALLOW stays for rollback."""
+        validate_port(port)
+        run_checked(
+            self._runner,
+            ["ufw", "insert", "1", "deny", f"{port}/tcp", "comment", self._rule_comment],
+        )
 
     def delete_stale_rules(
         self, *, reserved_ports: Collection[int] = (), only_port: int | None = None
@@ -98,7 +110,7 @@ class UfwFirewallManager:
         """Delete every easy_x rule by its ufw rule number, highest number first."""
         numbers = [
             number
-            for number, port in self._managed_allow_rules()
+            for number, port in self._managed_rule_ports("ALLOW")
             if port not in reserved_ports and (only_port is None or port == only_port)
         ]
         for number in sorted(numbers, reverse=True):
@@ -130,6 +142,15 @@ class UfwFirewallManager:
         run_checked(self._runner, argv)
 
     def enable(self) -> None:
+        """Pin the baseline policies, enable the boot unit, then turn UFW on.
+
+        The policies are written explicitly instead of trusting the image's ufw defaults;
+        ``systemctl enable`` only creates the boot symlink, so it can happen here (before
+        the protocol install) without changing runtime behaviour.
+        """
+        for policy in ("deny incoming", "allow outgoing", "deny routed"):
+            run_checked(self._runner, ["ufw", "default", *policy.split()])
+        run_checked(self._runner, ["systemctl", "enable", "ufw"])
         run_checked(self._runner, ["ufw", "--force", "enable"])
 
     def validate_snapshot(self, snapshot_path: Path) -> None:
@@ -157,9 +178,19 @@ class UfwFirewallManager:
         # ufw lowercases every defaults value and strips its quotes (backend.py
         # ``_get_defaults``) and only keeps IPv6 on while the value reads ``yes``
         # (backend.py ``use_ipv6``), so ``IPV6="NO"`` is disabled too.
-        ipv6 = _IPV6_VALUE_RE.search(self._read_defaults())
+        defaults = self._read_defaults()
+        ipv6 = _IPV6_VALUE_RE.search(defaults)
         if ipv6 is not None and ipv6.group(1).strip().strip("\"'").lower() == "yes":
             raise ConfigError("UFW 未禁用 IPv6：/etc/default/ufw 的 IPV6 仍为 yes")
+        expected_policies = {
+            "DEFAULT_INPUT_POLICY": "DROP",
+            "DEFAULT_OUTPUT_POLICY": "ACCEPT",
+            "DEFAULT_FORWARD_POLICY": "DROP",
+        }
+        for key, value in expected_policies.items():
+            match = re.search(rf'^{key}="?([A-Z]+)"?\s*$', defaults, re.MULTILINE)
+            if match is None or match.group(1) != value:
+                raise ConfigError(f"UFW 默认策略不符：{key} 应为 {value}")
         self.validate_snapshot(snapshot_path)
 
     def recover_corrupt_snapshot(self, snapshot_path: Path, original: bytes) -> str:

@@ -255,10 +255,14 @@ def run_init(
             "iptables",
             "iproute2",
             "fail2ban",
+            "vim",
+            "sudo",
+            "systemd-timesyncd",
         ]
         if mode == "skyline":
             packages.append("gnupg")
         container.host_init.install_apt_packages(tuple(packages))
+        container.host_init.configure_timezone_and_time_sync()
         snapshot = paths.ufw_snapshot_file
         if not container.fs.exists(snapshot):
             container.firewall.save_preinstall_snapshot(snapshot)
@@ -305,6 +309,12 @@ def run_init(
             ssh_ports = current_ssh_ports(container)
         for port in ssh_ports:
             container.firewall.allow_tcp_port(port)
+        if any(13000 <= port <= 60999 for port in ssh_ports):
+            warnings.append(
+                "TCP 临时端口范围 13000-60999 包含 SSH 端口：极端情况下该端口可能被出站连接"
+                "占用导致 sshd 绑定失败；需要规避请调整 /etc/sysctl.d/99-easy_x.conf 的 "
+                "net.ipv4.ip_local_port_range"
+            )
         container.host_init.configure_fail2ban(
             ssh_port=effective_port if effective_port is not None else min(ssh_ports)
         )
@@ -372,10 +382,10 @@ def stale_ssh_ports(container: ServiceContainer) -> tuple[int, ...]:
 def retire_stale_ssh_ports(container: ServiceContainer) -> tuple[int, ...]:
     """Close the old sshd ports in UFW, but only once the recorded port is proven safe.
 
-    Retiring is one-way for the operator (the old port stops accepting connections), so it
-    refuses unless sshd really listens on the marker port *and* that port already carries an
-    easy_x ALLOW rule; afterwards the rules are re-read to prove the old ports are gone and
-    the new one survived.
+    The old port keeps its ALLOW rule and gets an easy_x DENY inserted at rule #1 instead,
+    so undoing it is just deleting that DENY. It refuses unless sshd really listens on the
+    marker port *and* that port already carries an easy_x ALLOW rule; afterwards the rules
+    are re-read to prove every old port is denied and the new one is not.
     """
     paths = container.paths
     store = StateStore(container.fs, paths)
@@ -390,11 +400,13 @@ def retire_stale_ssh_ports(container: ServiceContainer) -> tuple[int, ...]:
         if marker.ssh_port not in allowed:
             raise ConfigError(f"新端口 {marker.ssh_port} 没有 UFW 放行规则，拒绝收旧端口")
         stale = tuple(port for port in listening if port != marker.ssh_port)
+        denied = container.firewall.managed_deny_ports()
         for port in stale:
-            container.firewall.delete_stale_rules(only_port=port)
-        remaining = container.firewall.managed_allow_ports()
-        if marker.ssh_port not in remaining or any(port in remaining for port in stale):
+            if port not in denied:
+                container.firewall.deny_tcp_port(port)
+        remaining = container.firewall.managed_deny_ports()
+        if any(port not in remaining for port in stale) or marker.ssh_port in remaining:
             raise ConfigError(
-                "收旧端口后复查失败：UFW 放行状态与预期不符，请手工核对 ufw status"
+                "收旧端口后复查失败：UFW 封禁状态与预期不符，请手工核对 ufw status"
             )
         return stale

@@ -96,11 +96,14 @@ def test_host_init_skips_swap_on_large_or_swapped_hosts(tmp_path: Path) -> None:
 def test_host_init_installs_apt_packages_after_update(tmp_path: Path) -> None:
     runner = _RecordingRunner()
     _host_initializer(tmp_path, runner).install_apt_packages(["ufw", "fail2ban"])
+    lock = ("-o", "DPkg::Lock::Timeout=300")
     assert runner.calls == [
-        ("apt-get", "update"),
-        ("apt-get", "install", "-y", "--no-install-recommends", "ufw", "fail2ban"),
+        ("apt-get", *lock, "update"),
+        ("apt-get", *lock, "-y", "upgrade"),
+        ("apt-get", *lock, "install", "-y", "--no-install-recommends", "ufw", "fail2ban"),
     ]
     assert runner.envs == [
+        {"DEBIAN_FRONTEND": "noninteractive"},
         {"DEBIAN_FRONTEND": "noninteractive"},
         {"DEBIAN_FRONTEND": "noninteractive"},
     ]
@@ -202,7 +205,17 @@ def test_host_init_configures_fail2ban(tmp_path: Path) -> None:
     initializer.configure_fail2ban(ssh_port=22222)
     jail = tmp_path / "fail2ban" / "99-easy_x-sshd.conf"
     assert jail.read_text(encoding="utf-8") == (
-        "[sshd]\nenabled = true\nport = 22222\nbanaction = ufw\n"
+        "[sshd]\n"
+        "enabled = true\n"
+        "port = 22222\n"
+        "backend = systemd\n"
+        "usedns = no\n"
+        "banaction = ufw\n"
+        "bantime = 3h\n"
+        "bantime.increment = true\n"
+        "bantime.maxtime = 1w\n"
+        "findtime = 3m\n"
+        "maxretry = 6\n"
     )
     assert inactive.calls[-1] == ("systemctl", "enable", "--now", "fail2ban")
 

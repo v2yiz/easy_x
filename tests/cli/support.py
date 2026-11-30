@@ -248,6 +248,7 @@ class _Firewall:
     def __init__(self, calls: _Calls) -> None:
         self._calls = calls
         self.allowed: set[int] = set()
+        self.denied: set[int] = set()
         self.fail_delete: BaseException | None = None
 
     def save_preinstall_snapshot(self, snapshot_path: Path) -> None:
@@ -262,6 +263,13 @@ class _Firewall:
 
     def managed_allow_ports(self) -> set[int]:
         return set(self.allowed)
+
+    def managed_deny_ports(self) -> set[int]:
+        return set(self.denied)
+
+    def deny_tcp_port(self, port: int) -> None:
+        self._calls.add(f"firewall.deny:{port}")
+        self.denied.add(port)
 
     def enable(self) -> None:
         self._calls.add("firewall.enable")
@@ -319,6 +327,9 @@ class _HostInit:
 
     def verify_initialized(self, marker: object, *, ssh_ports: Sequence[int]) -> None:
         self._calls.add("host.verify")
+
+    def configure_timezone_and_time_sync(self) -> None:
+        self._calls.add("host.time_sync")
 
     def configure_ssh_port(self, port: int) -> None:
         self._calls.add(f"host.ssh:{port}")

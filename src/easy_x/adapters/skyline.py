@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from easy_x.adapters._common import (
+    TCP_TUNING_SETTINGS,
     download_bytes,
     is_systemd_active,
     run_checked,
@@ -48,17 +49,6 @@ _IPV6_BASELINE: tuple[str, ...] = (
     "net.ipv6.conf.all.disable_ipv6 = 1",
     "net.ipv6.conf.default.disable_ipv6 = 1",
     "net.ipv6.conf.lo.disable_ipv6 = 1",
-)
-_TCP_TUNING: tuple[str, ...] = (
-    *_IPV6_BASELINE,
-    "net.core.default_qdisc = fq",
-    "net.core.rmem_max = 33554432",
-    "net.core.wmem_max = 33554432",
-    "net.ipv4.tcp_rmem = 4096 87380 33554432",
-    "net.ipv4.tcp_wmem = 4096 65536 33554432",
-    "net.ipv4.tcp_notsent_lowat = 32768",
-    "net.ipv4.tcp_retries2 = 8",
-    "net.ipv4.ip_local_port_range = 13000 60999",
 )
 
 
@@ -160,7 +150,7 @@ class SkylineManager:
 
     def apply_tcp_tuning(self) -> None:
         """Write the single easy_x sysctl file with IPv6 off and a conservative TCP profile."""
-        content = "\n".join(_TCP_TUNING) + "\n"
+        content = "\n".join(TCP_TUNING_SETTINGS) + "\n"
         self._fs.write_atomic(
             self._host_root / _SYSCTL_FILE, content.encode("utf-8"), mode=0o644
         )

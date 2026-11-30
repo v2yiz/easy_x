@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from easy_x.adapters._common import TCP_TUNING_SETTINGS
 from easy_x.adapters.core_installer import ArchName, CoreInstallResult, CoreName
 from easy_x.adapters.fs import AtomicFileStore
 from easy_x.adapters.lock import FlockLockProvider
@@ -120,6 +121,7 @@ class _Runner:
         *,
         store: _Store,
         sysctl_file: Path,
+        ufw_defaults: Path,
     ) -> None:
         self.calls: list[tuple[str, ...]] = []
         self.active: set[str] = set()
@@ -132,6 +134,7 @@ class _Runner:
         self.downlink_bytes = 1000
         self.ufw_active = False
         self.ufw_rules: list[int] = []
+        self.ufw_denies: list[int] = []
         # What ``sysctl -n`` reports, kept apart from the drop-in file on disk so a value
         # that never reached the running kernel shows up as drift instead of a copy.
         self.sysctl_runtime: dict[str, str] = {
@@ -145,6 +148,7 @@ class _Runner:
         self.sshd_base_ports: tuple[int, ...] = (_SSHD_DEFAULT_PORT,)
         self._store = store
         self._sysctl_file = sysctl_file
+        self._ufw_defaults = ufw_defaults
         self._unit_dir = unit_dir
         self._xray_config = xray_config
         self._sshd_dropin = sshd_dropin
@@ -210,9 +214,15 @@ class _Runner:
             state = "active" if self.ufw_active else "inactive"
             return CommandResult(0, f"Status: {state}\n", "")
         if args[:3] == ("ufw", "status", "numbered"):
+            # DENY 规则插在第 1 条，按顺序渲染以便按编号删除。
             listing = "".join(
+                f"[{index}] {port}/tcp DENY IN Anywhere  # easy_x-managed\n"
+                for index, port in enumerate(self.ufw_denies, start=1)
+            ) + "".join(
                 f"[{index}] {port}/tcp ALLOW IN Anywhere  # easy_x-managed\n"
-                for index, port in enumerate(self.ufw_rules, start=1)
+                for index, port in enumerate(
+                    self.ufw_rules, start=len(self.ufw_denies) + 1
+                )
             )
             return CommandResult(0, listing, "")
         if args[:3] == ("ufw", "--force", "enable"):
@@ -223,8 +233,33 @@ class _Runner:
             if port not in self.ufw_rules:
                 self.ufw_rules.append(port)
             return CommandResult(0, "", "")
+        if args[1:4] == ("insert", "1", "deny"):
+            port = int(args[4].split("/")[0])
+            if port not in self.ufw_denies:
+                self.ufw_denies.insert(0, port)
+            return CommandResult(0, "", "")
+        if args[:2] == ("ufw", "default"):
+            key = {
+                "incoming": "DEFAULT_INPUT_POLICY",
+                "outgoing": "DEFAULT_OUTPUT_POLICY",
+                "routed": "DEFAULT_FORWARD_POLICY",
+            }[args[3]]
+            value = "DROP" if args[2] == "deny" else "ACCEPT"
+            path = self._ufw_defaults
+            lines = [
+                line
+                for line in self._store.read_text(path).splitlines()
+                if not line.startswith(f"{key}=")
+            ]
+            lines.append(f'{key}="{value}"')
+            self._store.write_atomic(path, ("\n".join(lines) + "\n").encode(), mode=0o644)
+            return CommandResult(0, "", "")
         if args[:3] == ("ufw", "--force", "delete"):
-            self.ufw_rules.pop(int(args[3]) - 1)
+            number = int(args[3])
+            if number <= len(self.ufw_denies):
+                self.ufw_denies.pop(number - 1)
+            else:
+                self.ufw_rules.pop(number - len(self.ufw_denies) - 1)
             return CommandResult(0, "", "")
         if args[0] == "ufw":
             return CommandResult(0, "", "")
@@ -642,6 +677,7 @@ class _Host:
             root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf",
             store=self.store,
             sysctl_file=root / "etc" / "sysctl.d" / "99-easy_x.conf",
+            ufw_defaults=root / "etc" / "default" / "ufw",
         )
         self.http = _Http(self.store, root)
         self.cloudflare = _Cloudflare()
@@ -780,11 +816,7 @@ class _Skyline:
             return
         self._sysctl_file.parent.mkdir(parents=True, exist_ok=True)
         self._sysctl_file.write_text(
-            "net.ipv6.conf.all.disable_ipv6 = 1\n"
-            "net.ipv6.conf.default.disable_ipv6 = 1\n"
-            "net.ipv6.conf.lo.disable_ipv6 = 1\n"
-            "net.core.default_qdisc = fq\n",
-            encoding="utf-8",
+            "\n".join(TCP_TUNING_SETTINGS) + "\n", encoding="utf-8"
         )
         # The real manager applies its drop-in right away; only then do the sysctl
         # runtime values match the file again.

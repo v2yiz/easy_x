@@ -73,7 +73,9 @@ def test_install_every_topology_end_to_end(tmp_path: Path, protocol: ProtocolId)
         assert "OnUnitActiveSec=15s" in guard_timer
         assert "AccuracySec=1s" in guard_timer
 
-    apt_install = [call for call in host.runner.calls if call[:2] == ("apt-get", "install")]
+    apt_install = [
+        call for call in host.runner.calls if call[:1] == ("apt-get",) and "install" in call
+    ]
     assert len(apt_install) == 2
     baseline, application = apt_install
     assert {"curl", "openssl", "ufw", "iptables", "iproute2", "fail2ban"} <= set(baseline)

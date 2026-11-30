@@ -240,7 +240,9 @@ def test_retire_stale_ssh_ports_closes_the_old_port_in_ufw(tmp_path: Path) -> No
     retired = host_init.retire_stale_ssh_ports(host.container)
 
     assert retired == (22,)
-    assert host.runner.ufw_rules == [22222]
+    # 旧端口的 ALLOW 保留，改为在第 1 条插 DENY，便于无损回滚。
+    assert host.runner.ufw_rules == [22, 22222]
+    assert host.runner.ufw_denies == [22]
 
 
 def test_retire_stale_ssh_ports_needs_the_new_port_still_allowed(tmp_path: Path) -> None:
@@ -253,7 +255,7 @@ def test_retire_stale_ssh_ports_needs_the_new_port_still_allowed(tmp_path: Path)
         host_init.retire_stale_ssh_ports(host.container)
 
     assert "没有 UFW 放行规则" in str(excinfo.value)
-    assert host.runner.ufw_rules == [22]
+    assert host.runner.ufw_denies == []
 
 
 def test_retire_stale_ssh_ports_is_a_noop_without_a_migrated_port(tmp_path: Path) -> None:
@@ -262,3 +264,13 @@ def test_retire_stale_ssh_ports_is_a_noop_without_a_migrated_port(tmp_path: Path
 
     assert host_init.retire_stale_ssh_ports(host.container) == ()
     assert host.runner.ufw_rules == [22]
+
+
+def test_init_pins_the_timezone_and_enables_time_sync(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+
+    _init(host, tcp_acceleration="bbr")
+
+    assert ("timedatectl", "set-timezone", "Asia/Shanghai") in host.runner.calls
+    assert ("timedatectl", "set-ntp", "true") in host.runner.calls
+    assert ("systemctl", "enable", "--now", "systemd-timesyncd") in host.runner.calls

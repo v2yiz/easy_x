@@ -252,7 +252,7 @@ def _offer_reboot(container: ServiceContainer, io: PromptIO, *, required: bool) 
     if stale:
         io.write(
             f"即将重启：请用 ssh -p {new_port} 连接；若连不上，用云控制台 VNC 执行 "
-            f"sudo ufw allow {stale[0]}/tcp && sudo systemctl restart ssh 回到旧端口。\n"
+            f"sudo ufw delete deny {stale[0]}/tcp && sudo systemctl restart ssh 回到旧端口。\n"
         )
     else:
         io.write("即将重启：重启后执行 sudo easy_x status 复核部署状态。\n")

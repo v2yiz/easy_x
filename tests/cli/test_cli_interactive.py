@@ -777,11 +777,11 @@ def test_install_offers_to_retire_the_old_port_and_reboot(tmp_path: Path) -> Non
     assert code == 0, err.getvalue() or text
     assert "sshd 仍监听旧端口 22" in text
     assert "已收掉旧端口：22" in text
-    assert "firewall.delete:22" in host.calls.entries
+    assert "firewall.deny:22" in host.calls.entries
     assert "runner:systemctl reboot" in host.calls.entries
     # 重启前必须给出新端口与逃生命令。
     assert "ssh -p 22222" in text
-    assert "sudo ufw allow 22/tcp" in text
+    assert "sudo ufw delete deny 22/tcp" in text
 
 
 def test_install_keeps_the_old_port_when_the_operator_declines(tmp_path: Path) -> None:
@@ -802,7 +802,7 @@ def test_install_keeps_the_old_port_when_the_operator_declines(tmp_path: Path) -
     )
 
     assert code == 0, err.getvalue() or out.getvalue()
-    assert "firewall.delete:22" not in host.calls.entries
+    assert "firewall.deny:22" not in host.calls.entries
     assert "runner:systemctl reboot" not in host.calls.entries
 
 
@@ -826,7 +826,7 @@ def test_install_cancels_retiring_when_reboot_is_not_typed(tmp_path: Path) -> No
     text = out.getvalue() + "".join(io.written)
     assert code == 0, err.getvalue() or text
     assert "已取消：没有收掉旧端口" in text
-    assert "firewall.delete:22" not in host.calls.entries
+    assert "firewall.deny:22" not in host.calls.entries
     assert "runner:systemctl reboot" not in host.calls.entries
 
 
@@ -851,4 +851,4 @@ def test_install_always_offers_the_closing_reboot(tmp_path: Path) -> None:
     # 安装完成后重启是必做项，与是否待激活内核无关。
     assert "安装完成后需要重启一次" in text
     assert "runner:systemctl reboot" in host.calls.entries
-    assert not any(entry.startswith("firewall.delete") for entry in host.calls.entries)
+    assert not any(entry.startswith("firewall.deny") for entry in host.calls.entries)

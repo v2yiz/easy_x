@@ -6,6 +6,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from easy_x.adapters._common import (
+    BBR_CONGESTION_SETTING,
+    TCP_TUNING_SETTINGS,
     is_systemd_active,
     run_checked,
     validate_port,
@@ -24,7 +26,10 @@ _SSH_SOCKET_UNIT = "ssh.socket"
 _LISTEN_POLL_ATTEMPTS = 15
 _LISTEN_POLL_SECONDS = 0.2
 _FAIL2BAN_UNIT = "fail2ban"
-_BBR_SETTINGS = ("net.core.default_qdisc = fq", "net.ipv4.tcp_congestion_control = bbr")
+_TIMESYNC_UNIT = "systemd-timesyncd"
+_TIMEZONE = "Asia/Shanghai"
+# 后台 unattended-upgrades 等进程持有 dpkg 锁时，apt 默认会直接失败。
+_APT_LOCK_WAIT = "DPkg::Lock::Timeout=300"
 _IPV6_SETTINGS = (
     "net.ipv6.conf.all.disable_ipv6 = 1",
     "net.ipv6.conf.default.disable_ipv6 = 1",
@@ -103,19 +108,30 @@ class HostInitializer:
         if not packages:
             return
         env = {"DEBIAN_FRONTEND": "noninteractive"}
-        run_checked(self._runner, ["apt-get", "update"], env=env, timeout=600.0)
+        lock = ["-o", _APT_LOCK_WAIT]
+        run_checked(self._runner, ["apt-get", *lock, "update"], env=env, timeout=600.0)
+        run_checked(self._runner, ["apt-get", *lock, "-y", "upgrade"], env=env, timeout=1800.0)
         run_checked(
             self._runner,
-            ["apt-get", "install", "-y", "--no-install-recommends", *packages],
+            ["apt-get", *lock, "install", "-y", "--no-install-recommends", *packages],
             env=env,
             timeout=600.0,
         )
 
     def configure_ipv4_and_bbr(self, *, enable_bbr: bool = True) -> None:
-        settings = [*_IPV6_SETTINGS, *_BBR_SETTINGS] if enable_bbr else list(_IPV6_SETTINGS)
+        settings = list(TCP_TUNING_SETTINGS)
+        if enable_bbr:
+            settings.append(BBR_CONGESTION_SETTING)
         content = "\n".join(settings) + "\n"
         self._fs.write_atomic(self._sysctl_file, content.encode("utf-8"), mode=0o644)
         run_checked(self._runner, ["sysctl", "--system"])
+
+    def configure_timezone_and_time_sync(self) -> None:
+        """Pin the timezone and enable NTP; Reality rejects skewed clocks beyond 2 minutes."""
+        run_checked(self._runner, ["timedatectl", "set-timezone", _TIMEZONE])
+        # NTP 在少数精简镜像上不可用，不是致命项；时区与单元启用失败才中止。
+        self._runner.run(["timedatectl", "set-ntp", "true"])
+        run_checked(self._runner, ["systemctl", "enable", "--now", _TIMESYNC_UNIT])
 
     def verify_initialized(self, marker: HostInitMarker, *, ssh_ports: tuple[int, ...]) -> None:
         """Raise the first missing host invariant the initialization marker promises."""
@@ -132,12 +148,11 @@ class HostInitializer:
             self._fs.read_text(self._sysctl_file) if self._fs.exists(self._sysctl_file) else ""
         )
         expected = {
-            "net.ipv6.conf.all.disable_ipv6": "1",
-            "net.ipv6.conf.default.disable_ipv6": "1",
-            "net.ipv6.conf.lo.disable_ipv6": "1",
+            name: value
+            for name, value in (
+                line.split(" = ", 1) for line in TCP_TUNING_SETTINGS
+            )
         }
-        if marker.tcp_acceleration in {"skyline", "bbr"}:
-            expected["net.core.default_qdisc"] = "fq"
         if marker.tcp_acceleration == "bbr":
             expected["net.ipv4.tcp_congestion_control"] = "bbr"
         for name, value in expected.items():
@@ -163,17 +178,29 @@ class HostInitializer:
         if missing_drop_in:
             raise ConfigError(
                 f"服务器初始化校验失败：SSH drop-in 缺失或未包含 Port {marker.ssh_port}；"
-                f"请执行 sudo easy_x init --force --ssh-port {marker.ssh_port} 重放"
+                f"请执行 sudo easy_x init --force 重放"
             )
         jail = (
             self._fs.read_text(self._fail2ban_jail_file)
             if self._fs.exists(self._fail2ban_jail_file)
             else ""
         )
-        jail_ports = {int(entry) for entry in _JAIL_PORT_RE.findall(jail)}
-        if not all(
-            setting in jail for setting in ("[sshd]", "enabled = true", "banaction = ufw")
-        ) or jail_ports != {port}:
+        jail_settings = {
+            key.strip(): value.strip()
+            for key, _, value in (line.partition("=") for line in jail.splitlines())
+            if key.strip() and not key.strip().startswith("[")
+        }
+        expected_jail = {
+            "enabled": "true",
+            "port": str(port),
+            "backend": "systemd",
+            "usedns": "no",
+            "banaction": "ufw",
+            "bantime": "3h",
+            "findtime": "3m",
+            "maxretry": "6",
+        }
+        if not all(jail_settings.get(key) == value for key, value in expected_jail.items()):
             raise ConfigError("Fail2ban jail 缺失或配置不符")
         enabled = self._runner.run(["systemctl", "is-enabled", "--quiet", _FAIL2BAN_UNIT])
         if not is_systemd_active(self._runner, _FAIL2BAN_UNIT) or enabled.returncode != 0:
@@ -249,7 +276,20 @@ class HostInitializer:
 
     def configure_fail2ban(self, *, ssh_port: int) -> None:
         validate_port(ssh_port)
-        content = f"[sshd]\nenabled = true\nport = {ssh_port}\nbanaction = ufw\n"
+        content = (
+            "[sshd]\n"
+            "enabled = true\n"
+            f"port = {ssh_port}\n"
+            # 没有 rsyslog 的镜像没有 /var/log/auth.log，不指定 backend 会静默失效。
+            "backend = systemd\n"
+            "usedns = no\n"
+            "banaction = ufw\n"
+            "bantime = 3h\n"
+            "bantime.increment = true\n"
+            "bantime.maxtime = 1w\n"
+            "findtime = 3m\n"
+            "maxretry = 6\n"
+        )
         self._fs.write_atomic(self._fail2ban_jail_file, content.encode("utf-8"), mode=0o644)
         if is_systemd_active(self._runner, _FAIL2BAN_UNIT):
             run_checked(self._runner, ["systemctl", "reload-or-restart", _FAIL2BAN_UNIT])
