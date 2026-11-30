@@ -11,6 +11,10 @@ dependencies = []
 [project.scripts]
 easy_x = "easy_x.cli.app:main"
 
+# 仅开发环境使用；uv sync 默认安装，uv sync --no-dev 与服务器 bootstrap.sh 均不装。
+[dependency-groups]
+dev = ["pytest", "ruff", "mypy"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
