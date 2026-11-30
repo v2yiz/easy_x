@@ -444,7 +444,7 @@ class _Cloudflare:
                 content="192.0.2.9",
                 proxied=proxied,
                 ttl=ttl,
-                comment="easy_all-managed",
+                comment="third-party-managed",
             )
             if confirm_takeover is None or not confirm_takeover(owned_elsewhere, content):
                 raise CloudApiError(f"cloudflare record {name} 不属于 easy_x，拒绝覆盖")
