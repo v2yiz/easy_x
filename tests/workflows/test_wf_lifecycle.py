@@ -1,0 +1,362 @@
+"""Tests split from test_workflows_e2e.py."""
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from easy_x.domain.constants import (
+    CERTBOT_LINEAGE_DIRECT,
+    PORT_LOCAL_CDN_BACKEND,
+)
+from easy_x.domain.errors import (
+    ConfigError,
+    ExternalCommandError,
+    VerificationError,
+)
+from easy_x.domain.topology import ProtocolId
+from easy_x.workflows import (
+    lifecycle,
+    traffic_guard,
+)
+from easy_x.workflows.container import ServiceContainer
+from tests.workflows.support import (
+    _ALICE_TOKEN,
+    _BOB_TOKEN,
+    _caddy_is_blocked,
+    _external_node_document,
+    _Host,
+    _install,
+    _Skyline,
+    _subscription_products,
+    _xray_tags,
+)
+
+
+def test_apply_local_never_calls_the_cloud(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFLARE)
+    host.cloudflare.calls.clear()
+    host.cloudfront.calls.clear()
+    host.certbot.calls.clear()
+    host.http.calls.clear()
+    published = lifecycle.apply_local(host.container)
+    assert published.written_files
+    assert host.cloudflare.calls == []
+    assert host.cloudfront.calls == []
+    assert [call for call in host.certbot.calls if call.startswith(("issue:", "delete:"))] == []
+    assert host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service") == 1
+
+
+def test_edit_subscription_publishes_then_persists(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFLARE)
+    lifecycle.edit_subscription(
+        host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
+    )
+    state = host.state_store.load_state()
+    assert set(state.subscription_config.allowed_tokens) == {"bob"}
+    caddyfile = host.paths.caddy_config.read_text(encoding="utf-8")
+    assert f"'{_BOB_TOKEN}'" in caddyfile
+
+
+def test_edit_subscription_rolls_back_when_caddy_reload_fails(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFLARE)
+    before_caddy = host.paths.caddy_config.read_bytes()
+    before_state = host.paths.state_file.read_bytes()
+    host.runner.fail_matches.append("reload-or-restart easy_x-caddy.service")
+    with pytest.raises(ExternalCommandError):
+        lifecycle.edit_subscription(
+            host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
+        )
+    assert host.paths.caddy_config.read_bytes() == before_caddy
+    assert host.paths.state_file.read_bytes() == before_state
+
+
+def test_edit_subscription_keeps_a_steady_traffic_block(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    lifecycle.apply_local(host.container, blocked=True)
+    steady = traffic_guard.read_traffic_usage(host.container)
+    assert steady is not None and steady.blocked and steady.enforced
+    assert PORT_LOCAL_CDN_BACKEND not in host.runner.listen_ports
+    assert _caddy_is_blocked(host)
+    reloads_before = host.runner.count(
+        "systemctl", "reload-or-restart", "easy_x-xray.service"
+    )
+
+    result = lifecycle.edit_subscription(
+        host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
+    )
+
+    assert result.written_files == tuple(_subscription_products(host))
+    assert _caddy_is_blocked(host)
+    assert f"'{_BOB_TOKEN}'" in host.paths.caddy_config.read_text(encoding="utf-8")
+    assert _xray_tags(host) == ["vless-reality-in"]
+    assert set(host.state_store.load_state().subscription_config.allowed_tokens) == {"bob"}
+    usage = traffic_guard.read_traffic_usage(host.container)
+    assert usage is not None and usage.blocked and usage.enforced
+    assert (
+        host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service")
+        == reloads_before
+    )
+
+
+def test_edit_subscription_completes_a_pending_unblock(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    lifecycle.apply_local(host.container, blocked=True)
+    host.runner.fail_matches.append("reload-or-restart easy_x-xray.service")
+    with pytest.raises(ExternalCommandError):
+        lifecycle.apply_local(host.container, unblock=True)
+    pending = traffic_guard.read_traffic_usage(host.container)
+    assert pending is not None and not pending.blocked and not pending.enforced
+    assert PORT_LOCAL_CDN_BACKEND not in host.runner.listen_ports
+    assert _caddy_is_blocked(host)
+    host.runner.fail_matches.clear()
+
+    result = lifecycle.edit_subscription(
+        host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
+    )
+
+    assert result.written_files == tuple(_subscription_products(host))
+    assert _xray_tags(host) == ["vless-reality-in", "vless-cdn-in"]
+    assert PORT_LOCAL_CDN_BACKEND in host.runner.listen_ports
+    assert not _caddy_is_blocked(host)
+    assert "reverse_proxy 127.0.0.1:10086" in host.paths.caddy_config.read_text(
+        encoding="utf-8"
+    )
+    settled = traffic_guard.read_traffic_usage(host.container)
+    assert settled is not None and not settled.blocked and settled.enforced
+    assert set(host.state_store.load_state().subscription_config.allowed_tokens) == {"bob"}
+
+
+def test_edit_subscription_does_not_persist_a_pending_failure(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    lifecycle.apply_local(host.container, blocked=True)
+    host.runner.fail_matches.append("reload-or-restart easy_x-xray.service")
+    with pytest.raises(ExternalCommandError):
+        lifecycle.apply_local(host.container, unblock=True)
+    host.runner.fail_matches.clear()
+    state_before = host.paths.state_file.read_bytes()
+    host.runner.fail_matches.append("reload-or-restart easy_x-xray.service")
+
+    with pytest.raises(ExternalCommandError):
+        lifecycle.edit_subscription(
+            host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
+        )
+
+    assert host.paths.state_file.read_bytes() == state_before
+    still_pending = traffic_guard.read_traffic_usage(host.container)
+    assert still_pending is not None
+    assert not still_pending.blocked and not still_pending.enforced
+
+    host.runner.fail_matches.clear()
+    lifecycle.edit_subscription(
+        host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
+    )
+    assert set(host.state_store.load_state().subscription_config.allowed_tokens) == {"bob"}
+    recovered = traffic_guard.read_traffic_usage(host.container)
+    assert recovered is not None and not recovered.blocked and recovered.enforced
+
+
+def test_edit_subscription_state_write_failure_requires_a_retry(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    state_before = host.paths.state_file.read_bytes()
+    host.store.failed_writes.add(host.paths.state_file)
+
+    with pytest.raises(OSError):
+        lifecycle.edit_subscription(
+            host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
+        )
+
+    # The publish already ran; only the state document is still the old snapshot.
+    assert host.paths.state_file.read_bytes() == state_before
+    assert f"'{_BOB_TOKEN}'" in host.paths.caddy_config.read_text(encoding="utf-8")
+
+    host.store.failed_writes.clear()
+    lifecycle.edit_subscription(
+        host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
+    )
+
+    assert set(host.state_store.load_state().subscription_config.allowed_tokens) == {"bob"}
+
+
+def test_edit_subscription_rolls_back_a_pending_publish_when_caddy_reload_fails(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    lifecycle.apply_local(host.container, blocked=True)
+    host.runner.fail_matches.append("reload-or-restart easy_x-xray.service")
+    with pytest.raises(ExternalCommandError):
+        lifecycle.apply_local(host.container, unblock=True)
+    host.runner.fail_matches.clear()
+    state_before = host.paths.state_file.read_bytes()
+    products_before = {
+        name: (host.paths.subscription_dir / name).read_bytes()
+        for name in _subscription_products(host)
+    }
+    host.runner.fail_matches.append("reload-or-restart easy_x-caddy.service")
+
+    with pytest.raises(ExternalCommandError):
+        lifecycle.edit_subscription(host.container, _external_node_document())
+
+    assert host.paths.state_file.read_bytes() == state_before
+    assert _caddy_is_blocked(host)
+    assert {
+        name: (host.paths.subscription_dir / name).read_bytes()
+        for name in _subscription_products(host)
+    } == products_before
+    still_pending = traffic_guard.read_traffic_usage(host.container)
+    assert still_pending is not None
+    assert not still_pending.blocked and not still_pending.enforced
+
+    host.runner.fail_matches.clear()
+    lifecycle.edit_subscription(host.container, _external_node_document())
+
+    assert set(host.state_store.load_state().subscription_config.allowed_tokens) == {"bob"}
+    published = {
+        name: (host.paths.subscription_dir / name).read_bytes()
+        for name in _subscription_products(host)
+    }
+    assert published != products_before
+    recovered = traffic_guard.read_traffic_usage(host.container)
+    assert recovered is not None and not recovered.blocked and recovered.enforced
+    assert not _caddy_is_blocked(host)
+
+
+def test_apply_local_rebuilds_the_persisted_state_after_a_failed_state_write(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.store.failed_writes.add(host.paths.state_file)
+    with pytest.raises(OSError):
+        lifecycle.edit_subscription(
+            host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
+        )
+    assert f"'{_BOB_TOKEN}'" in host.paths.caddy_config.read_text(encoding="utf-8")
+    host.store.failed_writes.clear()
+
+    lifecycle.apply_local(host.container)
+
+    caddyfile = host.paths.caddy_config.read_text(encoding="utf-8")
+    assert f"'{_ALICE_TOKEN}'" in caddyfile
+    assert f"'{_BOB_TOKEN}'" not in caddyfile
+
+
+def test_edit_subscription_ignores_a_stray_checkpoint_in_mode_two(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFLARE)
+    host.paths.traffic_state_file.write_text(
+        '{"schema_version":1,"period":"2026-05","used_bytes":10,'
+        '"last_uplink":0,"last_downlink":0,"blocked":true,"enforced":false}\n',
+        encoding="utf-8",
+    )
+    before = host.paths.traffic_state_file.read_bytes()
+
+    result = lifecycle.edit_subscription(
+        host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
+    )
+
+    assert result.written_files == tuple(_subscription_products(host))
+    assert host.paths.traffic_state_file.read_bytes() == before
+    assert not _caddy_is_blocked(host)
+    assert set(host.state_store.load_state().subscription_config.allowed_tokens) == {"bob"}
+
+
+def test_renew_certificates_renews_the_single_mode_one_lineage_and_reloads_caddy(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.certbot.calls.clear()
+    host.runner.calls.clear()
+    renewed = lifecycle.renew_certificates(host.container)
+    assert renewed == (CERTBOT_LINEAGE_DIRECT,)
+    assert host.certbot.calls == [f"issue:{CERTBOT_LINEAGE_DIRECT}"]
+    assert host.runner.count("systemctl", "reload-or-restart", "easy_x-caddy.service") == 1
+
+
+def test_apply_cloud_converges_dns_and_edge_rules(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    result = _install(host, ProtocolId.REALITY_CLOUDFLARE)
+    host.cloudflare.calls.clear()
+    state = lifecycle.apply_cloud(host.container)
+    assert "upsert:node.example.com" in host.cloudflare.calls
+    assert "transform_rule:node.example.com" in host.cloudflare.calls
+    assert state.cloudflare_transform_ruleset_id == "ruleset-transform"
+    assert host.state_store.load_state().cloudflare_transform_rule_id == "rule-transform"
+    assert result.state.cloudflare_transform_ruleset_id == "ruleset-transform"
+
+
+def test_update_cores_reinstalls_and_restarts_services(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.cores.calls.clear()
+    host.runner.calls.clear()
+    versions = lifecycle.update_cores(host.container)
+    assert host.cores.calls == ["caddy", "xray"]
+    assert len(versions) == 2
+    assert host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service") == 1
+    assert host.runner.count("systemctl", "reload-or-restart", "easy_x-caddy.service") == 1
+
+
+def test_apply_local_backfills_the_probe_log_unit(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    unit = host.paths.systemd_dir / "easy_x-probe-log.service"
+    unit.unlink()
+    lifecycle.apply_local(host.container)
+    assert unit.exists()
+
+
+def test_apply_local_calls_skyline_ensure_applied_and_drops_the_setup_unit(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    host.container = replace(
+        host.container,
+        skyline=_Skyline(  # type: ignore[arg-type]
+            "pending_reboot", host.root / "etc" / "sysctl.d" / "99-easy_x.conf", host.runner
+        ),
+    )
+    _install(host, ProtocolId.REALITY_CLOUDFRONT, tcp_acceleration="skyline")
+    unit = host.paths.systemd_dir / "easy_x-skyline-setup.service"
+    assert unit.exists()
+
+    skyline = _Skyline("active")
+    host.container = replace(host.container, skyline=skyline)  # type: ignore[arg-type]
+    lifecycle.apply_local(host.container)
+    assert skyline.applied is True
+    assert not unit.exists()
+
+
+def test_production_container_resolves_the_packaged_templates() -> None:
+    """模板随包发布：production() 的默认目录必须真实存在（不依赖安装目录下的 templates）。"""
+    container = ServiceContainer.production()
+    assert (container.templates_dir / "mihomo.yaml").is_file()
+
+
+def test_apply_local_fails_acceptance_when_the_certificate_lineage_is_gone(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.certbot.lineages.clear()
+
+    with pytest.raises(VerificationError, match="origin_tls_fingerprint"):
+        lifecycle.apply_local(host.container)
+
+
+def test_apply_cloud_reports_an_unreadable_cf_token_file(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    (host.paths.etc_dir / "cloudflare.token").write_bytes(b"\xff\xfe\x00")
+
+    with pytest.raises(ConfigError, match="Token 文件无法读取"):
+        lifecycle.apply_cloud(host.container)

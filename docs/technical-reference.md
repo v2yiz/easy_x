@@ -42,6 +42,7 @@
   - `State.to_json_dict(include_secrets=False)` 用于 `easy_x status` 输出，脱敏所有 `SecretStr` 密钥、`allowedTokens`、`vless_uuid` / `vless_path` 以及外部聚合节点的 `uuid` / `path`；
   - `install-identity.json` 严格不含 `reality_private_key` 等运行密钥；
   - 所有命令行均禁止通过参数传入密钥：Cloudflare API Token 与 AWS Secret Access Key 仅接受环境变量或隐藏交互输入（`getpass`）；订阅访问密码（Owner Token）在 `easy_x install` 中为明文交互输入（便于粘贴多用户 JSON，支持多行粘贴并在粘贴完整后自动识别），会留在终端回滚缓冲里，非交互场景推荐用环境变量注入；
+  - `easy_x install` 成功后会把与 `easy_x show` 相同的订阅链接（含订阅访问密码）与节点 URI 写到 stdout / `--json` 结果，这是刻意保留的凭据出示入口；安装进度日志与 `status` 输出仍全程脱敏，不打印任何密钥；
   - 订阅访问密码支持单个 8-128 位 Token 或 `{"user": "token"}` 多用户 JSON：`EASY_X_OWNER_TOKEN` 接受两种形式，`EASY_X_ALLOWED_TOKENS` 只接受 JSON 对象，两者同时设置会直接报错；两项只在 `install` 阶段读取，安装后增删改用户 Token 走 `easy_x edit-sub`。`state.json` 的 `owner_token` 从该表派生（单 Token 时即该 Token，多用户时取字典序最小用户名的 Token），仅作 schema 兼容字段，没有特权语义。
 - **核心下载与校验**：Caddy 固定 `2.11.9` 与内置 SHA-512；Xray Core 取官方 `latest` Release，解压前用随同 Release 发布的 `.dgst` 校验 SHA-256，写入后执行 `xray version` 自检。摘要与二进制同源（GitHub Release），因此该链路只提供传输完整性与版本自检，**不构成对上游发布链被攻破的防护**。
 - **云资源归属守卫**：Cloudflare DNS 更新与删除以记录注释前缀（`easy_x`）为唯一归属凭证，删除时还要求记录名落在本次卸载/清理的作用域内；CloudFront 分发要求 `Comment` 精确等于 `easy_x-managed`；ACM 证书要求 `easy_x-managed=true` 标签才会被复用与删除（用户自备的同域名证书只会在新签发时并存，不会被冒领或删除）。非同归属的同名记录默认拒绝覆盖；`install` / `apply-cloud` 碰到这类记录时会在该记录处停下逐条询问（列出类型、名字、当前内容与注释），确认后才接管；接管的那次 PATCH 会同时写入 `easy_x-managed` 注释，使后续运行按自有记录幂等收敛，不再询问。非交互（无终端）环境一律拒绝，需先在 Cloudflare 控制台删除该记录或修改其注释。

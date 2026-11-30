@@ -1,0 +1,556 @@
+"""Tests split from orig_cli.py."""
+
+import json
+from io import StringIO
+from pathlib import Path
+
+import pytest
+
+from easy_x.cli.app import main
+from easy_x.domain.constants import (
+    INSTALL_PROGRESS_SCHEMA_VERSION,
+    PORT_LOCAL_CDN_BACKEND,
+)
+from easy_x.domain.errors import ExternalCommandError
+from easy_x.domain.models import (
+    InstallProgress,
+    SecretStr,
+)
+from easy_x.domain.topology import ProtocolId
+from easy_x.ports.cloud import (
+    AcmCertificateSummary,
+    DnsRecord,
+)
+from tests.cli.support import (
+    _ALICE_TOKEN,
+    _AWS_KEY,
+    _AWS_SECRET,
+    _CF_TOKEN,
+    _ORIGIN_SECRET,
+    _OWNER_TOKEN,
+    _REALITY_PRIVATE_KEY,
+    _TEMPLATES,
+    _VLESS_UUID,
+    _checkpoint,
+    _FakeIO,
+    _Host,
+    _init_host,
+    _install_argv,
+    _install_env,
+    _mode1_state,
+    _mode2_state,
+    _progress,
+    _run,
+    _run_capturing_prompts,
+    _seed_camouflage,
+    _subscription_document,
+    _xray_tags,
+)
+
+
+def test_status_ignores_a_stray_traffic_checkpoint_on_mode_two(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    host.paths.traffic_state_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.traffic_state_file.write_text("{not json", encoding="utf-8")
+    code, out, err = _run(["status", "--json"], host=host)
+    assert code == 0, err
+    assert json.loads(out)["traffic_usage"] is None
+
+
+def test_status_json_masks_every_persisted_secret(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    host.state_store.save_cf_token(SecretStr(_CF_TOKEN))
+    code, out, err = _run(["status", "--json"], host=host)
+    assert code == 0, err
+    for secret in (
+        _CF_TOKEN,
+        _OWNER_TOKEN,
+        _ALICE_TOKEN,
+        _REALITY_PRIVATE_KEY,
+        _ORIGIN_SECRET,
+        _VLESS_UUID,
+    ):
+        assert secret not in out
+    payload = json.loads(out)
+    masked = payload["state"]
+    assert masked["owner_token"] == "***"
+    assert masked["reality_private_key"] == "***"
+    assert masked["origin_header_secret"] == "***"
+    assert masked["vless_uuid"] == "***"
+    assert masked["vless_path"] == "***"
+    assert masked["subscription_config"]["allowedTokens"] == {
+        "alice": "***",
+        "owner": "***",
+    }
+    assert masked["subscription_config"]["nodes"][0]["name"] == "extra"
+    assert {node["uuid"] for node in masked["subscription_config"]["nodes"]} == {"***"}
+
+
+def test_show_outputs_usable_subscription_urls_directly(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    code, out, err = _run(["show", "--json"], host=host)
+    assert code == 0, err
+    urls = json.loads(out)["subscription_urls"]
+    assert set(urls) == {"alice", "owner"}
+    assert _ALICE_TOKEN in urls["alice"]
+    assert not any(url.endswith("?token=***") for url in urls.values())
+
+
+def test_show_alias_subscription_dispatches(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    code, out, err = _run(["subscription", "--json"], host=host)
+    assert code == 0, err
+    assert json.loads(out)["protocol"] == "reality-cloudfront"
+
+
+def test_apply_cloud_asks_before_taking_over_a_foreign_dns_record(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    host.cloudflare.foreign = {"node.example.com"}
+    io = _FakeIO(tty=True, env={"EASY_X_CF_TOKEN": _CF_TOKEN}, lines=["y"])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["apply-cloud", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert any(
+        "node.example.com" in message and "接管并覆盖为 203.0.113.10" in message
+        for message in io.written
+    )
+
+
+def test_apply_cloud_non_interactive_never_asks_about_takeover(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    host.cloudflare.foreign = {"node.example.com"}
+    # tty=True 且无脚本化答案：任何提示都会抛 AssertionError，故退出码 6 即证明未提问。
+    code, out, err = _run(
+        ["apply-cloud", "--non-interactive", "--json"],
+        host=host,
+        tty=True,
+        env={"EASY_X_CF_TOKEN": _CF_TOKEN},
+    )
+    assert code == 6, err or out
+    assert "不属于 easy_x" in json.loads(out)["error"]
+
+
+def test_apply_publishes_local_products(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    _seed_camouflage(host)
+    code, out, err = _run(["apply", "--json"], host=host)
+    assert code == 0, err
+    assert "base64.txt" in json.loads(out)["written_files"]
+
+
+def test_apply_cloud_converges_the_zone(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    code, out, err = _run(
+        ["apply-cloud", "--non-interactive", "--json"],
+        host=host,
+        env={"EASY_X_CF_TOKEN": _CF_TOKEN},
+    )
+    assert code == 0, err
+    assert json.loads(out)["cloudflare_zone_id"] == "zone-1"
+
+
+def test_edit_sub_publishes_an_external_node(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    _seed_camouflage(host)
+    config = tmp_path / "subscription.json"
+    config.write_text(_subscription_document("external-node"), encoding="utf-8")
+    code, out, err = _run(["edit-sub", "--config-file", str(config), "--json"], host=host)
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["external_nodes"] == ["external-node"]
+    assert payload["allowed_tokens"] == ["alice"]
+
+
+def test_edit_sub_rejects_a_local_node_name_collision(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    config = tmp_path / "subscription.json"
+    config.write_text(_subscription_document("edge"), encoding="utf-8")
+    code, _, err = _run(["edit-sub", "--config-file", str(config)], host=host)
+    assert code == 2
+    assert "local node" in err
+
+
+def test_edit_sub_accepts_the_shipped_aggregation_template(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    _seed_camouflage(host)
+    code, out, err = _run(
+        ["edit-sub", "--config-file", str(_TEMPLATES / "aggregation.example.json"), "--json"],
+        host=host,
+    )
+    assert code == 0, err
+    assert json.loads(out)["external_nodes"] == ["另一台 Reality 节点", "另一台 XHTTP 节点"]
+
+
+def test_renew_cert_renews_the_single_mode_one_lineage(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    code, out, err = _run(["renew-cert", "--json"], host=host, env={"EASY_X_CF_TOKEN": _CF_TOKEN})
+    assert code == 0, err
+    assert json.loads(out)["lineages"] == ["easy_x"]
+    assert "certbot.issue:easy_x" in host.calls.entries
+
+
+def test_renew_cert_renews_both_mode_two_lineages_in_order(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    host.calls.entries.clear()
+
+    code, out, err = _run(["renew-cert", "--json"], host=host, env={"EASY_X_CF_TOKEN": _CF_TOKEN})
+
+    assert code == 0, err
+    assert json.loads(out)["lineages"] == ["easy_x", "easy_x-cdn"]
+    issued = [entry for entry in host.calls.entries if entry.startswith("certbot.issue:")]
+    assert issued == ["certbot.issue:easy_x", "certbot.issue:easy_x-cdn"]
+    assert host.certbot.domains == {
+        "easy_x": ("direct.example.com",),
+        "easy_x-cdn": ("node.example.com",),
+    }
+    issue_positions = [
+        index
+        for index, entry in enumerate(host.calls.entries)
+        if entry.startswith("certbot.issue:")
+    ]
+    reload_positions = [
+        index
+        for index, entry in enumerate(host.calls.entries)
+        if entry == "systemd.reload:easy_x-caddy.service"
+    ]
+    assert len(reload_positions) == 1
+    assert reload_positions[0] > max(issue_positions)
+
+
+def test_apply_blocked_and_unblock_round_trip(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    _seed_camouflage(host)
+    host.calls.entries.clear()
+
+    blocked_code, blocked_out, blocked_err = _run(["apply", "--blocked", "--json"], host=host)
+
+    assert blocked_code == 0, blocked_err
+    assert json.loads(blocked_out)["written_files"]
+    assert _checkpoint(host) == (True, True)
+    assert _xray_tags(host) == ["vless-reality-in"]
+    assert "respond 503" in host.paths.caddy_config.read_text(encoding="utf-8")
+
+    unblocked_code, unblocked_out, unblocked_err = _run(
+        ["apply", "--unblock", "--json"], host=host
+    )
+
+    assert unblocked_code == 0, unblocked_err
+    assert json.loads(unblocked_out)["written_files"]
+    assert _checkpoint(host) == (False, True)
+    assert _xray_tags(host) == ["vless-reality-in", "vless-cdn-in"]
+    caddyfile = host.paths.caddy_config.read_text(encoding="utf-8")
+    assert "respond 503" not in caddyfile
+    assert f"reverse_proxy 127.0.0.1:{PORT_LOCAL_CDN_BACKEND}" in caddyfile
+    assert not any(
+        entry.startswith(("cloudflare.", "cloudfront.", "certbot.issue:"))
+        for entry in host.calls.entries
+    )
+
+
+def test_apply_blocked_refuses_mode_two_without_side_effects(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    host.calls.entries.clear()
+
+    code, out, err = _run(["apply", "--blocked"], host=host)
+
+    assert code == 4
+    assert out == ""
+    assert "不使用 CDN 流量保护" in err
+
+    unblock_code, unblock_out, unblock_err = _run(["apply", "--unblock"], host=host)
+
+    assert unblock_code == 4
+    assert unblock_out == ""
+    assert "不使用 CDN 流量保护" in unblock_err
+    assert not host.paths.traffic_state_file.exists()
+    assert not host.paths.xray_config.exists()
+    assert not any(
+        entry.startswith(("cloudflare.", "cloudfront.", "certbot.issue:"))
+        for entry in host.calls.entries
+    )
+
+
+def test_purge_cloud_passes_aws_credentials_to_both_listings(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    orphan_arn = "arn:aws:acm:us-east-1:1:certificate/orphan"
+    host.cloudfront.acm_certificates = (
+        AcmCertificateSummary(
+            arn=orphan_arn,
+            domain_name="sub.example.com",
+            in_use_by=(),
+            tags={"easy_x-managed": "true"},
+        ),
+    )
+
+    code, out, err = _run(
+        ["purge-cloud", "--zone", "example.com", "--yes", "--json"],
+        host=host,
+        env={
+            "EASY_X_CF_TOKEN": _CF_TOKEN,
+            "EASY_X_AWS_ACCESS_KEY_ID": _AWS_KEY,
+            "EASY_X_AWS_SECRET_ACCESS_KEY": _AWS_SECRET,
+        },
+    )
+
+    assert code == 0, err
+    assert f"aws:acm:{orphan_arn}" in json.loads(out)["deleted"]
+    assert "cloudfront.list" in host.calls.entries
+    assert "cloudfront.list_acm" in host.calls.entries
+    assert f"cloudfront.delete_acm:{orphan_arn}" in host.calls.entries
+    assert host.cloudfront.credentials == [(_AWS_KEY, _AWS_SECRET), (_AWS_KEY, _AWS_SECRET)]
+    assert _AWS_KEY not in out
+    assert _AWS_SECRET not in out
+    assert _AWS_SECRET not in err
+
+
+def test_cdn_traffic_sync_records_a_checkpoint(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    code, out, err = _run(["cdn-traffic-sync", "--json"], host=host)
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["transition"] == "none"
+    assert payload["blocked"] is False
+    assert host.paths.traffic_state_file.exists()
+
+    settled_code, settled_out, settled_err = _run(["status", "--json"], host=host)
+    assert settled_code == 0, settled_err
+    settled = json.loads(settled_out)["traffic_usage"]
+    assert settled["blocked"] is False
+    assert settled["enforced"] is True
+
+    host.paths.traffic_state_file.write_text(
+        '{"schema_version":1,"period":"2026-05","used_bytes":10,'
+        '"last_uplink":0,"last_downlink":0,"blocked":true,"enforced":false}\n',
+        encoding="utf-8",
+    )
+    pending_code, pending_out, pending_err = _run(["status", "--json"], host=host)
+    assert pending_code == 0, pending_err
+    pending = json.loads(pending_out)["traffic_usage"]
+    assert pending["blocked"] is True
+    assert pending["enforced"] is False
+
+
+def test_update_core_installs_the_latest_xray_and_pinned_caddy(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    code, out, err = _run(["update-core", "--arch", "amd64", "--json"], host=host)
+    assert code == 0, err
+    assert json.loads(out)["versions"] == ["2.11.9", "25.9.11"]
+
+
+def test_cleanup_partial_reverts_a_half_install(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_progress(_progress(("ufw_rules",)))
+    code, out, err = _run(["cleanup-partial", "--yes", "--json"], host=host)
+    assert code == 0, err
+    assert json.loads(out)["reverted_steps"] == ["ufw_rules"]
+
+
+def test_purge_cloud_deletes_scoped_records(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.cloudflare.records = (
+        DnsRecord(
+            id="rec-1",
+            record_type="A",
+            name="node.example.com",
+            content="203.0.113.10",
+            proxied=False,
+            ttl=1,
+            comment="easy_x-managed",
+        ),
+    )
+    code, out, err = _run(
+        ["purge-cloud", "--zone", "example.com", "--yes", "--json"],
+        host=host,
+        env={"EASY_X_CF_TOKEN": _CF_TOKEN},
+    )
+    assert code == 0, err
+    assert json.loads(out)["deleted"] == ["cloudflare:dns:node.example.com"]
+
+
+def test_uninstall_cleans_cloud_then_local_state(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    code, out, err = _run(
+        ["uninstall", "--yes", "--json"], host=host, env={"EASY_X_CF_TOKEN": _CF_TOKEN}
+    )
+    assert code == 0, err
+    payload = json.loads(out)
+    assert "cloudflare:ruleset:rs-1" in payload["cloud_deleted"]
+    assert payload["reverted_steps"]
+    assert not host.paths.state_file.exists()
+
+
+def test_apply_rejects_blocked_and_unblock_together_before_root_check(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host = _Host(tmp_path / "root")
+    code, out, _ = _run(["apply", "--blocked", "--unblock"], host=host, is_root=False)
+    assert code == 2
+    assert out == ""
+    assert "--unblock" in capsys.readouterr().err
+
+
+def test_uninstall_returns_6_when_cloud_cleanup_errors(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    code, out, _ = _run(["uninstall", "--yes", "--json"], host=host, env={})
+    assert code == 6
+    assert json.loads(out)["cloud_errors"]
+
+
+def test_apply_cloud_mode_two_never_prompts_for_aws_credentials(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    code, prompts = _run_capturing_prompts(
+        ["apply-cloud", "--json"], host=host, tty=True, env={"EASY_X_CF_TOKEN": _CF_TOKEN}
+    )
+    assert code == 0
+    assert not any("AWS" in label for label in prompts)
+
+
+def test_apply_cloud_mode_one_prompts_for_aws_and_converges(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    io = _FakeIO(
+        tty=True,
+        env={
+            "EASY_X_CF_TOKEN": _CF_TOKEN,
+            "EASY_X_AWS_ACCESS_KEY_ID": "test-access-key-id",
+        },
+        secrets=["aws-secret-value"],
+    )
+    out = StringIO()
+    err = StringIO()
+    code = main(
+        ["apply-cloud", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+    assert code == 0, err.getvalue()
+    assert any("AWS Secret Access Key" in label for label in io.written)
+
+
+def test_cleanup_partial_rollback_error_prints_the_cloud_inventory(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_progress(
+        InstallProgress(
+            schema_version=INSTALL_PROGRESS_SCHEMA_VERSION,
+            protocol=ProtocolId.REALITY_CLOUDFRONT,
+            stage="local",
+            completed_local_steps=("ufw_rules",),
+            retained_cloud_inventory=("aws:cloudfront:E1",),
+        )
+    )
+    host.firewall.fail_delete = ExternalCommandError("ufw 不可用")
+    code, out, err = _run(["cleanup-partial", "--yes"], host=host)
+    assert code == 8
+    assert "已建云端资源：aws:cloudfront:E1" in out
+    assert "purge-cloud" in out
+    assert "ufw" in err
+
+
+def test_cleanup_partial_reports_retained_cloud_inventory(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_progress(
+        InstallProgress(
+            schema_version=INSTALL_PROGRESS_SCHEMA_VERSION,
+            protocol=ProtocolId.REALITY_CLOUDFRONT,
+            stage="cloud",
+            completed_local_steps=(),
+            retained_cloud_inventory=("cloudflare:dns:origin.example.com", "aws:cloudfront:E1"),
+        )
+    )
+    code, out, err = _run(["cleanup-partial", "--yes"], host=host)
+    assert code == 0, err
+    assert "aws:cloudfront:E1" in out
+    assert "sudo easy_x purge-cloud" in out
+    assert "uninstall" not in out
+
+
+def test_probe_log_apply_restores_the_rule(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    code, out, err = _run(["probe-log-apply", "--json"], host=host)
+    assert code == 0, err
+    assert json.loads(out) == {"restored": True}
+    assert "probe_log.ensure_rule" in host.calls.entries
+
+
+def test_cleanup_partial_json_reports_a_structured_rollback_error(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_progress(
+        InstallProgress(
+            schema_version=INSTALL_PROGRESS_SCHEMA_VERSION,
+            protocol=ProtocolId.REALITY_CLOUDFRONT,
+            stage="local",
+            completed_local_steps=("ufw_rules",),
+            retained_cloud_inventory=("aws:cloudfront:E1",),
+        )
+    )
+    host.firewall.fail_delete = ExternalCommandError("ufw 不可用")
+
+    code, out, err = _run(["cleanup-partial", "--yes", "--json"], host=host)
+
+    assert code == 8
+    payload = json.loads(out)
+    assert payload["retained_cloud_inventory"] == ["aws:cloudfront:E1"]
+    assert "ufw 不可用" in payload["error"]
+
+
+def test_edit_sub_rejects_an_invalid_document_without_touching_state(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    code, _, err = _run(
+        _install_argv(
+            "--protocol",
+            "reality-cloudflare",
+            "--direct-domain",
+            "direct.example.com",
+            "--direct-node-name",
+            "direct-edge",
+        ),
+        host=host,
+        env=_install_env(),
+    )
+    assert code == 0, err
+    before = host.paths.state_file.read_bytes()
+    config = tmp_path / "subscription.json"
+    config.write_text(
+        json.dumps({"allowedTokens": {"bob": "bob-token-12345"}, "nodes": [{"type": "vless"}]}),
+        encoding="utf-8",
+    )
+
+    code, _, err = _run(["edit-sub", "--config-file", str(config)], host=host)
+
+    assert code in {2, 4}
+    assert err
+    assert host.paths.state_file.read_bytes() == before

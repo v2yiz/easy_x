@@ -1,0 +1,173 @@
+"""Tests split from test_workflows_e2e.py."""
+
+from pathlib import Path
+
+import pytest
+
+from easy_x.domain.errors import (
+    RollbackError,
+)
+from easy_x.domain.models import (
+    SecretStr,
+)
+from easy_x.domain.topology import ProtocolId
+from easy_x.ports.cloud import (
+    DnsRecord,
+)
+from easy_x.workflows import (
+    uninstall,
+)
+from tests.workflows.support import (
+    _AWS_KEY,
+    _AWS_SECRET,
+    _Host,
+    _install,
+)
+
+
+def test_uninstall_cleans_cloud_then_local(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    report = uninstall.run_uninstall(
+        host.container,
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+    assert report.cloud_errors == ()
+    assert any(entry.startswith("cloudflare:dns:") for entry in report.cloud_deleted)
+    assert any(entry.startswith("aws:cloudfront:") for entry in report.cloud_deleted)
+    assert not host.paths.state_file.exists()
+    assert not (host.paths.etc_dir / "cloudflare.token").exists()
+    assert not (host.paths.systemd_dir / "easy_x-caddy.service").exists()
+    assert host.certbot.lineages == {}
+
+
+def test_uninstall_keeps_state_when_cloud_cleanup_fails(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.cloudflare.failures.add("delete_owned")
+    report = uninstall.run_uninstall(
+        host.container,
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+    assert report.cloud_errors
+    assert host.paths.state_file.exists()
+    assert (host.paths.etc_dir / "cloudflare.token").exists()
+
+
+def test_uninstall_keeps_state_when_a_critical_step_fails(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.runner.fail_matches.append("iptables -t mangle")
+    with pytest.raises(RollbackError):
+        uninstall.run_uninstall(
+            host.container,
+            aws_access_key_id=_AWS_KEY,
+            aws_secret_access_key=SecretStr(_AWS_SECRET),
+        )
+    assert host.paths.state_file.exists()
+    assert host.paths.host_init_marker_file.exists()
+
+
+def test_uninstall_deletes_the_direct_domain_record(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFLARE)
+    assert "direct.example.com" in host.cloudflare.records
+    report = uninstall.run_uninstall(host.container)
+    assert report.cloud_errors == ()
+    assert "cloudflare:dns:direct.example.com" in report.cloud_deleted
+    assert "direct.example.com" not in host.cloudflare.records
+
+
+def test_uninstall_mode_one_keeps_the_unused_node_domain_records(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    for name in ("node.example.com", "app.node.example.com"):
+        host.cloudflare.records[name] = DnsRecord(
+            id=f"rec-{name}",
+            record_type="A",
+            name=name,
+            content="203.0.113.77",
+            proxied=False,
+            ttl=1,
+            comment="easy_x",
+        )
+    report = uninstall.run_uninstall(
+        host.container,
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+    assert report.cloud_errors == ()
+    assert "cloudflare:dns:origin.example.com" in report.cloud_deleted
+    assert "cloudflare:dns:node.example.com" not in report.cloud_deleted
+    assert "cloudflare:dns:app.node.example.com" not in report.cloud_deleted
+
+
+def test_uninstall_mode_two_still_deletes_the_node_domain(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFLARE)
+    report = uninstall.run_uninstall(host.container)
+    assert report.cloud_errors == ()
+    assert "cloudflare:dns:node.example.com" in report.cloud_deleted
+
+
+def test_uninstall_keeps_every_host_initialization_artifact(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT, ssh_port=22222)
+    tuning = host.root / "etc" / "sysctl.d" / "99-easy_x.conf"
+    jail = host.root / "etc" / "fail2ban" / "jail.d" / "99-easy_x-sshd.conf"
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    marker_before = host.paths.host_init_marker_file.read_bytes()
+    snapshot_before = host.paths.ufw_snapshot_file.read_bytes()
+    assert tuning.exists() and jail.exists() and drop_in.exists()
+
+    report = uninstall.run_uninstall(
+        host.container,
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+
+    assert report.cloud_errors == ()
+    assert not host.paths.state_file.exists()
+    assert tuning.exists() and jail.exists() and drop_in.exists()
+    assert host.paths.host_init_marker_file.read_bytes() == marker_before
+    assert host.paths.ufw_snapshot_file.read_bytes() == snapshot_before
+    assert 443 not in host.runner.ufw_rules
+    assert 22222 in host.runner.ufw_rules
+    assert "port = 22222" in jail.read_text(encoding="utf-8")
+
+
+def test_uninstall_keeps_removing_units_after_one_removal_fails(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    probe_unit = host.paths.systemd_dir / "easy_x-probe-log.service"
+    host.runner.fail_matches.append("disable --now easy_x-cdn-traffic-guard.timer")
+    report = uninstall.run_uninstall(
+        host.container,
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+    assert [step for step, _ in report.local_rollback.non_critical_errors] == [
+        "maintenance_timers"
+    ]
+    assert not probe_unit.exists()
+    assert not host.paths.state_file.exists()
+
+
+def test_uninstall_keeps_the_cdn_traffic_checkpoint(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.paths.traffic_state_file.write_text(
+        '{"schema_version":1,"period":"2026-05","used_bytes":123,'
+        '"last_uplink":0,"last_downlink":0,"blocked":false,"enforced":true}\n',
+        encoding="utf-8",
+    )
+
+    uninstall.run_uninstall(
+        host.container,
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+
+    assert host.paths.traffic_state_file.exists()

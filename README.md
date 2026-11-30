@@ -62,11 +62,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.
 
 ## 客户端导入
 
+安装结束（`easy_x install`）会直接打印订阅链接与节点 URI，复制订阅链接导入客户端即可。需要重新查看时执行：
+
 ```bash
 sudo easy_x show
 ```
 
-复制输出的订阅链接导入客户端即可：推荐 **FlClash / Clash Verge Rev / Clash Mi**（Mihomo ≥ 1.19.9），也支持 **Shadowrocket / v2rayN** 等通用客户端。详情见 [客户端使用指南](docs/client-guide.md)。
+推荐 **FlClash / Clash Verge Rev / Clash Mi**（Mihomo ≥ 1.19.9），也支持 **Shadowrocket / v2rayN** 等通用客户端。详情见 [客户端使用指南](docs/client-guide.md)。
 
 ---
 

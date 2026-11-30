@@ -1,0 +1,173 @@
+"""Tests split from test_workflows_e2e.py."""
+
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from easy_x.domain.errors import (
+    UserInputError,
+)
+from easy_x.domain.topology import ProtocolId
+from easy_x.workflows import (
+    host_init,
+)
+from tests.workflows.support import (
+    _Host,
+    _init,
+    _install,
+    _Skyline,
+)
+
+
+def test_init_with_skyline_records_the_mode_and_drops_no_setup_unit(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    skyline = _Skyline(
+        "active", host.root / "etc" / "sysctl.d" / "99-easy_x.conf", host.runner
+    )
+    host.container = replace(host.container, skyline=skyline)  # type: ignore[arg-type]
+
+    result = host_init.run_init(host.container, tcp_acceleration="skyline")
+
+    assert result.marker.tcp_acceleration == "skyline"
+    assert skyline.applied is True
+    assert skyline.archs == ["amd64"]
+    assert not (host.paths.systemd_dir / "easy_x-skyline-setup.service").exists()
+    tuning = (host.root / "etc" / "sysctl.d" / "99-easy_x.conf").read_text(encoding="utf-8")
+    assert "net.ipv6.conf.all.disable_ipv6 = 1" in tuning
+    assert "tcp_congestion_control = bbr" not in tuning
+
+
+def test_init_with_skyline_defers_through_the_setup_unit(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    skyline = _Skyline(
+        "pending_reboot", host.root / "etc" / "sysctl.d" / "99-easy_x.conf", host.runner
+    )
+    host.container = replace(host.container, skyline=skyline)  # type: ignore[arg-type]
+
+    result = host_init.run_init(host.container, tcp_acceleration="skyline")
+
+    assert result.marker.tcp_acceleration == "skyline"
+    assert any("重启" in warning and "tcp-resume" in warning for warning in result.warnings)
+    unit = host.paths.systemd_dir / "easy_x-skyline-setup.service"
+    lines = unit.read_text(encoding="utf-8").splitlines()
+    assert f"ConditionPathExists={host.paths.host_init_marker_file}" in lines
+    assert f"ConditionPathExists={host.paths.kernel_reboot_marker}" in lines
+    assert ("systemctl", "enable", "easy_x-skyline-setup.service") in host.runner.calls
+    assert ("systemctl", "enable", "--now", "easy_x-skyline-setup.service") not in host.runner.calls
+
+
+def test_init_opens_ssh_port_enables_ufw_and_keeps_the_snapshot(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.paths.ufw_snapshot_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.ufw_snapshot_file.write_text(
+        '{"schema_version":1,"active":false,"ufw_default_ipv6":"yes","rules_text":""}',
+        encoding="utf-8",
+    )
+    host.runner.calls.clear()
+
+    _init(host, ssh_port=22222)
+
+    assert ("ufw", "allow", "22222/tcp", "comment", "easy_x-managed") in host.runner.calls
+    assert ("ufw", "--force", "enable") in host.runner.calls
+    assert ("ufw", "allow", "443/tcp", "comment", "easy_x-managed") not in host.runner.calls
+    assert host.paths.ufw_snapshot_file.read_text(encoding="utf-8") == (
+        '{"schema_version":1,"active":false,"ufw_default_ipv6":"yes","rules_text":""}'
+    )
+
+    _install(host, ProtocolId.REALITY_CLOUDFLARE)
+
+    assert ("ufw", "allow", "443/tcp", "comment", "easy_x-managed") in host.runner.calls
+
+
+def test_init_is_idempotent_and_force_rebuilds_a_missing_drop_in(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    first = host_init.run_init(host.container, tcp_acceleration="bbr", ssh_port=22222)
+    marker_before = host.paths.host_init_marker_file.read_bytes()
+    calls_before = len(host.runner.calls)
+
+    again = host_init.run_init(host.container)
+
+    assert first.status == "initialized"
+    assert again.status == "already_initialized"
+    assert again.marker == first.marker
+    assert host.paths.host_init_marker_file.read_bytes() == marker_before
+    assert not any(
+        call[:2] == ("apt-get", "update") for call in host.runner.calls[calls_before:]
+    )
+
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    jail = host.root / "etc" / "fail2ban" / "jail.d" / "99-easy_x-sshd.conf"
+    drop_in.unlink()
+    jail.unlink()
+
+    replayed = host_init.run_init(host.container, force=True)
+
+    assert replayed.status == "initialized"
+    assert replayed.marker.ssh_port == 22222
+    assert drop_in.read_text(encoding="utf-8") == "Port 22222\n"
+    assert "port = 22222" in jail.read_text(encoding="utf-8")
+    assert host.paths.host_init_marker_file.read_bytes() == marker_before
+
+
+def test_init_refuses_to_switch_the_acceleration_mode_even_with_force(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host_init.run_init(host.container, tcp_acceleration="bbr")
+
+    with pytest.raises(UserInputError, match="不支持通过 init 切换"):
+        host_init.run_init(host.container, tcp_acceleration="skyline", force=True)
+
+    assert json.loads(host.paths.host_init_marker_file.read_text(encoding="utf-8"))[
+        "tcp_acceleration"
+    ] == "bbr"
+
+
+def test_init_keeps_every_sshd_port_reachable_and_jails_the_migrated_one(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+
+    result = host_init.run_init(host.container, tcp_acceleration="bbr", ssh_port=22222)
+
+    jail = host.root / "etc" / "fail2ban" / "jail.d" / "99-easy_x-sshd.conf"
+    assert result.marker.ssh_port == 22222
+    # The image's own Port 22 stays open and the drop-in port is added once, in sshd -T order.
+    assert host.runner.ufw_rules == [22222, 22]
+    assert "port = 22222" in jail.read_text(encoding="utf-8")
+
+
+def test_init_requires_an_explicit_mode_after_a_half_finished_run(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.paths.ufw_snapshot_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.ufw_snapshot_file.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(UserInputError) as excinfo:
+        host_init.run_init(host.container)
+
+    message = str(excinfo.value)
+    assert message.startswith("未显式指定 TCP 加速模式")
+    assert host.paths.ufw_snapshot_file.name in message
+    assert "--tcp-acceleration skyline|bbr|default" in message
+    # 没有 SSH drop-in 时不能提 --ssh-port，否则用户会传一个无效参数。
+    assert "--ssh-port" not in message
+    assert not host.paths.host_init_marker_file.exists()
+
+
+def test_init_names_the_drop_in_port_when_the_mode_and_port_are_both_missing(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    drop_in.parent.mkdir(parents=True, exist_ok=True)
+    drop_in.write_text("Port 22222\n", encoding="utf-8")
+    host.paths.ufw_snapshot_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.ufw_snapshot_file.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(UserInputError) as excinfo:
+        host_init.run_init(host.container)
+    assert "--ssh-port 22222" in str(excinfo.value)
+
+    with pytest.raises(UserInputError) as excinfo:
+        host_init.run_init(host.container, tcp_acceleration="bbr")
+    assert "--ssh-port 22222" in str(excinfo.value)

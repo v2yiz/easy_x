@@ -1,0 +1,499 @@
+"""Tests split from orig_cli.py."""
+
+import json
+from collections.abc import Mapping
+from dataclasses import replace
+from io import StringIO
+from pathlib import Path
+
+from easy_x.cli.app import main
+from easy_x.domain.constants import (
+    TOKEN_VALUE_RE,
+)
+from easy_x.domain.models import (
+    SecretStr,
+)
+from easy_x.domain.topology import ProtocolId
+from easy_x.ports.system import HttpResponse
+from tests.cli.support import (
+    _ALICE_TOKEN,
+    _AWS_KEY,
+    _AWS_SECRET,
+    _CF_TOKEN,
+    _OWNER_TOKEN,
+    _FakeIO,
+    _Host,
+    _Http,
+    _run,
+)
+
+
+def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "2",
+            "example.com",
+            "direct.example.com",
+            "node.example.com",
+            "direct-edge",
+            "edge",
+            "main",
+            _OWNER_TOKEN,
+            "203.0.113.10",
+        ],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "1. reality-cloudfront" in rendered
+    assert "2. reality-cloudflare" in rendered
+    assert rendered.index("1. reality-cloudfront") < rendered.index("部署模式（1-2 或协议名）")
+    assert rendered.index("直连域名") < rendered.index("CDN 节点域名")
+    assert rendered.index("CDN 节点域名") < rendered.index("直连节点名称")
+    assert rendered.index("直连节点名称") < rendered.index("CDN 节点名称")
+    assert rendered.index("订阅名称") < rendered.index("订阅访问密码")
+    assert rendered.index("订阅访问密码") < rendered.index("VPS 公网 IPv4")
+    assert rendered.index("VPS 公网 IPv4") < rendered.index("Cloudflare API Token")
+    assert json.loads(out.getvalue())["protocol"] == "reality-cloudflare"
+
+
+def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_retries(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+
+    class _IpDetectHttp(_Http):
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str] | None = None,
+            body: bytes | None = None,
+            timeout: float = 30.0,
+            resolve_ip: str | None = None,
+            ca_file: Path | None = None,
+        ) -> HttpResponse:
+            if "api.ipify.org" in url:
+                return HttpResponse(status=200, headers={}, body=b"203.0.113.10\n")
+            return super().request(
+                method,
+                url,
+                headers=headers,
+                body=body,
+                timeout=timeout,
+                resolve_ip=resolve_ip,
+                ca_file=ca_file,
+            )
+
+    host.container = replace(host.container, http=_IpDetectHttp(host.paths.camouflage_dir))
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "9",  # invalid mode number -> retries
+            "reality-foo",  # unknown protocol name -> retries in Chinese
+            "1",  # reality-cloudfront
+            "bad-zone",  # invalid fqdn -> retries
+            "example.com",
+            "direct.example.com",
+            "direct.example.com",  # conflicts with direct_domain -> retries
+            "sub.example.com",
+            "",  # accept default direct node name ("reality")
+            "",  # accept default cdn node prefix ("cdn")
+            "",  # accept default sub download name ("easy_x")
+            "short",  # invalid owner token -> retries
+            _OWNER_TOKEN,
+            "",  # accept auto-detected IPv4 ("203.0.113.10")
+            _AWS_KEY,
+        ],
+        secrets=[_CF_TOKEN, _AWS_SECRET],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "CDN 节点域名" not in rendered
+    assert "回源域名" not in rendered
+    assert "VPS 公网 IPv4（默认 203.0.113.10）" in rendered
+    assert "部署模式无效（请输入 1、2 或协议名）" in rendered
+    assert "unknown protocol" not in rendered
+    assert "Cloudflare 根域名格式无效（请填写合法域名，如 example.com）" in rendered
+    assert "cf_zone" not in rendered
+    assert "Owner Token 格式无效" in rendered
+    assert "owner_token" not in rendered
+    assert "订阅域名不能与直连域名（direct.example.com）相同" in rendered
+    assert "输入无效" in rendered
+    state = host.state_store.load_state()
+    assert state.protocol is ProtocolId.REALITY_CLOUDFRONT
+    assert state.vps_public_ipv4 == "203.0.113.10"
+    assert state.cf_node_prefix == "cdn"
+    assert state.sub_download_name == "EASY-X"
+    assert state.direct_node_name == "reality"
+    assert state.cf_node_domain == "sub.example.com"
+    assert state.cf_origin_domain == "direct.example.com"
+
+
+def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+
+    class _PrivateIpHttp(_Http):
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str] | None = None,
+            body: bytes | None = None,
+            timeout: float = 30.0,
+            resolve_ip: str | None = None,
+            ca_file: Path | None = None,
+        ) -> HttpResponse:
+            if "api.ipify.org" in url:
+                return HttpResponse(status=200, headers={}, body=b"10.0.0.1\n")
+            return super().request(
+                method,
+                url,
+                headers=headers,
+                body=body,
+                timeout=timeout,
+                resolve_ip=resolve_ip,
+                ca_file=ca_file,
+            )
+
+    host.container = replace(host.container, http=_PrivateIpHttp(host.paths.camouflage_dir))
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "2",
+            "example.com",
+            "direct.example.com",
+            "node.example.com",
+            "reality",
+            "cdn",
+            "easy_x",
+            _OWNER_TOKEN,
+            "203.0.113.10",
+        ],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "VPS 公网 IPv4（默认" not in rendered
+    assert "10.0.0.1" not in rendered
+    assert host.state_store.load_state().vps_public_ipv4 == "203.0.113.10"
+
+
+def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_owner_token(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+
+    class _IpDetectHttp(_Http):
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str] | None = None,
+            body: bytes | None = None,
+            timeout: float = 30.0,
+            resolve_ip: str | None = None,
+            ca_file: Path | None = None,
+        ) -> HttpResponse:
+            if "api.ipify.org" in url:
+                return HttpResponse(status=200, headers={}, body=b"203.0.113.10\n")
+            return super().request(
+                method,
+                url,
+                headers=headers,
+                body=body,
+                timeout=timeout,
+                resolve_ip=resolve_ip,
+                ca_file=ca_file,
+            )
+
+    host.container = replace(host.container, http=_IpDetectHttp(host.paths.camouflage_dir))
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "",  # default mode 1 (reality-cloudfront)
+            "example.com",  # cf_zone
+            "",  # default direct_domain ("direct.example.com")
+            "",  # default subscription_domain ("sub.example.com")
+            "",  # default direct_node_name ("reality")
+            "",  # default cf_node_prefix ("cdn")
+            "",  # default sub_download_name ("EASY-X")
+            "",  # auto-generate owner_token
+            "",  # default detected ipv4 ("203.0.113.10")
+            _AWS_KEY,
+        ],
+        secrets=[_CF_TOKEN, _AWS_SECRET],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "部署模式（1-2 或协议名）（默认 1）" in rendered
+    assert "直连域名（一级子域名，如 direct.example.com）（默认 direct.example.com）" in rendered
+    assert "默认 sub.example.com" in rendered
+    assert "直连节点名称（客户端显示名，如 reality）（默认 reality）" in rendered
+    assert "CDN 节点名称（客户端显示名，如 cdn）（默认 cdn）" in rendered
+    assert (
+        "订阅名称（客户端显示的订阅名，不带后缀，仅字母/数字/._-，如 EASY-X）"
+        "（默认 EASY-X）" in rendered
+    )
+    assert "直接回车自动生成" in rendered
+    assert "回源域名" not in rendered
+    state = host.state_store.load_state()
+    assert state.protocol is ProtocolId.REALITY_CLOUDFRONT
+    assert state.direct_domain == "direct.example.com"
+    assert state.cf_origin_domain == "direct.example.com"
+    assert state.subscription_domain == "sub.example.com"
+    assert state.cf_node_domain == "sub.example.com"
+    assert state.direct_node_name == "reality"
+    assert state.cf_node_prefix == "cdn"
+    assert state.sub_download_name == "EASY-X"
+    assert state.vps_public_ipv4 == "203.0.113.10"
+    generated_token = state.owner_token.reveal()
+    assert TOKEN_VALUE_RE.match(generated_token) is not None
+    payload = json.loads(out.getvalue())
+    assert payload["subscription_urls"] == {
+        "owner": f"https://sub.example.com/subscribe?token={generated_token}"
+    }
+    assert generated_token not in rendered
+    # 凭据收齐后每完成一步就打印一行进度，而不是装完才一次性输出。
+    prompts = io.written
+    aws_index = next(
+        index for index, message in enumerate(prompts) if "AWS Secret Access Key" in message
+    )
+    steps = [message for message in prompts[aws_index:] if message.startswith("已完成：")]
+    assert steps[:3] == [
+        "已完成：服务器初始化\n",
+        "已完成：系统依赖安装\n",
+        "已完成：Cloudflare 区域校验\n",
+    ]
+    assert steps[-1] == "已完成：安装状态保存\n"
+    assert "已完成：TLS 证书签发\n" in steps
+
+
+def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "2",
+            "example.com",
+            "",  # default direct_domain ("direct.example.com")
+            "",  # default cf_node_domain ("node.example.com")
+            "",  # default direct_node_name ("reality")
+            "",  # default cf_node_prefix ("cdn")
+            "",  # default sub_download_name ("EASY-X")
+            "",  # auto-generate owner token
+            "203.0.113.10",
+        ],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "CDN 节点域名（一级子域名，如 node.example.com）（默认 node.example.com）" in rendered
+    state = host.state_store.load_state()
+    assert state.protocol is ProtocolId.REALITY_CLOUDFLARE
+    assert state.direct_domain == "direct.example.com"
+    assert state.cf_node_domain == "node.example.com"
+    assert state.direct_node_name == "reality"
+    assert state.cf_node_prefix == "cdn"
+    assert state.sub_download_name == "EASY-X"
+    assert TOKEN_VALUE_RE.match(state.owner_token.reveal()) is not None
+
+
+def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "2",
+            "example.com",
+            "",  # default direct_domain ("direct.example.com")
+            "",  # default cf_node_domain ("node.example.com")
+            "",  # default direct_node_name ("reality")
+            "",  # default cf_node_prefix ("cdn")
+            "",  # default sub_download_name ("EASY-X")
+            '{"alice": "' + _OWNER_TOKEN + '", "alice": "' + _ALICE_TOKEN + '"}',  # 重复用户名
+            "{",
+            "",  # 空行结束未闭合的粘贴 -> 报错重来
+            *json.dumps({"bob": _ALICE_TOKEN, "alice": _OWNER_TOKEN}, indent=2).splitlines(),
+            "203.0.113.10",
+        ],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "订阅访问密码含重复用户名" in rendered
+    assert "订阅访问密码的 JSON 未闭合" in rendered
+    assert "> " in rendered  # 多行粘贴使用续读提示
+    state = host.state_store.load_state()
+    assert set(state.subscription_config.allowed_tokens) == {"alice", "bob"}
+    assert state.subscription_config.allowed_tokens["bob"].reveal() == _ALICE_TOKEN
+    assert state.subscription_config.nodes == ()
+    assert state.owner_token.reveal() == _OWNER_TOKEN  # 字典序最小用户名 alice 的 token
+    shown_code, shown, shown_err = _run(["show", "--json"], host=host)
+    assert shown_code == 0, shown_err
+    assert set(json.loads(shown)["subscription_urls"]) == {"alice", "bob"}
+    # 安装结束即披露与 show 一致的订阅链接，两个 Token 均只出现在各自的链接里。
+    assert json.loads(out.getvalue())["subscription_urls"] == {
+        "alice": f"https://node.example.com/subscribe?token={_OWNER_TOKEN}",
+        "bob": f"https://node.example.com/subscribe?token={_ALICE_TOKEN}",
+    }
+    for secret in (_OWNER_TOKEN, _ALICE_TOKEN):
+        assert secret not in err.getvalue()
+
+
+def test_install_interactive_env_token_table_skips_the_owner_token_prompt(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(
+        tty=True,
+        env={"EASY_X_ALLOWED_TOKENS": json.dumps({"bob": _ALICE_TOKEN, "alice": _OWNER_TOKEN})},
+        lines=[
+            "2",
+            "example.com",
+            "",  # default direct_domain ("direct.example.com")
+            "",  # default cf_node_domain ("node.example.com")
+            "",  # default direct_node_name ("reality")
+            "",  # default cf_node_prefix ("cdn")
+            "",  # default sub_download_name ("EASY-X")
+            "203.0.113.10",
+        ],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert "订阅访问密码" not in "".join(io.written)
+    state = host.state_store.load_state()
+    assert set(state.subscription_config.allowed_tokens) == {"alice", "bob"}
+    assert state.owner_token.reveal() == _OWNER_TOKEN
+
+
+def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "2",
+            "example.com",
+            "",  # default direct_domain ("direct.example.com")
+            "",  # default cf_node_domain ("node.example.com")
+            "",  # default direct_node_name ("reality")
+            "",  # default cf_node_prefix ("cdn")
+            "",  # default sub_download_name ("EASY-X")
+            '{"alice": "' + _ALICE_TOKEN + '",}',  # 尾逗号：完整但畸形，不得当成未闭合
+            _OWNER_TOKEN,
+            "203.0.113.10",
+        ],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "订阅访问密码解析失败" in rendered
+    assert "JSON 未闭合" not in rendered
+    assert host.state_store.load_state().subscription_config.allowed_tokens == {
+        "owner": SecretStr(_OWNER_TOKEN)
+    }

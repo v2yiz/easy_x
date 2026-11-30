@@ -1,0 +1,228 @@
+"""Tests split from orig_adapters.py."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from easy_x.adapters.firewall import UfwFirewallManager
+from easy_x.adapters.fs import AtomicFileStore
+from easy_x.domain.errors import (
+    ConfigError,
+    ExternalCommandError,
+    ValidationError,
+)
+from easy_x.ports.system import CommandResult
+from tests.adapters.support import (
+    _mode,
+    _RecordingRunner,
+    _table,
+    _ufw_backend,
+    _ufw_status,
+)
+
+
+def test_ufw_disable_ipv6_replaces_and_appends(tmp_path: Path) -> None:
+    config = tmp_path / "ufw"
+    config.write_text('IPV6=yes\nDEFAULT_INPUT_POLICY="DROP"\n', encoding="utf-8")
+    store = AtomicFileStore()
+    manager = UfwFirewallManager(_RecordingRunner(), store, config)
+    manager.disable_ipv6()
+    assert config.read_text(encoding="utf-8") == 'IPV6=no\nDEFAULT_INPUT_POLICY="DROP"\n'
+    assert _mode(config) == 0o644
+    fresh = tmp_path / "ufw-fresh"
+    fresh.write_text('DEFAULT_OUTPUT_POLICY="ACCEPT"\n', encoding="utf-8")
+    UfwFirewallManager(_RecordingRunner(), store, fresh).disable_ipv6()
+    assert fresh.read_text(encoding="utf-8") == 'DEFAULT_OUTPUT_POLICY="ACCEPT"\nIPV6=no\n'
+
+
+def test_ufw_snapshot_round_trip_restores_ipv6_and_state(tmp_path: Path) -> None:
+    config = tmp_path / "ufw"
+    config.write_text("IPV6=yes\n", encoding="utf-8")
+    snapshot = tmp_path / "ufw-preinstall.snapshot.json"
+    runner = _RecordingRunner(
+        _table(
+            {
+                ("ufw", "status", "verbose"): CommandResult(0, "Status: inactive\n", ""),
+                ("ufw", "status", "numbered"): CommandResult(0, "Status: inactive\n", ""),
+            }
+        )
+    )
+    manager = UfwFirewallManager(runner, AtomicFileStore(), config)
+    manager.save_preinstall_snapshot(snapshot)
+    stored = json.loads(snapshot.read_text(encoding="utf-8"))
+    assert stored["schema_version"] == 1
+    assert stored["active"] is False
+    assert stored["ufw_default_ipv6"] == "yes"
+    assert _mode(snapshot) == 0o600
+    manager.disable_ipv6()
+    assert config.read_text(encoding="utf-8") == "IPV6=no\n"
+    manager.validate_snapshot(snapshot)
+    assert config.read_text(encoding="utf-8") == "IPV6=no\n"
+    assert ("ufw", "--force", "disable") not in runner.calls
+
+
+def test_ufw_snapshot_rejects_unknown_schema(tmp_path: Path) -> None:
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text(json.dumps({"schema_version": 99}), encoding="utf-8")
+    with pytest.raises(ConfigError, match="装前快照"):
+        UfwFirewallManager(
+            _RecordingRunner(), AtomicFileStore(), tmp_path / "ufw"
+        ).validate_snapshot(snapshot)
+
+
+def test_ufw_delete_stale_rules_deletes_by_rule_number(tmp_path: Path) -> None:
+    status = _ufw_status(
+        [
+            (443, "Anywhere", "easy_x-managed"),
+            (8443, "198.41.128.0/17", "easy_x-managed"),
+            (10086, "Anywhere", "operator rule"),
+        ]
+    )
+    runner = _RecordingRunner(_table({("ufw", "status", "numbered"): CommandResult(0, status, "")}))
+    manager = UfwFirewallManager(runner, AtomicFileStore(), tmp_path / "ufw")
+    manager.delete_stale_rules(only_port=8443)
+    assert [call for call in runner.calls if call[:3] == ("ufw", "--force", "delete")] == [
+        ("ufw", "--force", "delete", "2")
+    ]
+
+    reserved = _RecordingRunner(
+        _table({("ufw", "status", "numbered"): CommandResult(0, status, "")})
+    )
+    UfwFirewallManager(reserved, AtomicFileStore(), tmp_path / "ufw").delete_stale_rules(
+        reserved_ports=(443,)
+    )
+    assert [call for call in reserved.calls if call[:3] == ("ufw", "--force", "delete")] == [
+        ("ufw", "--force", "delete", "2")
+    ]
+
+
+def test_ufw_skips_ipv6_rules(tmp_path: Path) -> None:
+    status = (
+        "Status: active\n"
+        "\n"
+        "     To                         Action      From\n"
+        "     --                         ------      ----\n"
+        "[ 1] 443/tcp (v6)               ALLOW IN    Anywhere (v6)              "
+        "# easy_x-managed\n"
+    )
+    runner = _RecordingRunner(_table({("ufw", "status", "numbered"): CommandResult(0, status, "")}))
+    manager = UfwFirewallManager(runner, AtomicFileStore(), tmp_path / "ufw")
+    manager.delete_stale_rules()
+    assert [call for call in runner.calls if call[:3] == ("ufw", "--force", "delete")] == []
+
+
+def test_ufw_delete_stale_rules_removes_every_managed_rule(tmp_path: Path) -> None:
+    rules: list[tuple[int, str, str]] = [
+        (443, "Anywhere", "easy_x-managed"),
+        (8443, "Anywhere", "easy_x-managed"),
+    ]
+    runner = _RecordingRunner(_ufw_backend(rules))
+    UfwFirewallManager(runner, AtomicFileStore(), tmp_path / "ufw").delete_stale_rules()
+    deletes = [call for call in runner.calls if call[:3] == ("ufw", "--force", "delete")]
+    assert [call[3] for call in deletes] == ["2", "1"]
+    assert rules == []
+
+
+def test_ufw_delete_stale_rules_propagates_a_failing_delete(tmp_path: Path) -> None:
+    status = _ufw_status([(443, "Anywhere", "easy_x-managed")])
+    runner = _RecordingRunner(
+        _table(
+            {
+                ("ufw", "status", "numbered"): CommandResult(0, status, ""),
+                ("ufw", "--force", "delete", "1"): CommandResult(1, "", "denied"),
+            }
+        )
+    )
+    with pytest.raises(ExternalCommandError):
+        UfwFirewallManager(runner, AtomicFileStore(), tmp_path / "ufw").delete_stale_rules()
+
+
+def test_ufw_delete_stale_rules_preserves_unmanaged_rules_on_the_same_port(
+    tmp_path: Path,
+) -> None:
+    rules: list[tuple[int, str, str]] = [
+        (443, "Anywhere", ""),
+        (443, "198.41.128.0/17", "easy_x-managed"),
+    ]
+    runner = _RecordingRunner(_ufw_backend(rules))
+
+    UfwFirewallManager(runner, AtomicFileStore(), tmp_path / "ufw").delete_stale_rules()
+
+    assert rules == [(443, "Anywhere", "")]
+    deletes = [call for call in runner.calls if call[:3] == ("ufw", "--force", "delete")]
+    assert deletes == [("ufw", "--force", "delete", "2")]
+
+
+def test_ufw_recover_corrupt_snapshot_keeps_the_original_bytes(tmp_path: Path) -> None:
+    defaults = tmp_path / "ufw"
+    defaults.write_text("IPV6=no\n", encoding="utf-8")
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text("{broken", encoding="utf-8")
+    runner = _RecordingRunner(
+        _table(
+            {
+                ("ufw", "status", "verbose"): CommandResult(0, "Status: active\n", ""),
+                ("ufw", "status", "numbered"): CommandResult(0, "", ""),
+            }
+        )
+    )
+    manager = UfwFirewallManager(runner, AtomicFileStore(), defaults)
+
+    warning = manager.recover_corrupt_snapshot(snapshot, b"{broken")
+
+    backup = Path(f"{snapshot}.invalid.bak")
+    assert backup.read_text(encoding="utf-8") == "{broken"
+    assert _mode(backup) == 0o600
+    assert "已另存为" in warning
+    manager.validate_snapshot(snapshot)
+
+
+def test_ufw_recover_corrupt_snapshot_refuses_a_foreign_backup(tmp_path: Path) -> None:
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text("{broken", encoding="utf-8")
+    backup = Path(f"{snapshot}.invalid.bak")
+    backup.write_text("other bytes", encoding="utf-8")
+    manager = UfwFirewallManager(
+        _RecordingRunner(), AtomicFileStore(), tmp_path / "ufw"
+    )
+
+    with pytest.raises(ConfigError, match="备份位已被占用"):
+        manager.recover_corrupt_snapshot(snapshot, b"{broken")
+
+    assert snapshot.read_text(encoding="utf-8") == "{broken"
+    assert backup.read_text(encoding="utf-8") == "other bytes"
+
+
+def test_ufw_rejects_invalid_port_and_cidr(tmp_path: Path) -> None:
+    manager = UfwFirewallManager(_RecordingRunner(), AtomicFileStore(), tmp_path / "ufw")
+    with pytest.raises(ValidationError):
+        manager.allow_tcp_port(70000)
+    with pytest.raises(ValidationError):
+        manager.allow_tcp_port(443, from_cidr="1.2.3.4/33")
+
+
+def test_ufw_allow_tcp_port_renders_the_exact_argv(tmp_path: Path) -> None:
+    runner = _RecordingRunner()
+    manager = UfwFirewallManager(runner, AtomicFileStore(), tmp_path / "ufw")
+
+    manager.allow_tcp_port(443)
+
+    assert runner.calls == [("ufw", "allow", "443/tcp", "comment", "easy_x-managed")]
+
+    manager.allow_tcp_port(8443, from_cidr="198.51.100.7/24")
+
+    assert runner.calls[-1] == (
+        "ufw",
+        "allow",
+        "from",
+        "198.51.100.0/24",
+        "to",
+        "any",
+        "port",
+        "8443",
+        "proto",
+        "tcp",
+        "comment",
+        "easy_x-managed",
+    )

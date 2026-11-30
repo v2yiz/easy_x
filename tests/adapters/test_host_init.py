@@ -1,0 +1,257 @@
+"""Tests split from orig_adapters.py."""
+
+from pathlib import Path
+
+import pytest
+
+from easy_x.domain.errors import (
+    ConfigError,
+    ExternalCommandError,
+)
+from easy_x.ports.system import CommandResult
+from tests.adapters.support import (
+    _LOW_MEMORY,
+    _NO_SWAP,
+    _SWAPS_HEADER,
+    _host_initializer,
+    _RecordingRunner,
+    _table,
+)
+
+
+def test_host_init_creates_swap_and_persists_fstab(tmp_path: Path) -> None:
+    swap_file = tmp_path / "swapfile"
+    swap_file.write_bytes(b"")
+    runner = _RecordingRunner()
+    initializer = _host_initializer(tmp_path, runner, {**_LOW_MEMORY, **_NO_SWAP})
+    (tmp_path / "fstab").write_text("UUID=abc / ext4 defaults 0 1\n", encoding="utf-8")
+    assert initializer.ensure_swap(swap_file=swap_file, swap_size_mb=64) is True
+    assert runner.calls == [
+        ("fallocate", "-l", "64M", str(swap_file)),
+        ("mkswap", str(swap_file)),
+        ("swapon", str(swap_file)),
+    ]
+    assert (tmp_path / "fstab").read_text(encoding="utf-8") == (
+        "UUID=abc / ext4 defaults 0 1\n/swapfile none swap sw 0 0\n".replace(
+            "/swapfile", str(swap_file)
+        )
+    )
+    swapped = _host_initializer(
+        tmp_path,
+        runner,
+        {
+            **_LOW_MEMORY,
+            Path("/proc/swaps"): (
+                f"Filename\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+                f"{swap_file}                          file\t\t1024\t\t0\t\t-2\n"
+            ),
+        },
+    )
+    assert swapped.ensure_swap(swap_file=swap_file, swap_size_mb=64) is False
+    assert (tmp_path / "fstab").read_text(encoding="utf-8").count("none swap sw 0 0") == 1
+
+
+def test_host_init_falls_back_to_dd_when_fallocate_fails(tmp_path: Path) -> None:
+    swap_file = tmp_path / "swapfile"
+    swap_file.write_bytes(b"")
+
+    def responder(argv: tuple[str, ...]) -> CommandResult:
+        if argv[0] == "fallocate":
+            return CommandResult(1, "", "Operation not supported")
+        return CommandResult(0, "", "")
+
+    runner = _RecordingRunner(responder)
+    initializer = _host_initializer(tmp_path, runner, {**_LOW_MEMORY, **_NO_SWAP})
+    assert initializer.ensure_swap(swap_file=swap_file, swap_size_mb=64) is True
+    assert runner.calls[1] == (
+        "dd",
+        "if=/dev/zero",
+        f"of={swap_file}",
+        "bs=1M",
+        "count=64",
+    )
+
+
+def test_host_init_skips_swap_on_large_or_swapped_hosts(tmp_path: Path) -> None:
+    runner = _RecordingRunner()
+    large = _host_initializer(
+        tmp_path, runner, {Path("/proc/meminfo"): "MemTotal:        4096000 kB\n"}
+    )
+    assert large.ensure_swap(swap_file=tmp_path / "swapfile") is False
+    swapped = _host_initializer(
+        tmp_path,
+        runner,
+        {
+            **_LOW_MEMORY,
+            Path("/proc/swaps"): (
+                f"{_SWAPS_HEADER}/swapfile                               "
+                "file\t\t1024\t\t0\t\t-2\n"
+            ),
+        },
+    )
+    assert swapped.ensure_swap(swap_file=tmp_path / "swapfile") is False
+    assert runner.calls == []
+
+
+def test_host_init_installs_apt_packages_after_update(tmp_path: Path) -> None:
+    runner = _RecordingRunner()
+    _host_initializer(tmp_path, runner).install_apt_packages(["ufw", "fail2ban"])
+    assert runner.calls == [
+        ("apt-get", "update"),
+        ("apt-get", "install", "-y", "--no-install-recommends", "ufw", "fail2ban"),
+    ]
+    assert runner.envs == [
+        {"DEBIAN_FRONTEND": "noninteractive"},
+        {"DEBIAN_FRONTEND": "noninteractive"},
+    ]
+
+
+def test_host_init_configures_and_restores_sysctl(tmp_path: Path) -> None:
+    runner = _RecordingRunner()
+    initializer = _host_initializer(tmp_path, runner)
+    initializer.configure_ipv4_and_bbr()
+    sysctl_file = tmp_path / "sysctl.d" / "99-easy_x.conf"
+    content = sysctl_file.read_text(encoding="utf-8")
+    assert "net.ipv6.conf.all.disable_ipv6 = 1" in content
+    assert "net.ipv4.tcp_congestion_control = bbr" in content
+    assert runner.calls == [("sysctl", "--system")]
+    initializer.configure_ipv4_and_bbr(enable_bbr=False)
+    assert "bbr" not in sysctl_file.read_text(encoding="utf-8")
+    assert runner.calls == [("sysctl", "--system"), ("sysctl", "--system")]
+
+
+def test_host_init_applies_ssh_port_and_verifies_effective_config(tmp_path: Path) -> None:
+    entries: dict[tuple[str, ...], CommandResult] = {
+        ("sshd", "-t"): CommandResult(0, "", ""),
+        ("sshd", "-T"): CommandResult(0, "port 22222\n", ""),
+    }
+    runner = _RecordingRunner(_table(entries))
+    initializer = _host_initializer(tmp_path, runner)
+    initializer.configure_ssh_port(22222)
+    dropin = tmp_path / "sshd_config.d" / "99-easy_x-port.conf"
+    assert dropin.read_text(encoding="utf-8") == "Port 22222\n"
+    assert runner.calls[-1] == ("systemctl", "reload", "ssh")
+
+
+@pytest.mark.parametrize("effective_ports", ["port 22\n"])
+def test_host_init_rejects_ssh_ports_that_do_not_take_effect(
+    tmp_path: Path, effective_ports: str
+) -> None:
+    entries: dict[tuple[str, ...], CommandResult] = {
+        ("sshd", "-t"): CommandResult(0, "", ""),
+        ("sshd", "-T"): CommandResult(0, effective_ports, ""),
+    }
+    runner = _RecordingRunner(_table(entries))
+    initializer = _host_initializer(tmp_path, runner)
+    with pytest.raises(ExternalCommandError):
+        initializer.configure_ssh_port(22222)
+    assert not (tmp_path / "sshd_config.d" / "99-easy_x-port.conf").exists()
+    assert ("systemctl", "reload", "ssh") not in runner.calls
+
+
+def test_host_init_accepts_a_base_image_that_also_keeps_port_22(tmp_path: Path) -> None:
+    entries: dict[tuple[str, ...], CommandResult] = {
+        ("sshd", "-t"): CommandResult(0, "", ""),
+        ("sshd", "-T"): CommandResult(0, "port 22\nport 22222\n", ""),
+    }
+    runner = _RecordingRunner(_table(entries))
+    _host_initializer(tmp_path, runner).configure_ssh_port(22222)
+    assert (tmp_path / "sshd_config.d" / "99-easy_x-port.conf").read_text(
+        encoding="utf-8"
+    ) == "Port 22222\n"
+    assert ("systemctl", "reload", "ssh") in runner.calls
+
+
+def test_host_init_configures_fail2ban(tmp_path: Path) -> None:
+    inactive = _RecordingRunner(
+        _table(
+            {
+                ("systemctl", "is-active", "--quiet", "fail2ban"): CommandResult(
+                    3, "inactive\n", ""
+                ),
+            }
+        )
+    )
+    initializer = _host_initializer(tmp_path, inactive)
+    initializer.configure_fail2ban(ssh_port=22222)
+    jail = tmp_path / "fail2ban" / "99-easy_x-sshd.conf"
+    assert jail.read_text(encoding="utf-8") == (
+        "[sshd]\nenabled = true\nport = 22222\nbanaction = ufw\n"
+    )
+    assert inactive.calls[-1] == ("systemctl", "enable", "--now", "fail2ban")
+
+    active = _RecordingRunner(
+        _table(
+            {
+                ("systemctl", "is-active", "--quiet", "fail2ban"): CommandResult(0, "active\n", ""),
+            }
+        )
+    )
+    _host_initializer(tmp_path, active).configure_fail2ban(ssh_port=22222)
+    assert active.calls[-1] == ("systemctl", "reload-or-restart", "fail2ban")
+    assert "port = 22222" in jail.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("probe", ["is-active", "is-enabled"])
+def test_host_init_refuses_to_migrate_while_ssh_socket_owns_the_port(
+    tmp_path: Path, probe: str
+) -> None:
+    entries: dict[tuple[str, ...], CommandResult] = {
+        ("systemctl", probe, "--quiet", "ssh.socket"): CommandResult(0, "", ""),
+        ("sshd", "-t"): CommandResult(0, "", ""),
+        ("sshd", "-T"): CommandResult(0, "port 22\n", ""),
+    }
+    initializer = _host_initializer(tmp_path, _RecordingRunner(_table(entries)))
+    with pytest.raises(ConfigError, match="ssh.socket"):
+        initializer.assert_ssh_port_changeable()
+    assert not (tmp_path / "sshd_config.d" / "99-easy_x-port.conf").exists()
+
+
+def test_host_init_allows_a_migration_without_socket_activation(tmp_path: Path) -> None:
+    entries: dict[tuple[str, ...], CommandResult] = {
+        ("systemctl", "is-active", "--quiet", "ssh.socket"): CommandResult(3, "", ""),
+        ("systemctl", "is-enabled", "--quiet", "ssh.socket"): CommandResult(1, "", ""),
+    }
+    _host_initializer(
+        tmp_path, _RecordingRunner(_table(entries))
+    ).assert_ssh_port_changeable()
+
+
+def test_host_init_backfills_fstab_for_an_already_active_swap(tmp_path: Path) -> None:
+    swap_file = tmp_path / "swapfile"
+    runner = _RecordingRunner()
+    initializer = _host_initializer(
+        tmp_path,
+        runner,
+        {
+            **_LOW_MEMORY,
+            Path("/proc/swaps"): f"{_SWAPS_HEADER}{swap_file}  file 1024 0 -2\n",
+        },
+    )
+    fstab = tmp_path / "fstab"
+    fstab.write_text("UUID=abc / ext4 defaults 0 1\n", encoding="utf-8")
+
+    assert initializer.ensure_swap(swap_file=swap_file, swap_size_mb=64) is False
+
+    assert fstab.read_text(encoding="utf-8") == (
+        f"UUID=abc / ext4 defaults 0 1\n{swap_file} none swap sw 0 0\n"
+    )
+    assert runner.calls == []
+
+
+def test_host_init_restores_an_existing_ssh_dropin_when_the_new_port_fails(
+    tmp_path: Path,
+) -> None:
+    entries: dict[tuple[str, ...], CommandResult] = {
+        ("sshd", "-t"): CommandResult(0, "", ""),
+        ("sshd", "-T"): CommandResult(0, "port 22\n", ""),
+    }
+    initializer = _host_initializer(tmp_path, _RecordingRunner(_table(entries)))
+    dropin = tmp_path / "sshd_config.d" / "99-easy_x-port.conf"
+    dropin.parent.mkdir(parents=True, exist_ok=True)
+    dropin.write_text("Port 22\n", encoding="utf-8")
+
+    with pytest.raises(ExternalCommandError):
+        initializer.configure_ssh_port(22222)
+
+    assert dropin.read_text(encoding="utf-8") == "Port 22\n"

@@ -58,6 +58,7 @@ _SUMMARY_FIELDS: tuple[str, ...] = (
     "subscription_domain",
     "cf_origin_domain",
 )
+_SHOW_HINT = "后续可随时手动执行 sudo easy_x show 再次查看订阅与节点信息"
 
 _EXIT_CODES: tuple[tuple[type[EasyXError], int], ...] = (
     (UserInputError, 2),  # 含 ValidationError
@@ -140,6 +141,18 @@ def _write_lines(out: TextIO, lines: Sequence[str]) -> None:
     for line in lines:
         out.write(line + "\n")
     out.flush()
+
+
+def _show_lines(info: lifecycle.ShowSummary) -> list[str]:
+    """The subscription and node disclosure shared by ``show`` and a finished install."""
+    return [
+        f"协议：{info.protocol.value}",
+        *(
+            f"订阅（{username}）：{url}"
+            for username, url in info.subscription_urls.items()
+        ),
+        *(f"节点：{uri}" for uri in info.node_uris),
+    ]
 
 
 def _read_bytes(container: ServiceContainer | None, path: Path) -> bytes:
@@ -253,6 +266,7 @@ def _cmd_install(
         container, tcp_acceleration=tcp_acceleration, ssh_port=ssh_port
     )
     answers = collect_install_answers(io, vars(args), http=container.http)
+    # 凭据收齐后逐步打印进度：每个安装步骤完成即输出一行，而不是装完才一次性汇报。
     result = install.run_install(
         container,
         install.InstallRequest.from_answers(
@@ -271,8 +285,10 @@ def _cmd_install(
             verify_public=bool(args.verify_public),
         ),
         confirm_takeover=partial(_confirm_dns_takeover, io),
+        on_step=lambda message: io.write(f"{message}\n"),
     )
     state = result.state
+    info = lifecycle.get_show_info(container)
     domains = {
         name: getattr(state, name)
         for name in _SUMMARY_FIELDS
@@ -284,9 +300,11 @@ def _cmd_install(
             {
                 "protocol": state.protocol.value,
                 "domains": domains,
+                "subscription_urls": dict(info.subscription_urls),
+                "node_uris": list(info.node_uris),
                 "warnings": list(result.warnings),
                 "cloud_inventory": list(result.retained_cloud_inventory),
-                "next": "easy_x show",
+                "next": _SHOW_HINT,
             },
         )
         return 0
@@ -297,7 +315,8 @@ def _cmd_install(
             *(f"{name}：{value}" for name, value in domains.items()),
             *(f"警告：{warning}" for warning in result.warnings),
             *(f"云资源：{entry}" for entry in result.retained_cloud_inventory),
-            "下一步：easy_x show",
+            *_show_lines(info),
+            _SHOW_HINT,
         ],
     )
     return 0
@@ -359,14 +378,7 @@ def _cmd_show(
             },
         )
         return 0
-    _write_lines(
-        out,
-        [
-            f"协议：{info.protocol.value}",
-            *(f"订阅（{username}）：{url}" for username, url in urls.items()),
-            *(f"节点：{uri}" for uri in info.node_uris),
-        ],
-    )
+    _write_lines(out, _show_lines(info))
     return 0
 
 

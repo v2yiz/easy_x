@@ -379,7 +379,7 @@ def test_function_discipline_is_enforced_across_the_package() -> None:
     imported_targets = {path: _imported_easy_x_targets(path, tree) for path, tree in trees.items()}
     protocol_names = _protocol_method_names(trees)
     test_names: set[str] = set()
-    for path in sorted(Path(__file__).resolve().parent.glob("*.py")):
+    for path in sorted(Path(__file__).resolve().parent.rglob("*.py")):
         names, attrs = _loads(ast.parse(path.read_text(encoding="utf-8")))
         test_names.update(names)
         test_names.update(attrs)

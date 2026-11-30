@@ -199,13 +199,16 @@ def run_install(
     request: InstallRequest,
     *,
     confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
+    on_step: Callable[[str], None] | None = None,
 ) -> InstallResult:
     """Install one topology, resuming an interrupted install or rolling local steps back.
 
     The steps below run in a fixed order and are deliberately written as one straight
     line pipeline: each one happens once per install, so a separate helper would only
-    add a name to read without ever being reused.
+    add a name to read without ever being reused. ``on_step`` gets one line after every
+    finished step, so a long install reports progress instead of staying silent.
     """
+    notify = (lambda _message: None) if on_step is None else on_step
     spec = get_topology(request.protocol)
     paths = container.paths
     # --- request validation -------------------------------------------------------
@@ -283,6 +286,7 @@ def run_install(
             arch=request.arch,
         )
         mode = init_result.marker.tcp_acceleration
+        notify("已完成：服务器初始化")
         journal = InstallJournal(store, container)
         progress = journal.start_or_resume(request.protocol)
         # --- install identity (resume compatible, otherwise fresh) -----------------
@@ -352,6 +356,7 @@ def run_install(
         local_warnings: list[str] = []
         try:
             container.host_init.install_apt_packages(tuple(packages))
+            notify("已完成：系统依赖安装")
             # --- cloud provisioning ------------------------------------------------
             progress = journal.record_stage(progress, "cloud")
             token = request.cf_token
@@ -362,6 +367,7 @@ def run_install(
                     raise ConfigError(
                         f"Cloudflare 区域 SSL 模式必须是 strict，当前为 {settings.ssl_mode}"
                     )
+            notify("已完成：Cloudflare 区域校验")
             origin_secret = (
                 SecretStr(secrets.token_urlsafe(32))
                 if spec.edge_guard == "origin_secret"
@@ -382,13 +388,16 @@ def run_install(
                     key_id, aws_secret, request.subscription_domain
                 )
                 progress = journal.record_cloud_resource(progress, f"aws:acm:{cert_arn}")
+                notify("已完成：ACM 证书申请")
                 for name, value in validation:
                     container.cloudflare.upsert_dns_record(
                         token, zone_id, record_type="CNAME", name=name, content=value,
                         proxied=False, confirm_takeover=confirm_takeover,
                     )
                     progress = journal.record_cloud_resource(progress, f"cloudflare:dns:{name}")
+                notify("已完成：ACM 验证 DNS 记录写入")
                 container.cloudfront.wait_acm_issued(key_id, aws_secret, cert_arn)
+                notify("已完成：ACM 证书签发")
                 distribution = converge_cloudfront_distribution(
                     container,
                     token,
@@ -415,6 +424,7 @@ def run_install(
                     aws_cloudfront_distribution_id=distribution.distribution_id,
                     aws_cloudfront_domain=distribution.domain_name,
                 )
+                notify("已完成：CloudFront 分配与回源/订阅 DNS 记录")
             else:
                 container.cloudflare.upsert_dns_record(
                     token,
@@ -428,6 +438,7 @@ def run_install(
                 progress = journal.record_cloud_resource(
                     progress, f"cloudflare:dns:{request.cf_node_domain}"
                 )
+                notify("已完成：CDN 节点 DNS 记录")
             if (
                 spec.direct_reality
                 and request.direct_domain is not None
@@ -445,6 +456,7 @@ def run_install(
                 progress = journal.record_cloud_resource(
                     progress, f"cloudflare:dns:{request.direct_domain}"
                 )
+                notify("已完成：直连域名 DNS 记录")
             progress = journal.record_local_step(progress, "certbot_lineages")
             if spec.cert_topology == "single_le":
                 container.certbot.issue_or_renew_dns_cf(
@@ -461,6 +473,7 @@ def run_install(
                 container.certbot.issue_or_renew_dns_cf(
                     CERTBOT_LINEAGE_CDN, (request.cf_node_domain,), cf_token=token
                 )
+            notify("已完成：TLS 证书签发")
             if spec.cf_rule_kind == "transform_rule_header":
                 if cloud.origin_header_secret is None:
                     raise ConfigError(f"{request.protocol.value} 缺少源站头密钥")
@@ -473,11 +486,14 @@ def run_install(
                 cloud = replace(
                     cloud, transform_ruleset_id=ruleset_id, transform_rule_id=rule_id
                 )
+                notify("已完成：Cloudflare Transform Rule 下发")
             # --- application runtime ----------------------------------------------
             progress = journal.record_stage(progress, "local")
             progress = journal.record_local_step(progress, "core_services")
             container.core_installer.install_caddy(arch=request.arch)
+            notify("已完成：Caddy 安装")
             container.core_installer.install_xray(arch=request.arch)
+            notify("已完成：Xray 安装")
             # --- state document ---------------------------------------------------
             private_key: SecretStr | None = None
             if spec.direct_reality:
@@ -595,6 +611,7 @@ def run_install(
                     container.fs.write_atomic(
                         paths.camouflage_dir / relative, content, mode=0o644
                     )
+                notify("已完成：伪装站点部署")
             # --- runtime units, subscription products and host access --------------
             container.write_proxy_config(state)
             container.systemd.install_units(
@@ -620,6 +637,7 @@ def run_install(
                 )
             )
             container.systemd.enable_and_start(container.proxy_unit(state))
+            notify("已完成：代理服务启动")
             if spec.traffic_guard and not container.fs.exists(container.userinfo_file()):
                 limit_bytes = DEFAULT_CDN_TRAFFIC_PROTECTION_GB * (1024**3)
                 container.fs.write_atomic(
@@ -630,7 +648,9 @@ def run_install(
             subscription = publish_subscription_transaction(
                 container, state, verify=False, reload_caddy=False
             )
+            notify("已完成：订阅产物发布")
             container.systemd.enable_and_start(CADDY_UNIT)
+            notify("已完成：Caddy 服务启动")
             progress = journal.record_local_step(progress, "maintenance_timers")
             maintenance = [
                 (
@@ -701,21 +721,28 @@ def run_install(
             container.systemd.install_units(maintenance)
             for timer in timer_names:
                 container.systemd.enable_and_start(timer)
+            notify("已完成：维护定时器启用")
             if spec.traffic_guard:
                 progress = journal.record_local_step(progress, "mangle")
                 container.mangle.ensure_rules()
+                notify("已完成：CDN 流量保护规则启用")
             progress = journal.record_local_step(progress, "ufw_rules")
             container.firewall.allow_tcp_port(PORT_PUBLIC_HTTPS)
+            notify("已完成：防火墙 443 放行")
             if spec.probe_log:
                 # After ufw on purpose: enabling the firewall rebuilds INPUT and would
                 # drop a LOG rule inserted before it.
                 progress = journal.record_local_step(progress, "probe_log")
                 ensure_probe_log_ready(container)
+                notify("已完成：GFW 探针日志规则启用")
             verify_local_deployment(container, state)
+            notify("已完成：本地部署校验")
             if request.verify_public:
                 verify_public_deployment(container, state)
+                notify("已完成：公网部署校验")
             store.save_cf_token(request.cf_token)
             store.save_state(state)
+            notify("已完成：安装状态保存")
         except BaseException as exc:
             latest = store.load_progress()
             report = journal.rollback_local(latest if latest is not None else progress)

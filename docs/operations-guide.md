@@ -112,6 +112,8 @@ sudo easy_x renew-cert
 
 ## 5. 订阅与多用户管理
 
+- **安装结束即披露**：`install` 在凭据收齐后按步骤逐行打印 `已完成：…` 进度，装完直接输出与 `show` 相同的订阅链接与节点 URI（`--json` 下为 `subscription_urls` / `node_uris`，`next` 给出复查提示），无需再手动执行 `show`；需要重新获取时随时 `sudo easy_x show`。
+
 准备包含 `allowedTokens`、`nodes` 与可选 `cdnEdgeAddress` 的 JSON 文件后执行：
 ```bash
 sudo easy_x edit-sub --config-file /path/to/sub-config.json
