@@ -277,6 +277,18 @@ class _Firewall:
         if self.fail_delete is not None:
             raise self.fail_delete
 
+class _Skyline:
+    """Skyline adapter double: records the applied mode instead of touching the host."""
+
+    def __init__(self, calls: _Calls) -> None:
+        self._calls = calls
+        self.status = "active"
+
+    def ensure_applied(self, *, arch: str) -> str:
+        self._calls.add(f"skyline:{arch}")
+        return self.status
+
+
 class _HostInit:
     def __init__(self, calls: _Calls, drop_in: Path) -> None:
         self._calls = calls
@@ -620,6 +632,7 @@ class _Host:
         self.runner = _Runner(self.calls)
         self.systemd = _Systemd(self.calls)
         self.firewall = _Firewall(self.calls)
+        self.skyline = _Skyline(self.calls)
         self.host_init = _HostInit(
             self.calls, root / 'etc' / 'ssh' / 'sshd_config.d' / '99-easy_x-port.conf'
         )
@@ -660,6 +673,7 @@ class _Host:
             systemd=self.systemd,  # type: ignore[arg-type]
             firewall=self.firewall,  # type: ignore[arg-type]
             host_init=self.host_init,  # type: ignore[arg-type]
+            skyline=self.skyline,  # type: ignore[arg-type]
             mangle=self.mangle,  # type: ignore[arg-type]
             probe_log=self.probe_log,  # type: ignore[arg-type]
             core_installer=self.cores,  # type: ignore[arg-type]
@@ -784,37 +798,21 @@ def _probe_log_text() -> str:
     sources = ("1.1.1.1", "1.1.1.1", "8.8.8.8", "8.8.8.8", "8.8.8.8", "9.9.9.9")
     return "\n".join(line(source) for source in sources) + "\n"
 
-def _install_argv(*extra: str) -> list[str]:
-    return [
-        "install",
-        "--ipv4",
-        "203.0.113.10",
-        "--cf-zone",
-        "example.com",
-        "--cf-node-domain",
-        "node.example.com",
-        "--cf-node-prefix",
-        "edge",
-        "--sub-download-name",
-        "main",
-        *extra,
-        "--json",
-    ]
-
 def _init_host(host: _Host, *, mode: str = "bbr", ssh_port: int | None = None) -> None:
-    argv = ["init", "--tcp-acceleration", mode, "--json"]
-    if ssh_port is not None:
-        argv.extend(["--ssh-port", str(ssh_port)])
-    code, out, err = _run(argv, host=host)
-    assert code == 0, err or out
-
-def _install_env() -> dict[str, str]:
-    return {
-        "EASY_X_CF_TOKEN": _CF_TOKEN,
-        "EASY_X_OWNER_TOKEN": _OWNER_TOKEN,
-        "EASY_X_AWS_ACCESS_KEY_ID": _AWS_KEY,
-        "EASY_X_AWS_SECRET_ACCESS_KEY": _AWS_SECRET,
-    }
+    """Run the interactive `init` flow with scripted answers."""
+    answers = [{"skyline": "1", "bbr": "2", "default": "3"}[mode]]
+    answers += ["3", str(ssh_port)] if ssh_port is not None else ["2"]
+    out = StringIO()
+    err = StringIO()
+    code = main(
+        ["init", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=_FakeIO(tty=True, lines=answers),
+        stdout=out,
+        stderr=err,
+    )
+    assert code == 0, err.getvalue() or out.getvalue()
 
 def _subscription_document(node_name: str) -> str:
     return json.dumps(

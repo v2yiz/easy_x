@@ -136,6 +136,16 @@ def reload_caddy(container: ServiceContainer) -> None:
         )
 
 
+def listening_tcp_ports(container: ServiceContainer) -> set[int]:
+    """Every TCP port ``ss`` reports as listening; a failing ``ss`` yields no ports."""
+    ports: set[int] = set()
+    for line in container.runner.run(["ss", "-ltnH"]).stdout.splitlines():
+        tokens = line.split()
+        if len(tokens) >= 4 and tokens[3].rpartition(":")[2].isdigit():
+            ports.add(int(tokens[3].rpartition(":")[2]))
+    return ports
+
+
 def read_camouflage_manifest(
     fs: FileStore, manifest_path: Path
 ) -> tuple[tuple[str, str | None], ...]:

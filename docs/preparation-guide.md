@@ -10,7 +10,7 @@
 | **模式 2 Reality + CloudFlare** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | 不需要 |
 
 > [!NOTE]
-> **订阅访问密码（Owner Token）无需提前准备**：`easy_x install` 会提示输入；直接回车自动生成单个 Token。需要多用户时粘贴 `{"user1": "token1", "user2": "token2"}`（单行或多行均可；用户名 1-64 位字母/数字/`._-`，Token 8-128 位字母/数字/`._~-`）。该提示明文回显，不希望回显时改用环境变量 `EASY_X_OWNER_TOKEN`（单个 Token 或 JSON）或 `EASY_X_ALLOWED_TOKENS`（仅 JSON）；两项只对 `easy_x install` 生效且不能同时设置，安装后增删改 Token 用 `easy_x edit-sub`（见[运维手册 §5](operations-guide.md)）。
+> **订阅访问密码（Owner Token）无需提前准备**：`easy_x install` 会提示输入；直接回车自动生成单个 Token。需要多用户时粘贴 `{"user1": "token1", "user2": "token2"}`（单行或多行均可；用户名 1-64 位字母/数字/`._-`，Token 8-128 位字母/数字/`._~-`）。该提示明文回显（便于粘贴与核对）；安装后增删改 Token 用 `easy_x edit-sub`（见[运维手册 §5](operations-guide.md)）。
 
 ---
 
@@ -59,7 +59,7 @@
 ### 1.4 本项目对域名的规划与要求
 
 - **全模式使用同一 Zone 下的一级子域名**：所有模式都使用同一个 Zone 下的子域名（如 `node.example.com`、`cf.example.com`），根域名（apex）本身仅用于托管 Zone，不作为节点/直连/订阅/回源域名——`easy_x install` 会直接拒绝等于 Zone 顶点的域名（卸载按后缀作用域清理记录，顶点会把整个 Zone 算进作用域）。
-- **切勿提前在控制台手动添加同名子域名 DNS 记录**：`easy_x` 在创建/更新 DNS 记录时会检查记录归属注释（`easy_x-managed`），若存在非 `easy_x` 管理的同名记录则默认拒绝覆盖并报错中止；交互终端下会先列出该记录并询问是否接管（见下一条），非交互环境一律拒绝。
+- **切勿提前在控制台手动添加同名子域名 DNS 记录**：`easy_x` 在创建/更新 DNS 记录时会检查记录归属注释（`easy_x-managed`），若存在非 `easy_x` 管理的同名记录则默认拒绝覆盖并报错中止；`install` / `apply-cloud` 都只支持交互运行，因此一定会在该记录处列出内容并询问是否接管（见下一条）；没有终端时直接拒绝执行。
 - **旧记录冲突清理**：若域名此前留有同名 A、AAAA 或 CNAME 记录（例如旧部署工具留下的），请在安装前先在 Cloudflare 控制台手动清理；也可以在安装/收敛进行到该记录时按终端提示现场选择是否接管并覆盖（接管后注释即变为 `easy_x-managed`，后续运行不再提示）。
 
 ---

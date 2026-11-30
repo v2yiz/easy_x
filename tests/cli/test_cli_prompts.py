@@ -11,35 +11,70 @@ from easy_x.domain.models import (
     SecretStr,
 )
 from tests.cli.support import (
+    _AWS_KEY,
     _AWS_SECRET,
     _CF_TOKEN,
     _OWNER_TOKEN,
     _FakeIO,
     _Host,
     _init_host,
-    _install_argv,
-    _install_env,
     _run,
 )
+
+# 模式 2：部署模式 → 根域名 → 直连域名 → 节点域名 → 两个节点名 → 订阅名 → Owner Token
+# → IPv4；CF Token 走不回显输入。
+_MODE_TWO_ANSWERS = [
+    "2",
+    "example.com",
+    "direct.example.com",
+    "node.example.com",
+    "direct-edge",
+    "edge",
+    "main",
+    _OWNER_TOKEN,
+    "203.0.113.10",
+]
+
+# 模式 1 把节点域名换成一个订阅域名，并在 CF Token 之后额外收 AWS 凭据。
+_MODE_ONE_ANSWERS = [
+    "1",
+    "example.com",
+    "direct.example.com",
+    "sub.example.com",
+    "direct-edge",
+    "edge",
+    "main",
+    _OWNER_TOKEN,
+    "203.0.113.10",
+    _AWS_KEY,
+]
+
+
+def _install(
+    host: _Host, lines: list[str], secrets: list[str], *extra: str
+) -> tuple[int, str, str, _FakeIO]:
+    """Run one scripted interactive install and return its exit code, streams and prompt log."""
+    io = _FakeIO(tty=True, lines=lines, secrets=secrets)
+    out = StringIO()
+    err = StringIO()
+    code = main(
+        ["install", *extra, "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+    return code, out.getvalue(), err.getvalue(), io
 
 
 def test_install_mode_two_hides_secrets(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
-    code, out, err = _run(
-        _install_argv(
-            "--protocol",
-            "reality-cloudflare",
-            "--direct-domain",
-            "direct.example.com",
-            "--direct-node-name",
-            "direct-edge",
-        ),
-        host=host,
-        env=_install_env(),
-    )
-    assert code == 0, err
+    code, out, err, _ = _install(host, _MODE_TWO_ANSWERS, [_CF_TOKEN])
+    assert code == 0, err or out
     assert _CF_TOKEN not in out
+    assert _CF_TOKEN not in err
     assert _AWS_SECRET not in out
     payload = json.loads(out)
     assert payload["protocol"] == "reality-cloudflare"
@@ -72,115 +107,38 @@ def test_install_asks_before_taking_over_a_foreign_dns_record(
     host = _Host(tmp_path / "root")
     _init_host(host)
     host.cloudflare.foreign = {"node.example.com"}
-    io = _FakeIO(
-        tty=True,
-        lines=[
-            "example.com",
-            "direct.example.com",
-            "node.example.com",
-            "direct-edge",
-            "edge",
-            "main",
-            _OWNER_TOKEN,
-            "203.0.113.10",
-            answer,
-        ],
-        secrets=[_CF_TOKEN],
-    )
-    out = StringIO()
-    err = StringIO()
-
-    code = main(
-        _install_argv(
-            "--protocol",
-            "reality-cloudflare",
-            "--direct-domain",
-            "direct.example.com",
-            "--direct-node-name",
-            "direct-edge",
-        ),
-        container=host.container,
-        is_root=lambda: True,
-        io=io,
-        stdout=out,
-        stderr=err,
-    )
-
-    assert code == expected_code, err.getvalue() or out.getvalue()
+    code, out, err, io = _install(host, [*_MODE_TWO_ANSWERS, answer], [_CF_TOKEN])
+    assert code == expected_code, err or out
     assert any(
         "node.example.com" in message and "接管并覆盖为 203.0.113.10" in message
         for message in io.written
     )
     assert host.paths.state_file.exists() is (expected_code == 0)
     if expected_code != 0:
-        assert "不属于 easy_x" in json.loads(out.getvalue())["error"]
+        assert "不属于 easy_x" in json.loads(out)["error"]
 
 
-def test_install_refuses_a_foreign_dns_record_without_a_terminal(tmp_path: Path) -> None:
+def test_install_requires_a_terminal(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    _init_host(host)
-    host.cloudflare.foreign = {"node.example.com"}
-    code, out, err = _run(
-        _install_argv(
-            "--protocol",
-            "reality-cloudflare",
-            "--direct-domain",
-            "direct.example.com",
-            "--direct-node-name",
-            "direct-edge",
-        ),
-        host=host,
-        env=_install_env(),
-    )
-    assert code == 6, err or out
-    assert "不属于 easy_x" in json.loads(out)["error"]
-
-
-def test_install_rejects_non_interactive_flag_and_invalid_protocol_in_chinese(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    host = _Host(tmp_path / "root")
-    code, out, _ = _run(["install", "--non-interactive"], host=host)
+    code, out, _ = _run(["install", "--json"], host=host)
     assert code == 2
-    assert out == ""
-    assert "--non-interactive" in capsys.readouterr().err
-
-    code, out, _ = _run(
-        _install_argv("--protocol", "reality-foo"),
-        host=host,
-        env=_install_env(),
-    )
-    assert code == 2
-    error = json.loads(out)["error"]
-    assert "部署模式无效" in error
-    assert "unknown protocol" not in error
+    assert "只支持交互安装" in json.loads(out)["error"]
+    assert host.calls.entries == []
+    assert not host.paths.state_file.exists()
+    assert not host.paths.host_init_marker_file.exists()
 
 
 def test_install_auto_initializes_uninitialized_host(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    code, out, err = _run(
-        _install_argv(
-            "--protocol",
-            "reality-cloudflare",
-            "--direct-domain",
-            "direct.example.com",
-            "--direct-node-name",
-            "direct-edge",
-            "--tcp-acceleration",
-            "bbr",
-            "--ssh-port",
-            "22222",
-        ),
-        host=host,
-        env=_install_env(),
-    )
+    code, out, err, _ = _install(host, [*_MODE_TWO_ANSWERS, "2"], [_CF_TOKEN])
     assert code == 0, err or out
     marker = host.state_store.load_host_init_marker()
     assert marker is not None
     assert marker.tcp_acceleration == "bbr"
-    assert marker.ssh_port == 22222
+    # SSH 端口不归 install 管：首次初始化保持现状，改端口用 sudo easy_x init。
+    assert marker.ssh_port is None
     assert "host.apt" in host.calls.entries
-    assert "host.ssh:22222" in host.calls.entries
+    assert not any(entry.startswith("host.ssh:") for entry in host.calls.entries)
     assert host.paths.state_file.exists()
 
 
@@ -190,7 +148,7 @@ def test_install_checks_the_host_before_asking_for_credentials(tmp_path: Path) -
     host.paths.ufw_snapshot_file.write_text("{}", encoding="utf-8")
 
     # tty=True 且没有脚本化答案：任何提问都会抛 AssertionError，故成功断言即证明未提问。
-    code, out, err = _run(_install_argv("--protocol", "reality-cloudflare"), host=host, tty=True)
+    code, out, err = _run(["install", "--json"], host=host, tty=True)
 
     assert code == 2, err or out
     assert "未显式指定 TCP 加速模式" in json.loads(out)["error"]
@@ -205,38 +163,20 @@ def test_install_reports_the_ssh_drop_in_port_before_asking_for_credentials(
     drop_in.parent.mkdir(parents=True, exist_ok=True)
     drop_in.write_text("Port 22222\n", encoding="utf-8")
 
-    code, out, err = _run(_install_argv("--protocol", "reality-cloudflare"), host=host, tty=True)
+    code, out, err = _run(["install", "--json"], host=host, tty=True)
 
     assert code == 2, err or out
-    assert "--ssh-port 22222" in json.loads(out)["error"]
+    error = json.loads(out)["error"]
+    assert "当前 Port 22222" in error
+    assert "sudo easy_x init" in error
 
 
-def test_install_mode_one_non_interactive_defaults_cf_origin_domain_to_direct_domain(
+def test_install_mode_one_derives_cf_domains_from_the_subscription_and_direct_domain(
     tmp_path: Path,
 ) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
-    argv = [
-        "install",
-        "--protocol",
-        "reality-cloudfront",
-        "--ipv4",
-        "203.0.113.10",
-        "--cf-zone",
-        "example.com",
-        "--direct-domain",
-        "direct.example.com",
-        "--direct-node-name",
-        "direct-edge",
-        "--subscription-domain",
-        "sub.example.com",
-        "--cf-node-prefix",
-        "edge",
-        "--sub-download-name",
-        "main",
-        "--json",
-    ]
-    code, out, err = _run(argv, host=host, env=_install_env())
+    code, out, err, _ = _install(host, _MODE_ONE_ANSWERS, [_CF_TOKEN, _AWS_SECRET])
     assert code == 0, err or out
     state = host.state_store.load_state()
     assert state.cf_origin_domain == "direct.example.com"
@@ -246,22 +186,10 @@ def test_install_mode_one_non_interactive_defaults_cf_origin_domain_to_direct_do
 def test_install_mode_one_reboot_hour_and_secrecy(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
-    argv = _install_argv(
-        "--protocol",
-        "reality-cloudfront",
-        "--direct-domain",
-        "direct.example.com",
-        "--direct-node-name",
-        "direct-edge",
-        "--subscription-domain",
-        "sub.example.com",
-        "--cf-origin-domain",
-        "origin.example.com",
-        "--reboot-hour",
-        "4",
+    code, out, err, _ = _install(
+        host, _MODE_ONE_ANSWERS, [_CF_TOKEN, _AWS_SECRET], "--reboot-hour", "4"
     )
-    code, out, err = _run(argv, host=host, env=_install_env())
-    assert code == 0, err
+    assert code == 0, err or out
     assert _CF_TOKEN not in out
     assert _AWS_SECRET not in out
     payload = json.loads(out)
@@ -283,31 +211,19 @@ def test_install_mode_one_reboot_hour_and_secrecy(tmp_path: Path) -> None:
 def test_install_text_output_discloses_the_subscription_links(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
-    code, out, err = _run(
-        [
-            "install",
-            "--protocol",
-            "reality-cloudflare",
-            "--ipv4",
-            "203.0.113.10",
-            "--cf-zone",
-            "example.com",
-            "--cf-node-domain",
-            "node.example.com",
-            "--cf-node-prefix",
-            "edge",
-            "--sub-download-name",
-            "main",
-            "--direct-domain",
-            "direct.example.com",
-            "--direct-node-name",
-            "direct-edge",
-        ],
-        host=host,
-        env=_install_env(),
+    out = StringIO()
+    err = StringIO()
+    code = main(
+        ["install"],
+        container=host.container,
+        is_root=lambda: True,
+        io=_FakeIO(tty=True, lines=_MODE_TWO_ANSWERS, secrets=[_CF_TOKEN]),
+        stdout=out,
+        stderr=err,
     )
-    assert code == 0, err
-    assert f"订阅（owner）：https://node.example.com/subscribe?token={_OWNER_TOKEN}" in out
-    assert "节点：vless://" in out
-    assert "后续可随时手动执行 sudo easy_x show" in out
-    assert _AWS_SECRET not in out
+    text = out.getvalue()
+    assert code == 0, err.getvalue() or text
+    assert f"订阅（owner）：https://node.example.com/subscribe?token={_OWNER_TOKEN}" in text
+    assert "节点：vless://" in text
+    assert "后续可随时手动执行 sudo easy_x show" in text
+    assert _AWS_SECRET not in text

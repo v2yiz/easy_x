@@ -1,7 +1,7 @@
 """Host initialization: the baseline that survives every application deployment."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -9,6 +9,7 @@ from easy_x.domain.constants import HOST_INIT_SCHEMA_VERSION
 from easy_x.domain.errors import ConfigError, ExternalCommandError, StateError, UserInputError
 from easy_x.domain.models import HostInitMarker, TcpAcceleration
 from easy_x.domain.validators import validate_tcp_acceleration
+from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import (
     ServiceContainer,
     install_skyline_setup_unit,
@@ -37,7 +38,7 @@ class HostInitResult:
     """Outcome of one `easy_x init` invocation."""
 
     marker: HostInitMarker
-    status: Literal["initialized", "already_initialized"]
+    status: Literal["initialized", "already_initialized", "ssh_port_changed"]
     warnings: tuple[str, ...] = ()
 
 
@@ -141,15 +142,15 @@ def _resolve_mode(
         return "skyline"
     # 半途失败会留下装前快照但没有标记：没有显式模式时不能静默回落 skyline。
     drop_in = _read_drop_in(container)
-    ssh_port_note = (
-        f"；已存在 {drop_in.path}，还需同时传入 --ssh-port {drop_in.port_hint}"
+    port_note = (
+        f"；已存在 {drop_in.path}（当前 Port {drop_in.port_hint}）"
         if drop_in is not None
         else ""
     )
     raise UserInputError(
         "未显式指定 TCP 加速模式：检测到半途中断的初始化残留"
         f"（{'、'.join(leftovers)}），不会默认回落 skyline；"
-        "请显式传入 --tcp-acceleration skyline|bbr|default 后重跑" + ssh_port_note
+        "请先运行 sudo easy_x init --force 以当前状态重建基线后再重跑" + port_note
     )
 
 
@@ -162,11 +163,12 @@ def _assert_ssh_port_replay(
         return
     if marker is not None and marker.ssh_port is not None:
         raise UserInputError(
-            f"检测到 {drop_in.path}；请显式传入 --ssh-port {marker.ssh_port} 以重放"
-            "（期望端口取自初始化标记）"
+            f"检测到 {drop_in.path}（当前 Port {drop_in.port_hint}）；"
+            "请先运行 sudo easy_x init 确认或迁移 SSH 端口"
         )
     raise UserInputError(
-        f"检测到 {drop_in.path}；请显式传入 --ssh-port {drop_in.port_hint} 以修复"
+        f"检测到 {drop_in.path}（当前 Port {drop_in.port_hint}）但没有初始化标记；"
+        "请先运行 sudo easy_x init --force 重建基线"
     )
 
 
@@ -175,20 +177,20 @@ def assert_init_ready(
     *,
     tcp_acceleration: TcpAcceleration | None = None,
     ssh_port: int | None = None,
-) -> None:
+) -> HostInitMarker | None:
     """Refuse an unusable host before ``install`` asks for credentials.
 
     Read-only mirror of what ``run_init`` enforces under the runtime lock: only the
     uncertainties that block the whole run are checked, so the operator is not asked to
     type every answer before being turned away. ``run_init`` stays authoritative.
+    Returns the existing marker so ``install`` can skip the one-time port question.
     """
     store = StateStore(container.fs, container.paths)
     marker = store.load_host_init_marker()
     if marker is not None:
         _assert_mode_unchanged(marker, tcp_acceleration)
         _assert_ssh_port_unchanged(marker, ssh_port)
-        require_initialized(container)
-        return
+        return require_initialized(container)
     _resolve_mode(
         container,
         store,
@@ -197,6 +199,7 @@ def assert_init_ready(
         tcp_acceleration=tcp_acceleration,
     )
     _assert_ssh_port_replay(container, marker=None, ssh_port=ssh_port)
+    return None
 
 
 def run_init(
@@ -292,6 +295,11 @@ def run_init(
             container.host_init.configure_ipv4_and_bbr(enable_bbr=mode == "bbr")
         ssh_ports = current_ssh_ports(container)
         if effective_port is not None:
+            # 端口被其它服务占着时 sshd 绑定会失败，reload 不一定报错却能把自己锁在外面。
+            if effective_port in listening_tcp_ports(container) and (
+                effective_port not in ssh_ports
+            ):
+                raise ConfigError(f"SSH 端口 {effective_port} 已被本机其它服务监听，拒绝迁移")
             container.firewall.allow_tcp_port(effective_port)
             container.host_init.configure_ssh_port(effective_port)
             ssh_ports = current_ssh_ports(container)
@@ -314,3 +322,33 @@ def run_init(
             ) from None
         store.save_host_init_marker(updated)
         return HostInitResult(marker=updated, status="initialized", warnings=tuple(warnings))
+
+
+def change_ssh_port(container: ServiceContainer, *, port: int) -> HostInitMarker:
+    """Move sshd to another port on an initialized host and record it in the marker.
+
+    The UFW rule goes in before sshd switches, exactly like the first initialization, so a
+    failed reload never leaves both the old and the new port unreachable.
+    """
+    if isinstance(port, bool) or not 1 <= port <= 65535:
+        raise UserInputError("ssh_port 必须是 1..65535 的整数")
+    paths = container.paths
+    store = StateStore(container.fs, paths)
+    with container.lock.acquire(paths.runtime_write_lock):
+        marker = require_initialized(container)
+        if port == marker.ssh_port:
+            return marker
+        current = current_ssh_ports(container)
+        if port not in current:
+            if port in listening_tcp_ports(container):
+                raise ConfigError(f"SSH 端口 {port} 已被本机其它服务监听，拒绝迁移")
+            container.host_init.assert_ssh_port_changeable()
+        container.firewall.allow_tcp_port(port)
+        container.host_init.configure_ssh_port(port)
+        for listening in current_ssh_ports(container):
+            container.firewall.allow_tcp_port(listening)
+        container.host_init.configure_fail2ban(ssh_port=port)
+        updated = replace(marker, ssh_port=port)
+        _verify_initialized(container, updated)
+        store.save_host_init_marker(updated)
+        return updated

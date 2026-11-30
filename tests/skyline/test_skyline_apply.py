@@ -47,22 +47,6 @@ def test_status_omits_skyline_for_a_bbr_deployment(tmp_path: Path) -> None:
     assert json.loads(out)["skyline_status"] is None
 
 
-def test_init_rejects_no_bbr_together_with_an_explicit_mode() -> None:
-    code, out, err = _run_cli(["init", "--no-bbr", "--tcp-acceleration", "bbr"])
-
-    assert code == 2
-    assert out == ""
-    assert "--no-bbr" in err
-
-
-def test_install_rejects_no_bbr_together_with_an_explicit_mode() -> None:
-    code, out, err = _run_cli(["install", "--no-bbr", "--tcp-acceleration", "bbr"])
-
-    assert code == 2
-    assert out == ""
-    assert "--no-bbr" in err
-
-
 def test_ensure_applied_reuses_a_healthy_install_without_any_download(tmp_path: Path) -> None:
     skyline, runner, http = _manager(tmp_path, _healthy_host())
     _installed_marker(tmp_path)

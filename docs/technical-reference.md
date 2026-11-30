@@ -41,11 +41,11 @@
   - 内存密钥统一包装为 `SecretStr`，`__str__` / `__repr__` / `__format__` 恒返回掩码；
   - `State.to_json_dict(include_secrets=False)` 用于 `easy_x status` 输出，脱敏所有 `SecretStr` 密钥、`allowedTokens`、`vless_uuid` / `vless_path` 以及外部聚合节点的 `uuid` / `path`；
   - `install-identity.json` 严格不含 `reality_private_key` 等运行密钥；
-  - 所有命令行均禁止通过参数传入密钥：Cloudflare API Token 与 AWS Secret Access Key 仅接受环境变量或隐藏交互输入（`getpass`）；订阅访问密码（Owner Token）在 `easy_x install` 中为明文交互输入（便于粘贴多用户 JSON，支持多行粘贴并在粘贴完整后自动识别），会留在终端回滚缓冲里，非交互场景推荐用环境变量注入；
+  - 所有命令行均禁止通过参数传入密钥：Cloudflare API Token 与 AWS Secret Access Key 仅接受环境变量或隐藏交互输入（`getpass`）；`install` 内这些凭据一律走隐藏输入（不读环境变量、也没有参数入口），环境变量通道只用于 `apply-cloud` / `purge-cloud` / `uninstall` 等后续命令；订阅访问密码（Owner Token）在 `easy_x install` 中为明文交互输入（便于粘贴多用户 JSON，支持多行粘贴并在粘贴完整后自动识别），会留在终端回滚缓冲里。
   - `easy_x install` 成功后会把与 `easy_x show` 相同的订阅链接（含订阅访问密码）与节点 URI 写到 stdout / `--json` 结果，这是刻意保留的凭据出示入口；安装进度日志与 `status` 输出仍全程脱敏，不打印任何密钥；
-  - 订阅访问密码支持单个 8-128 位 Token 或 `{"user": "token"}` 多用户 JSON：`EASY_X_OWNER_TOKEN` 接受两种形式，`EASY_X_ALLOWED_TOKENS` 只接受 JSON 对象，两者同时设置会直接报错；两项只在 `install` 阶段读取，安装后增删改用户 Token 走 `easy_x edit-sub`。`state.json` 的 `owner_token` 从该表派生（单 Token 时即该 Token，多用户时取字典序最小用户名的 Token），仅作 schema 兼容字段，没有特权语义。
+  - 订阅访问密码支持单个 8-128 位 Token 或 `{"user": "token"}` 多用户 JSON，只在 `install` 的交互提示里录入，安装后增删改用户 Token 走 `easy_x edit-sub`。`state.json` 的 `owner_token` 从该表派生（单 Token 时即该 Token，多用户时取字典序最小用户名的 Token），仅作 schema 兼容字段，没有特权语义。
 - **核心下载与校验**：Caddy 固定 `2.11.9` 与内置 SHA-512；Xray Core 取官方 `latest` Release，解压前用随同 Release 发布的 `.dgst` 校验 SHA-256，写入后执行 `xray version` 自检。摘要与二进制同源（GitHub Release），因此该链路只提供传输完整性与版本自检，**不构成对上游发布链被攻破的防护**。
-- **云资源归属守卫**：Cloudflare DNS 更新与删除以记录注释前缀（`easy_x`）为唯一归属凭证，删除时还要求记录名落在本次卸载/清理的作用域内；CloudFront 分发要求 `Comment` 精确等于 `easy_x-managed`；ACM 证书要求 `easy_x-managed=true` 标签才会被复用与删除（用户自备的同域名证书只会在新签发时并存，不会被冒领或删除）。非同归属的同名记录默认拒绝覆盖；`install` / `apply-cloud` 碰到这类记录时会在该记录处停下逐条询问（列出类型、名字、当前内容与注释），确认后才接管；接管的那次 PATCH 会同时写入 `easy_x-managed` 注释，使后续运行按自有记录幂等收敛，不再询问。非交互（无终端）环境一律拒绝，需先在 Cloudflare 控制台删除该记录或修改其注释。
+- **云资源归属守卫**：Cloudflare DNS 更新与删除以记录注释前缀（`easy_x`）为唯一归属凭证，删除时还要求记录名落在本次卸载/清理的作用域内；CloudFront 分发要求 `Comment` 精确等于 `easy_x-managed`；ACM 证书要求 `easy_x-managed=true` 标签才会被复用与删除（用户自备的同域名证书只会在新签发时并存，不会被冒领或删除）。非同归属的同名记录默认拒绝覆盖；`install` / `apply-cloud` 碰到这类记录时会在该记录处停下逐条询问（列出类型、名字、当前内容与注释），确认后才接管；接管的那次 PATCH 会同时写入 `easy_x-managed` 注释，使后续运行按自有记录幂等收敛，不再询问；没有终端时一律报错拒绝（不存在非交互放行）。两边都要求先在 Cloudflare 控制台删除该记录或修改其注释才会被接管。
 - **安装原子锁与阶段回滚**：写操作统一经 `flock` 文件锁（`/var/lib/easy_x/runtime-write.lock`）串行化；安装进度记录于 `/var/lib/easy_x/install-progress.json`，本地步骤失败时按逆序精准回滚（UFW 快照恢复、systemd、mangle、probe-log、伪装站受管清单、二进制文件）。非关键步骤失败只记为告警且不阻断后续清理；关键步骤失败同理，整轮回滚仍会把每个已登记步骤跑完，失败项逐条记入 `non_critical_errors`（卸载路径据此以退出码 `8` 结束并保留 `state.json`，所以修好后重跑即可重试）。失败信息同时列出未清理的步骤与已建云端资源；提交成功后的锚点删除在事务区外，删除失败不会回滚已完成安装。检查点文件（`cdn-traffic.json`）损坏时移到 `cdn-traffic.json.invalid` 并按阻断处理，不会因重新计数而静默解封。
 - **探测规则持久化**：`GFW_CHK` 的 iptables `LOG` 规则只存在于当前内核，因此安装/`apply` 会写入并启用 `easy_x-probe-log.service`（oneshot，`After=ufw.service`，执行 `easy_x probe-log-apply`），开机时幂等重建；卸载与安装回滚一并移除该单元。
 
@@ -63,7 +63,7 @@
   - 默认回退 → 通用 Base64 节点列表；
   - `&node=all` → 合并 `SubscriptionConfig.nodes` 中的外部聚合节点。
 - **固定 4 份产物**：`base64.txt` / `base64-all.txt` / `mihomo.yaml` / `mihomo-all.yaml`。
-- **订阅名称**：Mihomo 响应的 `Content-Disposition` 下载名直接用 `sub_download_name`，**不带 `.yaml` 后缀**，客户端因此把该名字直接显示为订阅名；默认 `EASY-X`，安装交互或 `--sub-download-name` 可改（仅字母/数字/`._-`，1-64 位）。磁盘上的产物文件名不受影响（仍是上述 4 个固定名）。
+- **订阅名称**：Mihomo 响应的 `Content-Disposition` 下载名直接用 `sub_download_name`，**不带 `.yaml` 后缀**，客户端因此把该名字直接显示为订阅名；默认 `EASY-X`，只能在安装交互里改（仅字母/数字/`._-`，1-64 位）。磁盘上的产物文件名不受影响（仍是上述 4 个固定名）。
 
 ---
 
@@ -77,8 +77,10 @@
 | 应用部署 | `easy_x install` | Caddy/Xray 二进制与单元、证书 lineage、订阅产物、伪装站受管文件、维护 timer、mangle 链、probe-log、`443` 规则、`state.json` | `journal.py` 的 `APPLICATION_STEP_ORDER` 逆序补偿；`uninstall`/`cleanup-partial` 同样只回滚本阶段 |
 
 - 初始化标记 `/var/lib/easy_x/host-init.json`（`0600`）：`{"schema_version": 1, "tcp_acceleration": "skyline|bbr|default", "ssh_port": <int|null>}`。`ssh_port` 用显式 `null` 表示“未做过 SSH 端口迁移”，三个键必须齐备，未知键、缺键或类型不符均为 `StateError`。
-- `install` 的初始化衔接（`workflows/host_init.py::assert_init_ready` / `run_init` / `require_initialized`）：`install` 在**交互提问之前**先跑一次只读前置校验（标记可解析与参数一致 → 半成品残留需要显式 `--tcp-acceleration` → SSH drop-in 需要显式 `--ssh-port` → 已初始化主机的不变量），不通过就直接退出，不收集任何凭据；未存在标记时由 `install` 自动按默认（或本次传入的 `--tcp-acceleration` / `--ssh-port`）完成主机初始化并落盘标记；已存在标记时校验不变量：标记可解析 → 低内存主机有已激活 swap → sysctl 文件与运行值符合模式 → `sshd -T` 监听标记端口且 drop-in 双向一致（存在 ⇔ 标记非空）→ Fail2ban jail 与 `min(sshd -T 端口)` 一致且服务 active → UFW active 且 `/etc/default/ufw` 的 `IPV6` 不为 `yes`（ufw 读取时统一转小写并去掉引号，`IPV6="NO"` 同样视为关闭 IPv6；缺行时不启用 IPv6） → 装前快照可解析。任一不符以退出码 `4` 拒绝；前置校验只是提前反馈，真正的权威校验仍在 `run_init` 的 `runtime-write.lock` 内重做；Skyline 健康、证书与核心二进制等应用态不在其中。
+- `install` 的初始化衔接（`workflows/host_init.py::assert_init_ready` / `run_init` / `require_initialized`）：`install` 在**交互提问之前**先跑一次只读前置校验（标记可解析 → 半途残留拒绝并要求先 `sudo easy_x init --force` → 有 SSH drop-in 但没有标记时要求先 `sudo easy_x init` → 已初始化主机的不变量），不通过就直接退出，不收集任何凭据；未存在标记时由 `install` 以交互方式回答加速模式后完成主机初始化并落盘标记（SSH 端口保持现状）；已存在标记时校验不变量：标记可解析 → 低内存主机有已激活 swap → sysctl 文件与运行值符合模式 → `sshd -T` 监听标记端口且 drop-in 双向一致（存在 ⇔ 标记非空）→ Fail2ban jail 与 `min(sshd -T 端口)` 一致且服务 active → UFW active 且 `/etc/default/ufw` 的 `IPV6` 不为 `yes`（ufw 读取时统一转小写并去掉引号，`IPV6="NO"` 同样视为关闭 IPv6；缺行时不启用 IPv6） → 装前快照可解析。任一不符以退出码 `4` 拒绝；前置校验只是提前反馈，真正的权威校验仍在 `run_init` 的 `runtime-write.lock` 内重做；Skyline 健康、证书与核心二进制等应用态不在其中。
 - `tcp_acceleration` 的真源是标记；`state.json` 保留部署时的快照供 `apply`/`status` 使用。`easy_x tcp-resume` 只读标记，因此未安装或已卸载主机的待重启加速也能续装（`easy_x-skyline-setup.service` 的条件是标记 + `kernel-reboot-required`）。
+- `install` 与 `init` 都是纯交互命令：`_cmd_install` / `_cmd_init` 在第一行就拒绝非终端（`UserInputError`，退出码 `2`），既没有参数化安装也没有 `--non-interactive`；`install` 的全部部署值由 `collect_install_answers` 逐个提示（不读 `--protocol` / `--ipv4` / 域名等参数，也不读安装期环境变量），随后在无标记时调 `prompt_tcp_acceleration`（默认 `skyline`）。
+- SSH 端口**不属于安装流程**：`install` 首次初始化固定传 `ssh_port=None`（保持现有端口），迁移只发生在 `sudo easy_x init`。`cli/prompts.py::prompt_ssh_port` 的选项 `1` 固定为 `22222`、`2` 返回 `None` 表示不动、`3` 要求 `1024-65535` 且不在保留端口表里，也不得与本机已有监听冲突（判定取 `workflows/_common.py::listening_tcp_ports` 的 `ss -ltnH`，sshd 自己已在听的端口视为保持现状）。已初始化主机上 `init` 只做端口迁移：`workflows/host_init.py::change_ssh_port` 在写锁内复用同一顺序（UFW 放行 → drop-in + `sshd -t` / `-T` → reload → 按 `sshd -T` 全部端口放行 → Fail2ban jail → 复核不变量 → 更新标记），失败时 drop-in 回滚、旧端口继续可用。
 - 损坏的装前快照在重建前会先另存 `ufw-preinstall.snapshot.json.invalid.bak`（`0600`，不参与校验、不随卸载删除）；备份位已被不同内容占用时拒绝重建并零变更。
 
 ---
@@ -114,7 +116,7 @@
 
 ## 5. TCP 加速：Skyline Speeder、Zabbly 内核与 `fq` 队列
 
-1. **模式解析**：加速模式由主机初始化解析并写入 `/var/lib/easy_x/host-init.json` 的 `tcp_acceleration`（真源），`install` 从标记取值写入 `state.json` 的快照字段供 `apply`/`status` 使用；首次未初始化时 `install` 与 `init` 均接受 `--tcp-acceleration` / `--no-bbr` / `--ssh-port`，已存在标记时传参不得与标记冲突。
+1. **模式解析**：加速模式由主机初始化解析并写入 `/var/lib/easy_x/host-init.json` 的 `tcp_acceleration`（真源），`install` 从标记取值写入 `state.json` 的快照字段供 `apply`/`status` 使用；首次未初始化时 `install` 与 `init` 都通过交互提问确定模式（`install` 只问模式，端口由后续 `init` 负责），已存在标记时不再提问、也不允许切换。
 2. **单一 sysctl 来源**：`adapters/skyline.py` 与 `adapters/host_init.py` 共用 `/etc/sysctl.d/99-easy_x.conf`。`skyline` 模式下先由 `HostInitializer` 写入 IPv6 禁用项（`enable_bbr=False`），再由 `SkylineManager.apply_tcp_tuning()` 覆盖为 IPv6 + `fq` + 保守 TCP 参数（**不写** `tcp_congestion_control = bbr`），避免第二个文件按字典序被覆盖。
 3. **内核门控**：运行内核 `< 6.12` 时先配置 Zabbly 6.12+ LTS 内核（`adapters/zabbly.py` 校验 `/etc/os-release` 代号、GPG 主密钥指纹、`boot/vmlinuz-*zabbly*` 与 initrd；apt 失败回滚 sources/keyring 后重跑一次 `apt-get update`，内核装好但镜像/initrd 验收失败时一并卸回 `linux-zabbly`，临时密钥文件在 `finally` 中删除，`update-grub` 的返回值会校验），写入 `/var/lib/easy_x/kernel-reboot-required` 并返回 `pending_reboot`；启用 UEFI Secure Boot 时直接拒绝。
 4. **物理队列**：`ensure_physical_fq()` 由 `ip -o -4 route show to default` 取默认出口网卡，用标准库 `json.loads` 解析 `tc -j qdisc`（不依赖 `jq`），仅在可逆无类队列且无 `tc` 过滤器时快照到 `/var/lib/easy_x/qdisc-backups/` 后替换为 `fq`，失败按快照回滚。快照只在文件不存在时写入，反复 `apply` 不会把「安装前队列」覆盖成 `fq`。

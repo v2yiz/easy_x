@@ -10,7 +10,7 @@ from dataclasses import asdict
 from functools import partial
 from importlib import metadata
 from pathlib import Path
-from typing import TextIO, cast
+from typing import TextIO
 
 from easy_x.adapters.core_installer import resolve_local_arch
 from easy_x.adapters.fs import AtomicFileStore
@@ -25,6 +25,8 @@ from easy_x.cli.prompts import (
     env_credential,
     prompt_confirm,
     prompt_secret,
+    prompt_ssh_port,
+    prompt_tcp_acceleration,
     prompt_text,
 )
 from easy_x.domain.errors import (
@@ -36,10 +38,11 @@ from easy_x.domain.errors import (
     UserInputError,
     VerificationError,
 )
-from easy_x.domain.models import SecretStr, TcpAcceleration
+from easy_x.domain.models import SecretStr
 from easy_x.domain.topology import get_topology
 from easy_x.ports.cloud import DnsRecord
 from easy_x.workflows import cloud_purge, host_init, install, lifecycle, traffic_guard, uninstall
+from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
@@ -173,56 +176,54 @@ def _resolve_arch(explicit: str | None) -> str:
 
 
 def _require_confirmation(io: PromptIO, args: argparse.Namespace, label: str) -> None:
-    if prompt_confirm(
-        io, label, assume_yes=bool(args.yes), non_interactive=bool(args.non_interactive)
-    ):
+    if prompt_confirm(io, label, assume_yes=bool(args.yes)):
         return
     raise UserInputError("需要 --yes 或交互确认后才执行该操作")
 
 
-def _confirm_dns_takeover(
-    io: PromptIO, record: DnsRecord, new_content: str, *, non_interactive: bool = False
-) -> bool:
+def _confirm_dns_takeover(io: PromptIO, record: DnsRecord, new_content: str) -> bool:
     """Ask before overwriting a same-name DNS record easy_x does not own."""
     return prompt_confirm(
         io,
         f"DNS 记录 {record.record_type} {record.name} 已存在且不属于 easy_x"
         f"（当前内容 {record.content}，注释 {record.comment or '空'}），"
         f"接管并覆盖为 {new_content}",
-        non_interactive=non_interactive,
     )
-
-
-def _add_init_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--tcp-acceleration", choices=("skyline", "bbr", "default"))
-    parser.add_argument("--no-bbr", action="store_true")
-    parser.add_argument("--ssh-port", type=int)
-
-
-def _parse_init_options(args: argparse.Namespace) -> tuple[TcpAcceleration | None, int | None]:
-    if args.no_bbr and args.tcp_acceleration in {"skyline", "bbr"}:
-        raise UserInputError("--no-bbr 与 --tcp-acceleration 不能同时指定")
-    if args.ssh_port is not None and not 1 <= args.ssh_port <= 65535:
-        raise UserInputError("--ssh-port 必须位于 1..65535")
-    tcp_acceleration = (
-        None if args.tcp_acceleration is None else cast(TcpAcceleration, args.tcp_acceleration)
-    )
-    if args.no_bbr:
-        tcp_acceleration = "default"
-    return tcp_acceleration, args.ssh_port
 
 
 def _cmd_init(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
-    tcp_acceleration, ssh_port = _parse_init_options(args)
-    result = host_init.run_init(
-        container,
-        tcp_acceleration=tcp_acceleration,
-        ssh_port=ssh_port,
-        arch=_resolve_arch(args.arch),
-        force=bool(args.force),
-    )
+    if not io.is_tty():
+        raise UserInputError("init 只支持交互运行：请在终端中运行")
+    current_ports = host_init.current_ssh_ports(container)
+    listening_ports = listening_tcp_ports(container)
+    try:
+        existing = StateStore(container.fs, container.paths).load_host_init_marker()
+    except (ConfigError, StateError):
+        if not args.force:
+            raise
+        existing = None
+    if existing is None:
+        result = host_init.run_init(
+            container,
+            tcp_acceleration=prompt_tcp_acceleration(io),
+            ssh_port=prompt_ssh_port(
+                io, current_ports=current_ports, listening_ports=listening_ports
+            ),
+            arch=_resolve_arch(args.arch),
+            force=bool(args.force),
+        )
+    else:
+        chosen = prompt_ssh_port(
+            io, current_ports=current_ports, listening_ports=listening_ports
+        )
+        result = host_init.HostInitResult(marker=existing, status="already_initialized")
+        if chosen is not None and chosen != existing.ssh_port:
+            result = host_init.HostInitResult(
+                marker=host_init.change_ssh_port(container, port=chosen),
+                status="ssh_port_changed",
+            )
     marker = result.marker
     if args.json:
         _write_json(
@@ -239,11 +240,11 @@ def _cmd_init(
     _write_lines(
         out,
         [
-            (
-                "服务器初始化已完成（无需变更）"
-                if result.status == "already_initialized"
-                else "服务器初始化已完成"
-            ),
+            {
+                "already_initialized": "服务器初始化已完成（无需变更）",
+                "ssh_port_changed": f"SSH 端口已迁到 {marker.ssh_port}",
+                "initialized": "服务器初始化已完成",
+            }[result.status],
             *(f"警告：{warning}" for warning in result.warnings),
             "下一步：sudo easy_x install",
         ],
@@ -256,14 +257,15 @@ def _cmd_install(
 ) -> int:
     if args.camouflage_seed < 1:
         raise UserInputError("--camouflage-seed 必须 >= 1")
-    tcp_acceleration, ssh_port = _parse_init_options(args)
+    if not io.is_tty():
+        raise UserInputError("install 只支持交互安装：请在终端中运行")
     if StateStore(container.fs, container.paths).state_exists():
         raise StateError("已存在 state.json，拒绝覆盖已安装节点")
     # 主机初始化是否可用不依赖交互答案：先校验，避免填完凭据才被拒。
-    host_init.assert_init_ready(
-        container, tcp_acceleration=tcp_acceleration, ssh_port=ssh_port
-    )
-    answers = collect_install_answers(io, vars(args), http=container.http)
+    marker = host_init.assert_init_ready(container)
+    answers = collect_install_answers(io, http=container.http)
+    # 加速模式只在首次初始化时问；SSH 端口不归安装管，改端口用 sudo easy_x init。
+    tcp_acceleration = None if marker is not None else prompt_tcp_acceleration(io)
     # 凭据收齐后逐步打印进度：每个安装步骤完成即输出一行，而不是装完才一次性汇报。
     result = install.run_install(
         container,
@@ -276,7 +278,6 @@ def _cmd_install(
             aws_secret_access_key=answers.aws_secret_access_key,
             arch=_resolve_arch(args.arch),
             tcp_acceleration=tcp_acceleration,
-            ssh_port=ssh_port,
             scheduled_reboot_hour=args.reboot_hour,
             camouflage=args.camouflage,
             camouflage_seed=args.camouflage_seed,
@@ -399,7 +400,6 @@ def _cmd_apply(
 def _cmd_apply_cloud(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
-    non_interactive = bool(args.non_interactive)
     current = StateStore(container.fs, container.paths).load_state()
     aws_key_id: str | None = None
     aws_secret: SecretStr | None = None
@@ -410,16 +410,15 @@ def _cmd_apply_cloud(
             "AWS Secret Access Key",
             env_var=AWS_SECRET_ENV,
             required=False,
-            non_interactive=non_interactive,
         )
         if aws_key_id is None and aws_secret is not None:
-            aws_key_id = prompt_text(io, "AWS Access Key ID", non_interactive=non_interactive)
+            aws_key_id = prompt_text(io, "AWS Access Key ID")
     state = lifecycle.apply_cloud(
         container,
         cf_token=_env_secret(io, CF_TOKEN_ENV),
         aws_access_key_id=aws_key_id,
         aws_secret_access_key=aws_secret,
-        confirm_takeover=partial(_confirm_dns_takeover, io, non_interactive=non_interactive),
+        confirm_takeover=partial(_confirm_dns_takeover, io),
     )
     if args.json:
         _write_json(
@@ -663,14 +662,9 @@ def _cmd_probe_log_apply(
 def _cmd_purge_cloud(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
-    non_interactive = bool(args.non_interactive)
     _require_confirmation(io, args, "将删除 easy_x 拥有的云资源，确认继续")
-    zone = prompt_text(
-        io, "Cloudflare 区域", default=args.zone, non_interactive=non_interactive
-    )
-    cf_token = prompt_secret(
-        io, "Cloudflare API Token", env_var=CF_TOKEN_ENV, non_interactive=non_interactive
-    )
+    zone = prompt_text(io, "Cloudflare 区域", default=args.zone)
+    cf_token = prompt_secret(io, "Cloudflare API Token", env_var=CF_TOKEN_ENV)
     if cf_token is None:
         raise UserInputError("purge-cloud 需要 Cloudflare API Token")
     report = cloud_purge.run_purge_cloud(
@@ -708,7 +702,7 @@ def _cmd_uninstall(
     _require_confirmation(io, args, "将删除云资源并回滚本机配置，确认继续")
     aws_key_id = env_credential(io, AWS_KEY_ID_ENV)
     aws_password = _env_secret(io, AWS_SECRET_ENV)
-    if (aws_key_id is None or aws_password is None) and io.is_tty() and not args.non_interactive:
+    if (aws_key_id is None or aws_password is None) and io.is_tty():
         # AWS 凭据不像 Cloudflare Token 那样落盘，交互卸载只能现场问，否则云端清不掉。
         state = StateStore(container.fs, container.paths).load_state()
         if get_topology(state.protocol).cdn_provider == "cloudfront":
@@ -775,22 +769,10 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     init_parser = _add_json(sub.add_parser("init", help="初始化服务器（swap、TCP、SSH、防火墙）"))
-    _add_init_options(init_parser)
     init_parser.add_argument("--arch", choices=("amd64", "arm64"))
     init_parser.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
     install_parser = sub.add_parser("install", help="安装一种拓扑")
-    install_parser.add_argument("--protocol", help="协议名或模式编号 1-2")
-    install_parser.add_argument("--ipv4", help="VPS 公网 IPv4")
-    install_parser.add_argument("--cf-zone", help="Cloudflare 区域")
-    install_parser.add_argument("--cf-node-domain", help="节点域名")
-    install_parser.add_argument("--cf-node-prefix", help="节点名")
-    install_parser.add_argument("--sub-download-name", help="订阅下载名")
-    install_parser.add_argument("--direct-domain", help="直连域名")
-    install_parser.add_argument("--direct-node-name", help="直连节点名")
-    install_parser.add_argument("--subscription-domain", help="订阅域名")
-    install_parser.add_argument("--cf-origin-domain", help="回源域名")
     install_parser.add_argument("--arch", choices=("amd64", "arm64"))
-    _add_init_options(install_parser)
     install_parser.add_argument("--reboot-hour", type=int, choices=range(24))
     install_parser.add_argument(
         "--camouflage", choices=("studio", "docs", "login", "status"), default="studio"
@@ -812,8 +794,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--unblock", action="store_true", help="解除未超额的保护性流量阻断并重建本机配置"
     )
 
-    apply_cloud_parser = _add_json(sub.add_parser("apply-cloud", help="收敛云端资源"))
-    apply_cloud_parser.add_argument("--non-interactive", action="store_true")
+    _add_json(sub.add_parser("apply-cloud", help="收敛云端资源"))
 
     edit_parser = _add_json(sub.add_parser("edit-sub", help="发布新的订阅配置"))
     edit_parser.add_argument("--config-file", required=True)
@@ -841,17 +822,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     cleanup_parser = _add_json(sub.add_parser("cleanup-partial", help="回滚未完成的安装"))
     cleanup_parser.add_argument("--yes", action="store_true")
-    cleanup_parser.add_argument("--non-interactive", action="store_true")
 
     purge_parser = _add_json(sub.add_parser("purge-cloud", help="无本地状态清理云资源"))
     purge_parser.add_argument("--yes", action="store_true")
-    purge_parser.add_argument("--non-interactive", action="store_true")
     purge_parser.add_argument("--zone", help="Cloudflare 区域")
     purge_parser.add_argument("--domain", action="append", default=[], metavar="FQDN")
 
     uninstall_parser = _add_json(sub.add_parser("uninstall", help="卸载并清理云资源"))
     uninstall_parser.add_argument("--yes", action="store_true")
-    uninstall_parser.add_argument("--non-interactive", action="store_true")
     return parser
 
 

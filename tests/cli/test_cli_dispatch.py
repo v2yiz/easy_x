@@ -36,8 +36,6 @@ from tests.cli.support import (
     _FakeIO,
     _Host,
     _init_host,
-    _install_argv,
-    _install_env,
     _mode1_state,
     _mode2_state,
     _progress,
@@ -132,19 +130,15 @@ def test_apply_cloud_asks_before_taking_over_a_foreign_dns_record(tmp_path: Path
     )
 
 
-def test_apply_cloud_non_interactive_never_asks_about_takeover(tmp_path: Path) -> None:
+def test_apply_cloud_refuses_a_takeover_without_a_terminal(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_mode2_state())
     host.cloudflare.foreign = {"node.example.com"}
-    # tty=True 且无脚本化答案：任何提示都会抛 AssertionError，故退出码 6 即证明未提问。
     code, out, err = _run(
-        ["apply-cloud", "--non-interactive", "--json"],
-        host=host,
-        tty=True,
-        env={"EASY_X_CF_TOKEN": _CF_TOKEN},
+        ["apply-cloud", "--json"], host=host, env={"EASY_X_CF_TOKEN": _CF_TOKEN}
     )
-    assert code == 6, err or out
-    assert "不属于 easy_x" in json.loads(out)["error"]
+    assert code == 2, err or out
+    assert "需要在终端中确认" in json.loads(out)["error"]
 
 
 def test_apply_publishes_local_products(tmp_path: Path) -> None:
@@ -205,7 +199,7 @@ def test_apply_cloud_converges_the_zone(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_mode2_state())
     code, out, err = _run(
-        ["apply-cloud", "--non-interactive", "--json"],
+        ["apply-cloud", "--json"],
         host=host,
         env={"EASY_X_CF_TOKEN": _CF_TOKEN},
     )
@@ -260,15 +254,25 @@ def test_apply_cloud_keeps_the_converged_distribution_when_a_later_step_fails(
     # 直连域名的接管被拒：失败发生在分发收敛之后。
     host.cloudflare.foreign = {"direct.example.com"}
 
-    code, out, err = _run(
-        ["apply-cloud", "--json"],
-        host=host,
+    io = _FakeIO(
+        tty=True,
+        lines=["n"],  # 拒绝接管直连云记录
         env={
             "EASY_X_CF_TOKEN": _CF_TOKEN,
             "EASY_X_AWS_ACCESS_KEY_ID": _AWS_KEY,
             "EASY_X_AWS_SECRET_ACCESS_KEY": _AWS_SECRET,
         },
     )
+    out_stream, err_stream = StringIO(), StringIO()
+    code = main(
+        ["apply-cloud", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out_stream,
+        stderr=err_stream,
+    )
+    out, err = out_stream.getvalue(), err_stream.getvalue()
 
     assert code == 6, err or out
     assert host.state_store.load_state().aws_cloudfront_distribution_id == "dist-1"
@@ -436,15 +440,25 @@ def test_purge_cloud_passes_aws_credentials_to_both_listings(tmp_path: Path) -> 
         ),
     )
 
-    code, out, err = _run(
-        ["purge-cloud", "--zone", "example.com", "--yes", "--json"],
-        host=host,
+    io = _FakeIO(
+        tty=True,
+        lines=[""],
         env={
             "EASY_X_CF_TOKEN": _CF_TOKEN,
             "EASY_X_AWS_ACCESS_KEY_ID": _AWS_KEY,
             "EASY_X_AWS_SECRET_ACCESS_KEY": _AWS_SECRET,
         },
     )
+    out_stream, err_stream = StringIO(), StringIO()
+    code = main(
+        ["purge-cloud", "--zone", "example.com", "--yes", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out_stream,
+        stderr=err_stream,
+    )
+    out, err = out_stream.getvalue(), err_stream.getvalue()
 
     assert code == 0, err
     assert f"aws:acm:{orphan_arn}" in json.loads(out)["deleted"]
@@ -578,11 +592,17 @@ def test_purge_cloud_deletes_scoped_records(tmp_path: Path) -> None:
             comment="easy_x-managed",
         ),
     )
-    code, out, err = _run(
+    io = _FakeIO(tty=True, lines=[""], env={"EASY_X_CF_TOKEN": _CF_TOKEN})
+    out_stream, err_stream = StringIO(), StringIO()
+    code = main(
         ["purge-cloud", "--zone", "example.com", "--yes", "--json"],
-        host=host,
-        env={"EASY_X_CF_TOKEN": _CF_TOKEN},
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out_stream,
+        stderr=err_stream,
     )
+    out, err = out_stream.getvalue(), err_stream.getvalue()
     assert code == 0, err
     assert json.loads(out)["deleted"] == ["cloudflare:dns:node.example.com"]
 
@@ -804,19 +824,30 @@ def test_cleanup_partial_json_reports_failed_steps(tmp_path: Path) -> None:
 def test_edit_sub_rejects_an_invalid_document_without_touching_state(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
-    code, _, err = _run(
-        _install_argv(
-            "--protocol",
-            "reality-cloudflare",
-            "--direct-domain",
+    install_io = _FakeIO(
+        tty=True,
+        lines=[
+            "2",
+            "example.com",
             "direct.example.com",
-            "--direct-node-name",
+            "node.example.com",
             "direct-edge",
-        ),
-        host=host,
-        env=_install_env(),
+            "edge",
+            "main",
+            _OWNER_TOKEN,
+            "203.0.113.10",
+        ],
+        secrets=[_CF_TOKEN],
     )
-    assert code == 0, err
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=install_io,
+        stdout=StringIO(),
+        stderr=StringIO(),
+    )
+    assert code == 0
     before = host.paths.state_file.read_bytes()
     config = tmp_path / "subscription.json"
     config.write_text(

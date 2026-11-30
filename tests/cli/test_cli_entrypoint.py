@@ -4,13 +4,16 @@ import json
 import os
 import re
 import sys
+from io import StringIO
 from pathlib import Path
 
 import pytest
 
+from easy_x.cli.app import main
 from easy_x.domain.errors import CloudApiError, ExternalCommandError
 from tests.cli.support import (
     _CF_TOKEN,
+    _FakeIO,
     _Host,
     _mode1_state,
     _probe_log_text,
@@ -146,11 +149,17 @@ def test_external_command_error_maps_to_exit_code_five(tmp_path: Path) -> None:
 def test_cloud_api_error_maps_to_exit_code_six(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.cloudflare.fail_verify = CloudApiError("zone 校验失败")
-    code, out, err = _run(
+    io = _FakeIO(tty=True, lines=[""], env={"EASY_X_CF_TOKEN": _CF_TOKEN})
+    out_stream, err_stream = StringIO(), StringIO()
+    code = main(
         ["purge-cloud", "--zone", "example.com", "--yes", "--json"],
-        host=host,
-        env={"EASY_X_CF_TOKEN": _CF_TOKEN},
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out_stream,
+        stderr=err_stream,
     )
+    out = out_stream.getvalue()
     assert code == 6
     assert "zone 校验失败" in json.loads(out)["error"]
 
@@ -202,8 +211,8 @@ def test_unexpected_error_maps_to_exit_code_one_without_leaking_details(
 )
 def test_destructive_commands_refuse_without_confirmation(tmp_path: Path, argv: list[str]) -> None:
     host = _Host(tmp_path / "root")
-    code, out, err = _run([*argv, "--non-interactive"], host=host)
+    code, out, err = _run(argv, host=host)
     assert code == 2
     assert out == ""
-    assert "--yes" in err
+    assert "需要在终端中确认" in err
     assert host.calls.entries == []

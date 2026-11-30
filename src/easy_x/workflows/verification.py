@@ -14,6 +14,7 @@ from easy_x.domain.constants import (
 from easy_x.domain.errors import ConfigError, EasyXError, VerificationError
 from easy_x.domain.models import State
 from easy_x.domain.topology import ProtocolId, get_topology, required_listen_ports
+from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import CADDY_UNIT, ServiceContainer
 
 _SUBSCRIBE_PROBE = "/subscribe?token=invalid"
@@ -47,16 +48,6 @@ def _origin_guard_headers(state: State) -> dict[str, str]:
     return {ORIGIN_KEY_HEADER: secret.reveal()}
 
 
-def _listening_ports(container: ServiceContainer) -> set[int]:
-    """Every TCP port `ss` reports as listening."""
-    ports: set[int] = set()
-    for line in container.runner.run(["ss", "-ltnH"]).stdout.splitlines():
-        tokens = line.split()
-        if len(tokens) >= 4 and tokens[3].rpartition(":")[2].isdigit():
-            ports.add(int(tokens[3].rpartition(":")[2]))
-    return ports
-
-
 def verify_local_deployment(
     container: ServiceContainer, state: State, *, blocked: bool = False
 ) -> VerificationReport:
@@ -77,12 +68,12 @@ def verify_local_deployment(
     ]
     skip_port = PORT_LOCAL_CDN_BACKEND if blocked else None
     required = [port for port in required_listen_ports(state.protocol) if port != skip_port]
-    listening = _listening_ports(container)
+    listening = listening_tcp_ports(container)
     for _ in range(_READY_POLL_ATTEMPTS - 1):
         if set(required) <= listening:
             break
         container.clock.sleep(_READY_POLL_SECONDS)
-        listening = _listening_ports(container)
+        listening = listening_tcp_ports(container)
     for port in required:
         checks.append((f"listen_{port}", port in listening, f"端口 {port} 未监听"))
     cert_topology = get_topology(state.protocol).cert_topology

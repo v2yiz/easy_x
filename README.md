@@ -39,10 +39,10 @@ Host *
 
 全模式均使用单 `443` 端口，同时提供直连（VLESS Reality）与 CDN 备选链路：
 
-| 模式 | `--protocol` | 链路协议 | 所需凭据 |
+| 模式 | 交互选项 | 链路协议 | 所需凭据 |
 | :--- | :--- | :--- | :--- |
-| **1. Reality + CloudFront** | `reality-cloudfront` | VLESS Reality + WebSocket | Cloudflare Token + AWS 密钥 |
-| **2. Reality + CloudFlare** | `reality-cloudflare` | VLESS Reality + XHTTP | Cloudflare Token |
+| **1. Reality + CloudFront** | `1` | VLESS Reality + WebSocket | Cloudflare Token + AWS 密钥 |
+| **2. Reality + CloudFlare** | `2` | VLESS Reality + XHTTP | Cloudflare Token |
 
 > [!WARNING]
 > - **模式 2** 通过 Cloudflare CDN 代理流量，违反其服务条款，存在封号风险。
@@ -56,7 +56,7 @@ Host *
 bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh) install
 ```
 
-> 需 `root` 权限，普通用户请先执行 `sudo -i` 切至 `root` 后运行。自定义 SSH 端口或 BBR 加速等参数，见 [运维与排障指南](docs/operations-guide.md) 与 `easy_x install --help`。
+> 需 `root` 权限，普通用户请先执行 `sudo -i` 切至 `root` 后运行，且必须在**交互终端**里执行（没有终端会直接拒绝；本工具没有非交互模式）。所有部署值都在问答里输入，最后问 TCP 加速模式（`1` skyline 默认 / `2` bbr / `3` 不加速）。SSH 端口**不归安装管**，需要迁移时单独运行 `sudo easy_x init` 选择新端口（`1` 迁到 `22222` 默认、`2` 保持现状、`3` 手工输入），迁移后必须在云厂商安全组放行新端口。详见 [运维与排障指南](docs/operations-guide.md) 与 `easy_x install --help`。
 
 ---
 

@@ -24,6 +24,7 @@ from tests.cli.support import (
     _FakeIO,
     _Host,
     _Http,
+    _init_host,
     _run,
 )
 
@@ -42,6 +43,7 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
             "main",
             _OWNER_TOKEN,
             "203.0.113.10",
+            "2",  # 加速模式 bbr
         ],
         secrets=[_CF_TOKEN],
     )
@@ -49,7 +51,7 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
     err = StringIO()
 
     code = main(
-        ["install", "--tcp-acceleration", "bbr", "--json"],
+        ["install", "--json"],
         container=host.container,
         is_root=lambda: True,
         io=io,
@@ -61,7 +63,7 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
     rendered = "".join(io.written)
     assert "1. reality-cloudfront" in rendered
     assert "2. reality-cloudflare" in rendered
-    assert rendered.index("1. reality-cloudfront") < rendered.index("部署模式（1-2 或协议名）")
+    assert rendered.index("1. reality-cloudfront") < rendered.index("部署模式（1-2，默认 1）")
     assert rendered.index("直连域名") < rendered.index("CDN 节点域名")
     assert rendered.index("CDN 节点域名") < rendered.index("直连节点名称")
     assert rendered.index("直连节点名称") < rendered.index("CDN 节点名称")
@@ -104,8 +106,8 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
     io = _FakeIO(
         tty=True,
         lines=[
-            "9",  # invalid mode number -> retries
-            "reality-foo",  # unknown protocol name -> retries in Chinese
+            "9",  # 非法编号 -> 重新提问
+            "reality-foo",  # 不再接受协议名 -> 再次重新提问
             "1",  # reality-cloudfront
             "bad-zone",  # invalid fqdn -> retries
             "example.com",
@@ -119,6 +121,7 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
             _OWNER_TOKEN,
             "",  # accept auto-detected IPv4 ("203.0.113.10")
             _AWS_KEY,
+            "2",  # 加速模式 bbr
         ],
         secrets=[_CF_TOKEN, _AWS_SECRET],
     )
@@ -126,7 +129,7 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
     err = StringIO()
 
     code = main(
-        ["install", "--tcp-acceleration", "bbr", "--json"],
+        ["install", "--json"],
         container=host.container,
         is_root=lambda: True,
         io=io,
@@ -139,7 +142,7 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
     assert "CDN 节点域名" not in rendered
     assert "回源域名" not in rendered
     assert "VPS 公网 IPv4（默认 203.0.113.10）" in rendered
-    assert "部署模式无效（请输入 1、2 或协议名）" in rendered
+    assert "输入无效：请输入 1 或 2" in rendered
     assert "unknown protocol" not in rendered
     assert "Cloudflare 根域名格式无效（请填写合法域名，如 example.com）" in rendered
     assert "cf_zone" not in rendered
@@ -197,6 +200,7 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
             "easy_x",
             _OWNER_TOKEN,
             "203.0.113.10",
+            "2",  # 加速模式 bbr
         ],
         secrets=[_CF_TOKEN],
     )
@@ -204,7 +208,7 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
     err = StringIO()
 
     code = main(
-        ["install", "--tcp-acceleration", "bbr", "--json"],
+        ["install", "--json"],
         container=host.container,
         is_root=lambda: True,
         io=io,
@@ -262,6 +266,7 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
             "",  # auto-generate owner_token
             "",  # default detected ipv4 ("203.0.113.10")
             _AWS_KEY,
+            "2",  # 加速模式 bbr
         ],
         secrets=[_CF_TOKEN, _AWS_SECRET],
     )
@@ -269,7 +274,7 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
     err = StringIO()
 
     code = main(
-        ["install", "--tcp-acceleration", "bbr", "--json"],
+        ["install", "--json"],
         container=host.container,
         is_root=lambda: True,
         io=io,
@@ -279,7 +284,7 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
 
     assert code == 0, err.getvalue() or out.getvalue()
     rendered = "".join(io.written)
-    assert "部署模式（1-2 或协议名）（默认 1）" in rendered
+    assert "部署模式（1-2，默认 1）" in rendered
     assert "直连域名（一级子域名，如 direct.example.com）（默认 direct.example.com）" in rendered
     assert "默认 sub.example.com" in rendered
     assert "直连节点名称（客户端显示名，如 reality）（默认 reality）" in rendered
@@ -338,6 +343,7 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
             "",  # default sub_download_name ("EASY-X")
             "",  # auto-generate owner token
             "203.0.113.10",
+            "2",  # 加速模式 bbr
         ],
         secrets=[_CF_TOKEN],
     )
@@ -345,7 +351,7 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
     err = StringIO()
 
     code = main(
-        ["install", "--tcp-acceleration", "bbr", "--json"],
+        ["install", "--json"],
         container=host.container,
         is_root=lambda: True,
         io=io,
@@ -383,6 +389,7 @@ def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> No
             "",  # 空行结束未闭合的粘贴 -> 报错重来
             *json.dumps({"bob": _ALICE_TOKEN, "alice": _OWNER_TOKEN}, indent=2).splitlines(),
             "203.0.113.10",
+            "2",  # 加速模式 bbr
         ],
         secrets=[_CF_TOKEN],
     )
@@ -390,7 +397,7 @@ def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> No
     err = StringIO()
 
     code = main(
-        ["install", "--tcp-acceleration", "bbr", "--json"],
+        ["install", "--json"],
         container=host.container,
         is_root=lambda: True,
         io=io,
@@ -420,22 +427,25 @@ def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> No
         assert secret not in err.getvalue()
 
 
-def test_install_interactive_env_token_table_skips_the_owner_token_prompt(
+def test_install_interactive_reprompts_when_the_token_table_has_an_invalid_username(
     tmp_path: Path,
 ) -> None:
     host = _Host(tmp_path / "root")
     io = _FakeIO(
         tty=True,
-        env={"EASY_X_ALLOWED_TOKENS": json.dumps({"bob": _ALICE_TOKEN, "alice": _OWNER_TOKEN})},
         lines=[
             "2",
             "example.com",
-            "",  # default direct_domain ("direct.example.com")
-            "",  # default cf_node_domain ("node.example.com")
-            "",  # default direct_node_name ("reality")
-            "",  # default cf_node_prefix ("cdn")
-            "",  # default sub_download_name ("EASY-X")
+            "direct.example.com",
+            "node.example.com",
+            "direct-edge",
+            "edge",
+            "main",
+            '{"bad user": "tokentoken123"}',  # 非法用户名 -> 报错重问，不能中止安装
+            '{"alice": "' + _ALICE_TOKEN + '"}',
             "203.0.113.10",
+            "2",  # 加速模式 bbr
+            "2",  # 加速模式 bbr
         ],
         secrets=[_CF_TOKEN],
     )
@@ -443,7 +453,7 @@ def test_install_interactive_env_token_table_skips_the_owner_token_prompt(
     err = StringIO()
 
     code = main(
-        ["install", "--tcp-acceleration", "bbr", "--json"],
+        ["install", "--json"],
         container=host.container,
         is_root=lambda: True,
         io=io,
@@ -452,10 +462,9 @@ def test_install_interactive_env_token_table_skips_the_owner_token_prompt(
     )
 
     assert code == 0, err.getvalue() or out.getvalue()
-    assert "订阅访问密码" not in "".join(io.written)
+    assert "输入无效：" in "".join(io.written)
     state = host.state_store.load_state()
-    assert set(state.subscription_config.allowed_tokens) == {"alice", "bob"}
-    assert state.owner_token.reveal() == _OWNER_TOKEN
+    assert state.subscription_config.allowed_tokens == {"alice": SecretStr(_ALICE_TOKEN)}
 
 
 def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
@@ -475,6 +484,7 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
             '{"alice": "' + _ALICE_TOKEN + '",}',  # 尾逗号：完整但畸形，不得当成未闭合
             _OWNER_TOKEN,
             "203.0.113.10",
+            "2",  # 加速模式 bbr
         ],
         secrets=[_CF_TOKEN],
     )
@@ -482,7 +492,7 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
     err = StringIO()
 
     code = main(
-        ["install", "--tcp-acceleration", "bbr", "--json"],
+        ["install", "--json"],
         container=host.container,
         is_root=lambda: True,
         io=io,
@@ -497,3 +507,207 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
     assert host.state_store.load_state().subscription_config.allowed_tokens == {
         "owner": SecretStr(_OWNER_TOKEN)
     }
+
+
+def _fresh_install_lines(acceleration_answer: str, *extra: str) -> list[str]:
+    """Fresh-host answers: mode 2 fields, then the acceleration question."""
+    return [
+        "2",
+        "example.com",
+        "direct.example.com",
+        "node.example.com",
+        "direct-edge",
+        "edge",
+        "main",
+        _OWNER_TOKEN,
+        "203.0.113.10",
+        acceleration_answer,
+        *extra,
+    ]
+
+
+def test_install_interactive_acceleration_defaults_to_skyline(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(tty=True, lines=_fresh_install_lines(""), secrets=[_CF_TOKEN])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert "加速模式（1-3，默认 1）" in "".join(io.written)
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.tcp_acceleration == "skyline"
+    assert any(entry.startswith("skyline:") for entry in host.calls.entries)
+
+
+def test_install_interactive_acceleration_accepts_bbr(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(tty=True, lines=_fresh_install_lines("2"), secrets=[_CF_TOKEN])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.tcp_acceleration == "bbr"
+    assert "host.sysctl:True" in host.calls.entries
+    assert not any(entry.startswith("skyline:") for entry in host.calls.entries)
+
+
+def test_install_interactive_acceleration_rejects_unknown_and_accepts_no_acceleration(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(tty=True, lines=_fresh_install_lines("9", "3"), secrets=[_CF_TOKEN])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert "输入无效：请输入 1、2 或 3" in "".join(io.written)
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.tcp_acceleration == "default"
+    assert "host.sysctl:False" in host.calls.entries
+
+
+def _init_answers(acceleration_answer: str, port_answer: str) -> list[str]:
+    """`easy_x init` answers: acceleration mode first, then the SSH port question."""
+    return [acceleration_answer, port_answer]
+
+
+def test_init_interactive_migrates_the_ssh_port_by_default(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(tty=True, lines=_init_answers("2", ""))  # bbr + 回车默认迁到 22222
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["init", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.tcp_acceleration == "bbr"
+    assert marker.ssh_port == 22222
+    assert "host.ssh:22222" in host.calls.entries
+    assert "SSH 端口选项（1-3）" in "".join(io.written)
+
+
+def test_init_interactive_can_keep_the_current_port(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(tty=True, lines=_init_answers("2", "2"))
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["init", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.ssh_port is None
+    assert not any(entry.startswith("host.ssh:") for entry in host.calls.entries)
+
+
+def test_init_interactive_moves_the_port_on_an_initialized_host(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr")
+    before = host.state_store.load_host_init_marker()
+    assert before is not None and before.ssh_port is None
+
+    io = _FakeIO(tty=True, lines=["3", "22443"])  # 手输 22443
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["init", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.ssh_port == 22443
+    assert marker.tcp_acceleration == "bbr"
+    assert "host.ssh:22443" in host.calls.entries
+    assert "host.fail2ban:22443" in host.calls.entries
+
+
+def test_init_interactive_rejects_reserved_privileged_and_busy_ports(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.runner.listen_ports.add(22000)
+    io = _FakeIO(
+        tty=True,
+        lines=["2", "3", "3306", "3", "22", "3", "²", "3", "22000", "3", "22222"],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["init", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "3306 是 easy_x 或常见服务占用的端口" in rendered
+    assert "1024-65535" in rendered
+    assert "22000 已被本机其它服务监听" in rendered
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.ssh_port == 22222
+
+
+def test_init_requires_a_terminal(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    code, out, _ = _run(["init", "--json"], host=host)
+    assert code == 2
+    assert "只支持交互运行" in json.loads(out)["error"]
+    assert host.calls.entries == []

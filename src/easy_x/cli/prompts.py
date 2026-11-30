@@ -5,13 +5,18 @@ import json
 import os
 import secrets
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol, TypeVar
 
 from easy_x.adapters.cloudflare import validate_cf_token
+from easy_x.domain.constants import (
+    PORT_LOCAL_CDN_BACKEND,
+    PORT_LOCAL_REALITY_CAMOUFLAGE,
+    PORT_PUBLIC_HTTPS,
+)
 from easy_x.domain.errors import EasyXError, UserInputError, ValidationError
-from easy_x.domain.models import SecretStr
+from easy_x.domain.models import SecretStr, TcpAcceleration
 from easy_x.domain.topology import TOPOLOGIES, ProtocolId, get_topology
 from easy_x.domain.validators import (
     is_ssrf_private_ipv4,
@@ -75,13 +80,10 @@ def prompt_text(
     *,
     default: str | None = None,
     validator: Callable[[str], str] | None = None,
-    non_interactive: bool = False,
 ) -> str:
-    """Return a text value from the flag default, the terminal, or fail fast."""
-    if non_interactive or not io.is_tty():
-        if default is None:
-            raise UserInputError(f"非交互模式缺少必填项：{label}")
-        return default if validator is None else validator(default)
+    """Return one text answer from the terminal; no terminal means no answer."""
+    if not io.is_tty():
+        raise UserInputError(f"需要在终端中交互输入：{label}")
     hint = "" if default is None else f"（默认 {default}）"
     while True:
         answer = io.read_line(f"{label}{hint}: ").strip()
@@ -105,9 +107,8 @@ def prompt_secret(
     default: str | None = None,
     required: bool = True,
     validator: Callable[[SecretStr], object] | None = None,
-    non_interactive: bool = False,
 ) -> SecretStr | None:
-    """Return a secret from the environment, default or hidden prompt, never from argv."""
+    """Return a secret from the environment or a hidden prompt, never from argv."""
     if env_var is not None:
         from_env = io.get_env(env_var)
         if from_env is not None and from_env.strip():
@@ -115,11 +116,8 @@ def prompt_secret(
             if validator is not None:
                 validator(secret)
             return secret
-    if non_interactive or not io.is_tty():
-        if default is None:
-            if required:
-                raise UserInputError(f"非交互模式缺少必填项：{label}")
-            return None
+    if not io.is_tty():
+        raise UserInputError(f"需要在终端中交互输入：{label}")
         secret = SecretStr(default)
         if validator is not None:
             validator(secret)
@@ -148,68 +146,115 @@ def prompt_confirm(
     label: str,
     *,
     assume_yes: bool = False,
-    non_interactive: bool = False,
 ) -> bool:
     """Return whether a destructive action may proceed."""
     if assume_yes:
         return True
-    if non_interactive or not io.is_tty():
-        return False
+    if not io.is_tty():
+        raise UserInputError(f"需要在终端中确认：{label}")
     return io.read_line(f"{label} [y/N]: ").strip().lower() in {"y", "yes"}
 
 
-class _IncompleteTokenTable(UserInputError):
-    """A pasted multi-line token table is still open; the prompt keeps reading the paste."""
+_SSH_PORT_DEFAULT = 22222
+
+_ACCELERATION_CHOICES: tuple[tuple[TcpAcceleration, str], ...] = (
+    (
+        "skyline",
+        "Skyline Speeder（推荐；内核低于 6.12 会先装 Zabbly 内核，"
+        "重启后 sudo easy_x tcp-resume 续装）",
+    ),
+    ("bbr", "内核自带 BBR + fq（不引入外部组件）"),
+    ("default", "不加速（只禁用 IPv6）"),
+)
+
+# 1-1023 全是特权/常见服务端口，这里再挡掉 easy_x 自己要绑的端口与常见服务端口。
+_RESERVED_SSH_PORTS = frozenset(
+    {
+        PORT_PUBLIC_HTTPS,
+        PORT_LOCAL_CDN_BACKEND,
+        PORT_LOCAL_REALITY_CAMOUFLAGE,
+        1433,
+        1521,
+        2181,
+        2375,
+        3000,
+        3306,
+        5000,
+        5432,
+        5601,
+        6379,
+        6443,
+        8000,
+        8009,
+        8080,
+        8081,
+        8443,
+        8888,
+        9000,
+        9090,
+        9200,
+        9418,
+        11211,
+        15672,
+        27017,
+    }
+)
 
 
-def parse_token_table(raw: str, *, allow_single_token: bool) -> dict[str, SecretStr]:
-    """Parse one access token or a ``{"user": "token"}`` JSON object into a token table."""
-    candidate = raw.strip()
-    if not candidate:
-        raise ValidationError("订阅访问密码不能为空")
-    if candidate.startswith("{"):
-        try:
-            pairs = json.loads(candidate, object_pairs_hook=list)
-        except json.JSONDecodeError as exc:
-            # A paste is still in progress when the parser ran out of buffer; anything it
-            # rejected before the end is a genuinely malformed document.
-            if exc.pos >= len(candidate):
-                raise _IncompleteTokenTable("订阅访问密码的 JSON 未闭合") from None
-            raise ValidationError(
-                '订阅访问密码解析失败（应为 {"用户": "Token"} 的 JSON 对象）'
-            ) from None
-        if not isinstance(pairs, list) or not all(
-            isinstance(pair, tuple) and len(pair) == 2 for pair in pairs
-        ):
-            raise ValidationError('订阅访问密码必须是 JSON 对象（{"用户": "Token"}）')
-        if len(dict(pairs)) != len(pairs):
-            raise ValidationError("订阅访问密码含重复用户名")
-        return validate_allowed_tokens(dict(pairs))
-    if not allow_single_token:
-        raise ValidationError(
-            f'{ALLOWED_TOKENS_ENV} 必须是 JSON 对象（{{"用户": "Token"}}）'
+def prompt_tcp_acceleration(io: PromptIO) -> TcpAcceleration:
+    """Ask which TCP acceleration mode the host initialization should apply."""
+    io.write("TCP 加速模式（首次初始化时确定，之后不支持切换）：\n")
+    modes: dict[str, TcpAcceleration] = {}
+    for index, (mode, note) in enumerate(_ACCELERATION_CHOICES, start=1):
+        modes[str(index)] = mode
+        io.write(f"  {index}. {mode} - {note}\n")
+    while True:
+        answer = io.read_line("加速模式（1-3，默认 1）: ").strip() or "1"
+        if answer in modes:
+            return modes[answer]
+        io.write("输入无效：请输入 1、2 或 3\n")
+
+
+def prompt_ssh_port(
+    io: PromptIO,
+    *,
+    current_ports: Sequence[int],
+    listening_ports: Collection[int],
+) -> int | None:
+    """Pick the sshd port for a fresh host; ``None`` keeps the ports already in use."""
+    shown = "、".join(str(port) for port in current_ports)
+    io.write(
+        "SSH 端口（迁移后需在云厂商安全组同步放行新端口）：\n"
+        f"  1. 迁到 {_SSH_PORT_DEFAULT}（默认，减少 22 端口被扫描的噪音）\n"
+        f"  2. 保持现状（sshd 当前监听 {shown}）\n"
+        "  3. 手工输入\n"
+    )
+    while True:
+        choice = io.read_line("SSH 端口选项（1-3）: ").strip() or "1"
+        if choice == "2":
+            return None
+        if choice not in {"1", "3"}:
+            io.write("输入无效：请选择 1、2 或 3\n")
+            continue
+        raw = (
+            str(_SSH_PORT_DEFAULT)
+            if choice == "1"
+            else io.read_line("SSH 端口号（1024-65535）: ").strip()
         )
-    try:
-        return {"owner": validate_token_value(candidate)}
-    except ValidationError:
-        raise ValidationError("Owner Token 格式无效（需 8-128 位字母、数字或 . _ ~ -）") from None
-
-
-def parse_protocol(value: str) -> ProtocolId:
-    """Resolve a protocol name or its 1..2 mode number to a ProtocolId."""
-    token = value.strip()
-    if token.isdigit():
-        number = int(token)
-        for spec in TOPOLOGIES.values():
-            if spec.mode_number == number:
-                return spec.protocol
-        raise UserInputError(f"未知模式编号：{token}")
-    return get_topology(token).protocol
+        if not (raw.isascii() and raw.isdigit()) or not 1024 <= int(raw) <= 65535:
+            io.write("输入无效：SSH 端口必须是 1024-65535 之间的数字（1-1023 是特权端口）\n")
+            continue
+        port = int(raw)
+        if port in _RESERVED_SSH_PORTS:
+            io.write(f"输入无效：{port} 是 easy_x 或常见服务占用的端口，请换一个\n")
+            continue
+        if port in listening_ports and port not in current_ports:
+            io.write(f"输入无效：{port} 已被本机其它服务监听，请换一个\n")
+            continue
+        return port
 
 
 CF_TOKEN_ENV = "EASY_X_CF_TOKEN"
-OWNER_TOKEN_ENV = "EASY_X_OWNER_TOKEN"
-ALLOWED_TOKENS_ENV = "EASY_X_ALLOWED_TOKENS"
 AWS_KEY_ID_ENV = "EASY_X_AWS_ACCESS_KEY_ID"
 AWS_SECRET_ENV = "EASY_X_AWS_SECRET_ACCESS_KEY"
 
@@ -329,55 +374,23 @@ def _read_token_answer(io: PromptIO) -> str:
     return io.read_line(_OWNER_TOKEN_PROMPT).strip() or secrets.token_urlsafe(24)
 
 
-def collect_install_answers(
-    io: PromptIO,
-    defaults: Mapping[str, object],
-    *,
-    http: HttpClient | None = None,
-) -> InstallAnswers:
-    """Prompt every install value, honouring the flags and the environment first."""
-    interactive = io.is_tty()
-    # Credentials from the environment are resolved before any prompt so a conflicting or
-    # malformed token table fails fast instead of after the operator answered every field.
-    raw_owner = env_credential(io, OWNER_TOKEN_ENV)
-    raw_allowed = env_credential(io, ALLOWED_TOKENS_ENV)
-    if raw_owner is not None and raw_allowed is not None:
-        raise UserInputError(
-            f"{OWNER_TOKEN_ENV} 与 {ALLOWED_TOKENS_ENV} 不能同时设置，请只保留其中一个"
+def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> InstallAnswers:
+    """Prompt every install value in the order the workflow consumes it."""
+    io.write("可选部署模式：\n")
+    for item in sorted(TOPOLOGIES.values(), key=lambda entry: entry.mode_number):
+        io.write(
+            f"  {item.mode_number}. {item.protocol.value} - {_MODE_DESCRIPTIONS[item.protocol]}\n"
         )
-    owner_tokens: Mapping[str, SecretStr] | None = None
-    if raw_owner is not None:
-        owner_tokens = parse_token_table(raw_owner, allow_single_token=True)
-    elif raw_allowed is not None:
-        owner_tokens = parse_token_table(raw_allowed, allow_single_token=False)
-    raw_protocol = defaults.get("protocol")
-    if raw_protocol is None:
-        if interactive:
-            io.write("可选部署模式：\n")
-            for item in sorted(TOPOLOGIES.values(), key=lambda entry: entry.mode_number):
-                io.write(
-                    f"  {item.mode_number}. {item.protocol.value} - "
-                    f"{_MODE_DESCRIPTIONS[item.protocol]}\n"
-                )
-        protocol = ProtocolId(
-            prompt_text(
-                io,
-                "部署模式（1-2 或协议名）",
-                default="1" if interactive else None,
-                validator=lambda raw: _zh_validate(
-                    lambda: parse_protocol(raw).value,
-                    "部署模式无效（请输入 1、2 或协议名）",
-                ),
-            )
-        )
-    else:
-        protocol = _zh_validate(
-            lambda: parse_protocol(str(raw_protocol)),
-            "部署模式无效（请输入 1、2 或协议名）",
-        )
+    modes = {str(spec.mode_number): spec.protocol for spec in TOPOLOGIES.values()}
+    while True:
+        answer = io.read_line("部署模式（1-2，默认 1）: ").strip() or "1"
+        if answer in modes:
+            protocol = modes[answer]
+            break
+        io.write("输入无效：请输入 1 或 2\n")
     spec = get_topology(protocol)
     detected_ipv4: str | None = None
-    if http is not None and interactive and not defaults.get("ipv4"):
+    if http is not None:
         for url in ("https://api.ipify.org", "https://ipv4.icanhazip.com", "https://v4.ident.me"):
             try:
                 response = http.request("GET", url, timeout=3.0)
@@ -385,7 +398,7 @@ def collect_install_answers(
                 if response.status == 200 and not is_ssrf_private_ipv4(ip):
                     detected_ipv4 = ip
                     break
-            except (EasyXError, OSError):
+            except (ValidationError, OSError):
                 continue
     fields: dict[str, str] = {}
     field_validators: Mapping[str, Callable[[str], str]] = {
@@ -424,92 +437,88 @@ def collect_install_answers(
         )
         if not applicable:
             continue
-        explicit = defaults.get(name)
         zone = fields.get("cf_zone")
-        fallback: str | None = (
+        default: str | None = (
             f"{_ZONE_SUBDOMAIN_PREFIXES[name]}.{zone}"
             if name in _ZONE_SUBDOMAIN_PREFIXES and zone
             else tty_default
         )
-        default = (
-            explicit
-            if isinstance(explicit, str) and explicit
-            else (fallback if interactive else None)
-        )
-        fields[name] = prompt_text(
-            io,
-            label,
-            default=default,
-            validator=field_validators[name],
-        )
+        fields[name] = prompt_text(io, label, default=default, validator=field_validators[name])
     # 订阅访问密码允许粘贴多行 JSON，与 IPv4 一并在字段循环之后按固定顺序处理。
-    if owner_tokens is None:
-        if not interactive:
-            raise UserInputError(
-                f"非交互模式缺少必填项：{OWNER_TOKEN_ENV} 或 {ALLOWED_TOKENS_ENV}"
-            )
-        buffered = _read_token_answer(io)
-        while owner_tokens is None:
+    owner_tokens: dict[str, SecretStr] | None = None
+    buffered = _read_token_answer(io)
+    while owner_tokens is None:
+        candidate = buffered.strip()
+        if not candidate:
+            io.write("输入无效：订阅访问密码不能为空\n")
+            buffered = _read_token_answer(io)
+            continue
+        if not candidate.startswith("{"):
             try:
-                owner_tokens = parse_token_table(buffered, allow_single_token=True)
-            except _IncompleteTokenTable:
-                line = io.read_line(_OWNER_TOKEN_CONTINUE).strip()
-                if not line:
-                    io.write("输入无效：订阅访问密码的 JSON 未闭合，请重新输入\n")
-                    buffered = _read_token_answer(io)
-                else:
-                    buffered += "\n" + line
-            except EasyXError as exc:
-                io.write(f"输入无效：{exc}，请重新输入\n")
+                owner_tokens = {"owner": validate_token_value(candidate)}
+            except ValidationError:
+                io.write("输入无效：Owner Token 格式无效（需 8-128 位字母、数字或 . _ ~ -）\n")
                 buffered = _read_token_answer(io)
-    explicit_ipv4 = defaults.get("ipv4")
+            continue
+        try:
+            pairs = json.loads(candidate, object_pairs_hook=list)
+        except json.JSONDecodeError as exc:
+            if exc.pos < len(candidate):
+                io.write('输入无效：订阅访问密码解析失败（应为 {"用户": "Token"} 的 JSON 对象）\n')
+                buffered = _read_token_answer(io)
+                continue
+            line = io.read_line(_OWNER_TOKEN_CONTINUE).strip()
+            if not line:
+                io.write("输入无效：订阅访问密码的 JSON 未闭合，请重新输入\n")
+                buffered = _read_token_answer(io)
+            else:
+                buffered += "\n" + line
+            continue
+        if not isinstance(pairs, list) or not all(
+            isinstance(pair, tuple) and len(pair) == 2 for pair in pairs
+        ):
+            io.write('输入无效：订阅访问密码必须是 JSON 对象（{"用户": "Token"}）\n')
+            buffered = _read_token_answer(io)
+            continue
+        if len(dict(pairs)) != len(pairs):
+            io.write("输入无效：订阅访问密码含重复用户名\n")
+            buffered = _read_token_answer(io)
+            continue
+        # 表校验失败（非法用户名/非法 token/重复值）与其它非法输入一样重问，不中止安装。
+        try:
+            owner_tokens = validate_allowed_tokens(dict(pairs))
+        except ValidationError as exc:
+            io.write(f"输入无效：{exc}\n")
+            buffered = _read_token_answer(io)
     fields["ipv4"] = prompt_text(
         io,
         "VPS 公网 IPv4",
-        default=(
-            explicit_ipv4
-            if isinstance(explicit_ipv4, str) and explicit_ipv4
-            else (detected_ipv4 if interactive else None)
-        ),
+        default=detected_ipv4,
         validator=field_validators["ipv4"],
     )
     cf_token = prompt_secret(
         io,
         "Cloudflare API Token（输入不回显）",
-        env_var=CF_TOKEN_ENV,
         validator=lambda secret: _zh_validate(
             lambda: validate_cf_token(secret),
             "Cloudflare API Token 格式无效（需 20-512 位字母、数字、_ 或 -）",
         ),
     )
-    if cf_token is None or owner_tokens is None:
-        raise UserInputError(f"{protocol.value} 需要 Cloudflare API Token 与 Owner Token")
+    if cf_token is None:
+        raise UserInputError("安装需要 Cloudflare API Token")
     aws_key_id: str | None = None
     aws_secret: SecretStr | None = None
     if spec.cdn_provider == "cloudfront":
-        aws_key_id = env_credential(io, AWS_KEY_ID_ENV) or prompt_text(
+        aws_key_id = prompt_text(
             io,
             "AWS Access Key ID（CloudFront 管理凭据，AKIA 开头的 20 位大写字母/数字）",
         )
-        aws_secret = prompt_secret(
-            io,
-            "AWS Secret Access Key（输入不回显）",
-            env_var=AWS_SECRET_ENV,
-        )
+        aws_secret = prompt_secret(io, "AWS Secret Access Key（输入不回显）")
         if aws_secret is None:
             raise UserInputError("安装需要 AWS Secret Access Key")
-        explicit_cf_node = defaults.get("cf_node_domain")
-        fields["cf_node_domain"] = (
-            field_validators["cf_node_domain"](explicit_cf_node)
-            if isinstance(explicit_cf_node, str) and explicit_cf_node
-            else fields["subscription_domain"]
-        )
-        explicit_origin = defaults.get("cf_origin_domain")
-        fields["cf_origin_domain"] = (
-            field_validators["cf_origin_domain"](explicit_origin)
-            if isinstance(explicit_origin, str) and explicit_origin
-            else fields["direct_domain"]
-        )
+        # 模式 1 只有一个订阅域名与一个回源域名：节点名与回源 SNI 都复用它们。
+        fields["cf_node_domain"] = fields["subscription_domain"]
+        fields["cf_origin_domain"] = fields["direct_domain"]
     return InstallAnswers(
         protocol=protocol,
         fields=fields,

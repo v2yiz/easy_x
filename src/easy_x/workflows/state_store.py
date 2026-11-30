@@ -16,10 +16,7 @@ from easy_x.paths import PathLayout
 from easy_x.ports.system import FileStore
 
 _SECRET_MODE = 0o600
-_MARKER_HINT = (
-    "请修复 {path}，或执行 sudo easy_x init --force "
-    "--tcp-acceleration <skyline|bbr|default> 重建初始化标记"
-)
+_MARKER_HINT = "请修复 {path}，或执行 sudo easy_x init --force 重建初始化标记"
 
 
 class StateStore:

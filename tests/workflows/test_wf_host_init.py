@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from easy_x.domain.errors import (
+    ConfigError,
     UserInputError,
 )
 from easy_x.domain.topology import ProtocolId
@@ -148,8 +149,9 @@ def test_init_requires_an_explicit_mode_after_a_half_finished_run(tmp_path: Path
     message = str(excinfo.value)
     assert message.startswith("未显式指定 TCP 加速模式")
     assert host.paths.ufw_snapshot_file.name in message
-    assert "--tcp-acceleration skyline|bbr|default" in message
-    # 没有 SSH drop-in 时不能提 --ssh-port，否则用户会传一个无效参数。
+    # 模式与端口都改为纯交互，报错只能指向 init 的修复入口，不能提已删除的参数。
+    assert "sudo easy_x init --force" in message
+    assert "--tcp-acceleration" not in message
     assert "--ssh-port" not in message
     assert not host.paths.host_init_marker_file.exists()
 
@@ -166,8 +168,28 @@ def test_init_names_the_drop_in_port_when_the_mode_and_port_are_both_missing(
 
     with pytest.raises(UserInputError) as excinfo:
         host_init.run_init(host.container)
-    assert "--ssh-port 22222" in str(excinfo.value)
+    assert "未显式指定 TCP 加速模式" in str(excinfo.value)
+    assert "sudo easy_x init --force" in str(excinfo.value)
 
     with pytest.raises(UserInputError) as excinfo:
         host_init.run_init(host.container, tcp_acceleration="bbr")
-    assert "--ssh-port 22222" in str(excinfo.value)
+    assert "当前 Port 22222" in str(excinfo.value)
+
+
+def test_init_refuses_a_port_another_service_already_listens_on(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.paths.ufw_snapshot_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.ufw_snapshot_file.write_text(
+        '{"schema_version":1,"active":false,"ufw_default_ipv6":"yes","rules_text":""}',
+        encoding="utf-8",
+    )
+    host.runner.listen_ports.add(22222)
+    host.runner.calls.clear()
+
+    with pytest.raises(ConfigError) as excinfo:
+        host_init.run_init(host.container, tcp_acceleration="bbr", ssh_port=22222)
+
+    assert "22222 已被本机其它服务监听" in str(excinfo.value)
+    # 放行与切换都不能发生：否则 sshd 绑定失败时可能把自己锁在外面。
+    assert ("ufw", "allow", "22222/tcp", "comment", "easy_x-managed") not in host.runner.calls
+    assert not host.paths.host_init_marker_file.exists()
