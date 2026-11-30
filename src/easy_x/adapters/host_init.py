@@ -1,6 +1,7 @@
 """Host preparation: swap, apt dependencies, IPv4-only sysctl, ssh port and fail2ban."""
 
 import re
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -19,6 +20,9 @@ _PORT_LINE_RE = re.compile(r"(?m)^\s*Port\s+(\d+)\s*$", re.IGNORECASE)
 _JAIL_PORT_RE = re.compile(r"(?m)^\s*port\s*=\s*(\d+)\s*$")
 _SSH_UNIT = "ssh"
 _SSH_SOCKET_UNIT = "ssh.socket"
+# reload 后给 sshd 足够时间重新绑定（15 × 0.2s）；超时视为迁移失败并回滚。
+_LISTEN_POLL_ATTEMPTS = 15
+_LISTEN_POLL_SECONDS = 0.2
 _FAIL2BAN_UNIT = "fail2ban"
 _BBR_SETTINGS = ("net.core.default_qdisc = fq", "net.ipv4.tcp_congestion_control = bbr")
 _IPV6_SETTINGS = (
@@ -176,7 +180,7 @@ class HostInitializer:
             raise ConfigError("Fail2ban 服务未启用或未运行")
 
     def configure_ssh_port(self, port: int) -> None:
-        """Move sshd to a new port, verifying it takes effect before reloading."""
+        """Move sshd to a new port and prove it listens before trusting the reload."""
         validate_port(port)
         previous = (
             self._fs.read_bytes(self._sshd_dropin_file)
@@ -201,6 +205,25 @@ class HostInitializer:
         except ExternalCommandError:
             self._restore_dropin(previous)
             raise
+        # 配置层通过不等于真的绑上了：sshd reload 时绑定失败会退出，而 systemctl 仍返回 0。
+        confirmed = False
+        for _ in range(_LISTEN_POLL_ATTEMPTS):
+            listing = self._runner.run(["ss", "-ltnH"]).stdout
+            if any(
+                len(fields) >= 4 and fields[3].rpartition(":")[2] == str(port)
+                for fields in (line.split() for line in listing.splitlines())
+            ):
+                confirmed = True
+                break
+            time.sleep(_LISTEN_POLL_SECONDS)
+        if not confirmed:
+            # 回滚 drop-in 再 reload，让旧端口重新可用；恢复失败也要把原始原因报出来。
+            self._restore_dropin(previous)
+            self._runner.run(["systemctl", "reload", _SSH_UNIT])
+            raise ExternalCommandError(
+                f"sshd reload 后没有监听 {port}（已回滚配置，旧端口继续可用）；"
+                "请检查 sshd 日志或端口占用后重试"
+            )
 
     def _restore_dropin(self, previous: bytes | None) -> None:
         """Put the drop-in back exactly as it was before this attempt."""

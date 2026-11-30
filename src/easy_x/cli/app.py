@@ -40,6 +40,7 @@ from easy_x.domain.errors import (
 )
 from easy_x.domain.models import SecretStr
 from easy_x.domain.topology import get_topology
+from easy_x.domain.validators import is_ssrf_private_ipv4
 from easy_x.ports.cloud import DnsRecord
 from easy_x.workflows import cloud_purge, host_init, install, lifecycle, traffic_guard, uninstall
 from easy_x.workflows._common import listening_tcp_ports
@@ -171,6 +172,22 @@ def _env_secret(io: PromptIO, name: str) -> SecretStr | None:
     return None if value is None else SecretStr(value)
 
 
+def _warn_on_proxied_session(io: PromptIO) -> None:
+    """Warn when this shell reaches sshd from loopback or a private address."""
+    fields = (io.get_env("SSH_CONNECTION") or "").split()
+    if not fields:
+        return
+    client = fields[0]
+    if client not in {"127.0.0.1", "::1"} and not (
+        client.count(".") == 3 and is_ssrf_private_ipv4(client)
+    ):
+        return
+    io.write(
+        f"警告：当前会话来自 {client}（回环/内网地址），说明你在经本机代理或跳板回连；"
+        "接下来的步骤会重启代理核心，可能把这根连接掐断，建议先 nohup/tmux 再继续。\n"
+    )
+
+
 def _resolve_arch(explicit: str | None) -> str:
     return resolve_local_arch(platform.machine()) if explicit is None else explicit
 
@@ -196,6 +213,7 @@ def _cmd_init(
 ) -> int:
     if not io.is_tty():
         raise UserInputError("init 只支持交互运行：请在终端中运行")
+    _warn_on_proxied_session(io)
     current_ports = host_init.current_ssh_ports(container)
     listening_ports = listening_tcp_ports(container)
     try:
@@ -245,6 +263,15 @@ def _cmd_init(
                 "ssh_port_changed": f"SSH 端口已迁到 {marker.ssh_port}",
                 "initialized": "服务器初始化已完成",
             }[result.status],
+            *(
+                [
+                    f"请保持当前会话，另开一个终端用 ssh -p {marker.ssh_port} <用户>@<IP> 验证；"
+                    "确认可达后再关闭旧会话",
+                    "改端口不会改动代理与订阅，不需要再执行 apply（UFW 与 Fail2ban 已同步）",
+                ]
+                if result.status == "ssh_port_changed"
+                else []
+            ),
             *(f"警告：{warning}" for warning in result.warnings),
             "下一步：sudo easy_x install",
         ],
@@ -259,6 +286,7 @@ def _cmd_install(
         raise UserInputError("--camouflage-seed 必须 >= 1")
     if not io.is_tty():
         raise UserInputError("install 只支持交互安装：请在终端中运行")
+    _warn_on_proxied_session(io)
     if StateStore(container.fs, container.paths).state_exists():
         raise StateError("已存在 state.json，拒绝覆盖已安装节点")
     # 主机初始化是否可用不依赖交互答案：先校验，避免填完凭据才被拒。
@@ -384,6 +412,7 @@ def _cmd_show(
 def _cmd_apply(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
+    _warn_on_proxied_session(io)
     result = lifecycle.apply_local(
         container,
         blocked=bool(args.blocked),

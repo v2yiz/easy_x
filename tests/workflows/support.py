@@ -197,8 +197,10 @@ class _Runner:
                 self.caddy_bind_lag_samples -= 1
                 if self.caddy_bind_lag_samples == 0:
                     self.listen_ports.add(PORT_LOCAL_REALITY_CAMOUFLAGE)
+            # sshd 按 drop-in 监听：真实主机 reload 后新端口会出现在 ss 里。
+            listening = {*self.listen_ports, *self._dropin_ports(), *self.sshd_base_ports}
             listing = "".join(
-                f"LISTEN 0 4096 127.0.0.1:{port} 0.0.0.0:*\n" for port in sorted(self.listen_ports)
+                f"LISTEN 0 4096 127.0.0.1:{port} 0.0.0.0:*\n" for port in sorted(listening)
             )
             return CommandResult(0, listing, "")
         if args[:2] == ("sshd", "-T"):

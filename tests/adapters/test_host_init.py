@@ -124,13 +124,36 @@ def test_host_init_applies_ssh_port_and_verifies_effective_config(tmp_path: Path
     entries: dict[tuple[str, ...], CommandResult] = {
         ("sshd", "-t"): CommandResult(0, "", ""),
         ("sshd", "-T"): CommandResult(0, "port 22222\n", ""),
+        ("ss", "-ltnH"): CommandResult(0, "LISTEN 0 128 0.0.0.0:22222 0.0.0.0:*\n", ""),
     }
     runner = _RecordingRunner(_table(entries))
     initializer = _host_initializer(tmp_path, runner)
     initializer.configure_ssh_port(22222)
     dropin = tmp_path / "sshd_config.d" / "99-easy_x-port.conf"
     assert dropin.read_text(encoding="utf-8") == "Port 22222\n"
-    assert runner.calls[-1] == ("systemctl", "reload", "ssh")
+    # reload 之后必须确认端口真的在监听，不能只看配置层。
+    assert runner.calls.index(("systemctl", "reload", "ssh")) < runner.calls.index(
+        ("ss", "-ltnH")
+    )
+
+
+def test_host_init_rolls_back_when_sshd_never_listens_after_the_reload(tmp_path: Path) -> None:
+    entries: dict[tuple[str, ...], CommandResult] = {
+        ("sshd", "-t"): CommandResult(0, "", ""),
+        ("sshd", "-T"): CommandResult(0, "port 22222\n", ""),
+        ("ss", "-ltnH"): CommandResult(0, "", ""),
+    }
+    runner = _RecordingRunner(_table(entries))
+    initializer = _host_initializer(tmp_path, runner)
+
+    with pytest.raises(ExternalCommandError) as excinfo:
+        initializer.configure_ssh_port(22222)
+
+    assert "没有监听 22222" in str(excinfo.value)
+    dropin = tmp_path / "sshd_config.d" / "99-easy_x-port.conf"
+    assert not dropin.exists()
+    # 回滚后又 reload 了一次，让旧端口重新生效。
+    assert runner.calls.count(("systemctl", "reload", "ssh")) == 2
 
 
 @pytest.mark.parametrize("effective_ports", ["port 22\n"])
@@ -153,6 +176,9 @@ def test_host_init_accepts_a_base_image_that_also_keeps_port_22(tmp_path: Path) 
     entries: dict[tuple[str, ...], CommandResult] = {
         ("sshd", "-t"): CommandResult(0, "", ""),
         ("sshd", "-T"): CommandResult(0, "port 22\nport 22222\n", ""),
+        ("ss", "-ltnH"): CommandResult(
+            0, "LISTEN 0 128 0.0.0.0:22222 0.0.0.0:*\n", ""
+        ),
     }
     runner = _RecordingRunner(_table(entries))
     _host_initializer(tmp_path, runner).configure_ssh_port(22222)

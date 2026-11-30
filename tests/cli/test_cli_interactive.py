@@ -604,7 +604,11 @@ def _init_answers(acceleration_answer: str, port_answer: str) -> list[str]:
 
 def test_init_interactive_migrates_the_ssh_port_by_default(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    io = _FakeIO(tty=True, lines=_init_answers("2", ""))  # bbr + 回车默认迁到 22222
+    io = _FakeIO(
+        tty=True,
+        lines=_init_answers("2", ""),  # bbr + 回车默认迁到 22222
+        env={"SSH_CONNECTION": "10.0.0.9 5555 203.0.113.10 22"},
+    )
     out = StringIO()
     err = StringIO()
 
@@ -623,7 +627,10 @@ def test_init_interactive_migrates_the_ssh_port_by_default(tmp_path: Path) -> No
     assert marker.tcp_acceleration == "bbr"
     assert marker.ssh_port == 22222
     assert "host.ssh:22222" in host.calls.entries
-    assert "SSH 端口选项（1-3）" in "".join(io.written)
+    rendered = "".join(io.written)
+    assert "SSH 端口选项（1-3）" in rendered
+    # 会话来自内网地址 → 提示"经本机代理回连"，先别在裸会话里执行。
+    assert "经本机代理或跳板回连" in rendered
 
 
 def test_init_interactive_can_keep_the_current_port(tmp_path: Path) -> None:
@@ -659,7 +666,7 @@ def test_init_interactive_moves_the_port_on_an_initialized_host(tmp_path: Path) 
     err = StringIO()
 
     code = main(
-        ["init", "--json"],
+        ["init"],
         container=host.container,
         is_root=lambda: True,
         io=io,
@@ -667,7 +674,12 @@ def test_init_interactive_moves_the_port_on_an_initialized_host(tmp_path: Path) 
         stderr=err,
     )
 
-    assert code == 0, err.getvalue() or out.getvalue()
+    text = out.getvalue()
+    assert code == 0, err.getvalue() or text
+    # 迁移成功后必须告诉操作者另开终端验证，并说明不需要 apply。
+    assert "SSH 端口已迁到 22443" in text
+    assert "另开一个终端用 ssh -p 22443" in text
+    assert "不需要再执行 apply" in text
     marker = host.state_store.load_host_init_marker()
     assert marker is not None
     assert marker.ssh_port == 22443
