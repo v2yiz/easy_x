@@ -215,6 +215,33 @@ def prompt_tcp_acceleration(io: PromptIO) -> TcpAcceleration:
         io.write("输入无效：请输入 1、2 或 3\n")
 
 
+def prompt_grub_pc(io: PromptIO, *, disks: Sequence[str]) -> str | None:
+    """Choose what grub-pc should do when it cannot ask for a boot device itself.
+
+    Returns the whole-disk device to run ``grub-install`` against, or ``None`` to keep the
+    boot loader untouched (the safe default: nothing but ``grub.cfg`` gets rewritten).
+    """
+    io.write(
+        "grub-pc 无法在无人值守下确定引导盘（不回答就无法完成配置）：\n"
+        "  1. 跳过写引导器（默认；不碰磁盘，引导代码保持现状，之后可 "
+        "sudo dpkg-reconfigure grub-pc 补写）\n"
+        "  2. 指定引导盘并写入（会执行 grub-install，选错盘会导致无法开机）\n"
+    )
+    if disks:
+        io.write(f"  本机磁盘：{'、'.join(disks)}\n")
+    while True:
+        choice = io.read_line("grub-pc 选项（1-2，默认 1）: ").strip() or "1"
+        if choice == "1":
+            return None
+        if choice != "2":
+            io.write("输入无效：请输入 1 或 2\n")
+            continue
+        device = io.read_line("引导盘（整盘设备，如 /dev/vda）: ").strip()
+        if device.startswith("/dev/") and len(device) > len("/dev/") and not device.endswith("/"):
+            return device
+        io.write("输入无效：请填写整盘设备路径，如 /dev/vda\n")
+
+
 def prompt_ssh_port(
     io: PromptIO,
     *,

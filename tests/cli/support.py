@@ -317,7 +317,9 @@ class _HostInit:
         self._calls.add("host.swap")
         return False
 
-    def install_apt_packages(self, packages: Sequence[str]) -> tuple[str, ...]:
+    def install_apt_packages(
+        self, packages: Sequence[str], *, choose_grub_pc: Callable[[], str | None] | None = None
+    ) -> tuple[str, ...]:
         self._calls.add("host.apt")
         return ()
 

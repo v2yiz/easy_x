@@ -178,6 +178,37 @@ def test_host_init_answers_the_grub_pc_debconf_question_then_retries(tmp_path: P
     assert "dpkg-reconfigure grub-pc" in warnings[0]
 
 
+def test_host_init_installs_grub_pc_on_the_device_the_operator_chose(tmp_path: Path) -> None:
+    upgrades = 0
+
+    def responder(argv: tuple[str, ...]) -> CommandResult:
+        nonlocal upgrades
+        if argv[:1] == ("apt-get",) and "upgrade" in argv:
+            upgrades += 1
+            if upgrades == 1:
+                return CommandResult(
+                    100,
+                    "dpkg: error processing package grub-pc (--configure):\n",
+                    "E: Sub-process /usr/bin/dpkg returned an error code (1)\n",
+                )
+        return CommandResult(0, "", "")
+
+    asked: list[bool] = []
+
+    def choose() -> str | None:
+        asked.append(True)
+        return "/dev/vda"
+
+    runner = _RecordingRunner(responder)
+    warnings = _host_initializer(tmp_path, runner).install_apt_packages(
+        ["ufw"], choose_grub_pc=choose
+    )
+    assert asked == [True]
+    assert runner.inputs[2] == b"grub-pc grub-pc/install_devices multiselect /dev/vda\n"
+    assert len(warnings) == 1
+    assert "/dev/vda" in warnings[0]
+
+
 def test_host_init_names_the_package_dpkg_could_not_configure(tmp_path: Path) -> None:
     def responder(argv: tuple[str, ...]) -> CommandResult:
         if argv[:1] == ("apt-get",) and "upgrade" in argv:

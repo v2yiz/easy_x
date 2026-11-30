@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from easy_x.cli.app import main
+from easy_x.cli.prompts import prompt_grub_pc
 from easy_x.domain.models import (
     SecretStr,
 )
@@ -227,3 +228,14 @@ def test_install_text_output_discloses_the_subscription_links(tmp_path: Path) ->
     assert "节点：vless://" in text
     assert "后续可随时手动执行 sudo easy_x show" in text
     assert _AWS_SECRET not in text
+
+
+def test_prompt_grub_pc_defaults_to_skipping_and_accepts_an_explicit_disk() -> None:
+    io = _FakeIO(tty=True, lines=["", "2", "vda1", "2", "/dev/vda", "3", "1"])
+    assert prompt_grub_pc(io, disks=["/dev/vda"]) is None
+    assert prompt_grub_pc(io, disks=["/dev/vda"]) == "/dev/vda"
+    assert prompt_grub_pc(io, disks=[]) is None
+    rendered = "".join(io.written)
+    assert "本机磁盘：/dev/vda" in rendered
+    assert "输入无效：请填写整盘设备路径，如 /dev/vda" in rendered
+    assert "输入无效：请输入 1 或 2" in rendered

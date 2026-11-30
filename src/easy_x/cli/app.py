@@ -24,6 +24,7 @@ from easy_x.cli.prompts import (
     collect_install_answers,
     env_credential,
     prompt_confirm,
+    prompt_grub_pc,
     prompt_secret,
     prompt_ssh_port,
     prompt_tcp_acceleration,
@@ -47,7 +48,7 @@ from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.8.3"
+DEFAULT_VERSION = "0.8.4"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -208,6 +209,13 @@ def _confirm_dns_takeover(io: PromptIO, record: DnsRecord, new_content: str) -> 
     )
 
 
+def _choose_grub_pc(io: PromptIO, container: ServiceContainer) -> str | None:
+    """Ask which disk grub-pc should install to when it cannot ask for one itself."""
+    listing = container.runner.run(["lsblk", "-dpno", "NAME,SIZE"]).stdout
+    disks = [f"/dev/{fields[0]}" for fields in map(str.split, listing.splitlines()) if fields]
+    return prompt_grub_pc(io, disks=disks)
+
+
 def _offer_reboot(container: ServiceContainer, io: PromptIO, *, required: bool) -> None:
     """Offer the closing reboot, retiring the old sshd ports first when there are any.
 
@@ -286,6 +294,7 @@ def _cmd_init(
             ),
             arch=_resolve_arch(args.arch),
             force=bool(args.force),
+            choose_grub_pc=partial(_choose_grub_pc, io, container),
         )
     elif args.force:
         # --force 重放整条主机基线（apt/时区/sysctl/UFW/Fail2ban），加速模式沿用标记；
@@ -297,6 +306,7 @@ def _cmd_init(
             ),
             arch=_resolve_arch(args.arch),
             force=True,
+            choose_grub_pc=partial(_choose_grub_pc, io, container),
         )
     else:
         chosen = prompt_ssh_port(
@@ -397,6 +407,7 @@ def _cmd_install(
             verify_public=bool(args.verify_public),
         ),
         confirm_takeover=partial(_confirm_dns_takeover, io),
+        choose_grub_pc=partial(_choose_grub_pc, io, container),
         on_step=lambda message: io.write(f"{message}\n"),
     )
     state = result.state

@@ -200,6 +200,7 @@ def run_install(
     *,
     confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
     on_step: Callable[[str], None] | None = None,
+    choose_grub_pc: Callable[[], str | None] | None = None,
 ) -> InstallResult:
     """Install one topology, resuming an interrupted install or rolling local steps back.
 
@@ -284,6 +285,7 @@ def run_install(
             tcp_acceleration=request.tcp_acceleration,
             ssh_port=request.ssh_port,
             arch=request.arch,
+            choose_grub_pc=choose_grub_pc,
         )
         mode = init_result.marker.tcp_acceleration
         notify("已完成：服务器初始化")
@@ -356,7 +358,9 @@ def run_install(
         local_warnings: list[str] = []
         try:
             local_warnings.extend(
-                container.host_init.install_apt_packages(tuple(packages))
+                container.host_init.install_apt_packages(
+                    tuple(packages), choose_grub_pc=choose_grub_pc
+                )
             )
             notify("已完成：系统依赖安装")
             # --- cloud provisioning ------------------------------------------------

@@ -278,7 +278,8 @@ class SkylineManager:
                 timeout=7200.0,
                 env={"CARGO_BUILD_JOBS": "2"},
             )
-        version_line = self._run(["skyline-speederd", "--version"]).stdout.strip()
+        # 上游版本行、sysctl 向量值都可能用制表符/多空格分隔：归一化后再比。
+        version_line = " ".join(self._run(["skyline-speederd", "--version"]).stdout.split())
         expected_version = f"skyline-speederd {tag.removeprefix('v')}"
         if version_line != expected_version:
             raise ExternalCommandError(
@@ -327,7 +328,7 @@ class SkylineManager:
 
     def _sysctl(self, name: str) -> str | None:
         result = self._runner.run(["sysctl", "-n", name])
-        return result.stdout.strip() if result.returncode == 0 else None
+        return " ".join(result.stdout.split()) if result.returncode == 0 else None
 
     def _default_interface(self) -> str | None:
         try:

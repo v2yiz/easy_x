@@ -280,7 +280,9 @@ class _Runner:
             self.sysctl_runtime[name.strip()] = value.strip()
             return CommandResult(0, "", "")
         if args[:2] == ("sysctl", "-n"):
-            return CommandResult(0, f"{self.sysctl_runtime.get(args[2], '')}\n", "")
+            # 内核把向量值按制表符打印（如 tcp_rmem），与 sysctl.d 文件里的写法不同。
+            value = "\t".join(self.sysctl_runtime.get(args[2], "").split())
+            return CommandResult(0, f"{value}\n", "")
         binary = Path(args[0]).name
         if binary == "xray" and args[1:] == ("x25519",):
             return CommandResult(0, _REALITY_STDOUT, "")
