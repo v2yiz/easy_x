@@ -72,10 +72,13 @@ class StdioPromptIO:
         self.write(label)
         # 只有终端同时承载 stdout 时才借用 readline：它把回显写到 stdout，
         # stdout 被重定向时按键会混进文件（--json 的输出就会被撕开）。
-        try:
-            line = input() if sys.stdout.isatty() else sys.stdin.readline()
-        except EOFError as exc:
-            raise UserInputError("标准输入已关闭，无法读取交互输入") from exc
+        # 回车的空答案是合法输入（由调用方补默认值），只有 EOF 算输入已关闭。
+        if sys.stdout.isatty():
+            try:
+                return _strip_terminal_input(input())
+            except EOFError as exc:
+                raise UserInputError("标准输入已关闭，无法读取交互输入") from exc
+        line = sys.stdin.readline()
         if not line:
             raise UserInputError("标准输入已关闭，无法读取交互输入")
         return _strip_terminal_input(line.removesuffix("\n"))

@@ -10,6 +10,7 @@ import pytest
 
 from easy_x.cli.app import main
 from easy_x.cli.prompts import StdioPromptIO, prompt_grub_pc
+from easy_x.domain.errors import UserInputError
 from easy_x.domain.models import (
     SecretStr,
 )
@@ -258,6 +259,23 @@ def test_terminal_input_drops_escape_sequences_from_typed_lines(
     # 隐藏输入走 getpass（自己读 /dev/tty），同样只留可打印内容。
     monkeypatch.setattr(getpass, "getpass", lambda label: "\x1b[201~s3cret\r")
     assert stdin.read_secret("Cloudflare API Token: ") == "s3cret"
+
+
+def test_terminal_input_accepts_an_empty_answer_and_reports_eof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """直接回车是合法答案（走默认值），只有真的没有输入才算输入已关闭。"""
+    stdin = StdioPromptIO()
+    monkeypatch.setattr(sys, "stdin", StringIO("\n"))
+    assert stdin.read_line("部署模式: ") == ""
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda: "")
+    assert stdin.read_line("部署模式: ") == ""
+
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    monkeypatch.setattr(sys, "stdin", StringIO(""))
+    with pytest.raises(UserInputError):
+        stdin.read_line("部署模式: ")
 
 
 def test_prompt_layer_enables_terminal_line_editing() -> None:
