@@ -101,6 +101,7 @@
 5. **运行态验收**：`skyline-speederd.service` 与 `skyline-speeder-enable.service` 均 active、`net.ipv4.tcp_congestion_control = skyline_cc`、`net.core.default_qdisc = fq` 且物理队列判定为 `fq`；任一失败则停用服务，并把 `/etc/sysctl.d/99-easy_x.conf` **重写回 init 写入的三行 IPv6 禁用基线**（不删文件、不重开 IPv6）后报错。`easy_x status` 输出 `skyline_status`（`active` / `pending_reboot` / `pending_activation` / `degraded`）。
 6. **回滚与卸载**：初始化不回退：`uninstall` 与 `cleanup-partial` 只按 `journal.APPLICATION_STEP_ORDER` 回滚应用步骤，Skyline 服务/内核/qdisc 快照/sysctl 文件一律保留（`SkylineManager` 不提供删除主机基线的原语，也不在任何卸载路径上）；需要还原加速栈时由操作者按现场手工处理，不做反向恢复。
 7. **`apply` 短路自愈**：`.easy-x-installed` 存在且内核达标时，`apply` 只重放 sysctl/队列、拉起单元，健康才清理待重启标记并移除续装单元；不健康时回落一次 `install_and_enable`（幂等重装）以自愈，仍不健康则报错并保留待重启标记，不再无条件重跑安装。
+8. **跟随上游 latest（与 Xray Core 同策略）**：`install_and_enable()` 先请求 `https://github.com/CYBERVERSE-Research/skyline-speeder/releases/latest`，从重定向后的 URL 取版本标签（须匹配 `^v\d+\.\d+\.\d+$`），再从该标签的 release 资产取 `skyline-speeder-<tag>-source.tar.gz`（源码树，供 `install.sh --check` 与 `--source`）与 `skyline-speeder-<tag>-x86_64.tar.gz`（预编译包），两份都必须与同 release 发布的 `<资产>.sha256` 一致。预编译路径把校验过的包连同 `.sha256` 与 `.sig` 写到 `/var/lib/easy_x/skyline-speeder/`，用 `SKYLINE_ARTIFACT_URL` 指给上游 `install.sh`：后者未指定时自己抓 `/releases/latest`，不指定就会装成“当时的最新版”而不是本次校验的字节；从 v0.6.0 起该脚本在解包前还会校验签名，签名字段由本仓随包写下，缺失时由脚本报错。安装后核对 `skyline-speederd --version` 与本次标签一致，不一致即中止且不写 `.easy-x-installed`。预编译/源码选择：`amd64` 且 glibc ≥ `2.34`（镜像上游 `PREBUILT_GLIBC_MIN`）用预编译包，其余从源码编译；仓库不再登记固定的 Skyline 版本、提交或摘要。
 
 ---
 

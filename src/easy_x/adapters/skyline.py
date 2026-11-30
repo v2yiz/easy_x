@@ -21,13 +21,10 @@ from easy_x.adapters.zabbly import (
     parse_version,
 )
 from easy_x.domain.constants import (
-    SKYLINE_ARTIFACT_SHA256,
-    SKYLINE_COMMIT,
     SKYLINE_CONGESTION_CONTROL,
-    SKYLINE_PREBUILT_URL,
-    SKYLINE_SOURCE_SHA256,
-    SKYLINE_SOURCE_URL,
-    SKYLINE_VERSION,
+    SKYLINE_LATEST_RELEASE_URL,
+    SKYLINE_MINIMUM_GLIBC,
+    SKYLINE_RELEASE_BASE,
     ZABBLY_SUPPORTED_CODENAMES,
 )
 from easy_x.domain.errors import ConfigError, ExternalCommandError
@@ -39,8 +36,11 @@ ENABLE_UNIT = "skyline-speeder-enable.service"
 
 _SYSCTL_FILE = Path("etc") / "sysctl.d" / "99-easy_x.conf"
 _SECURE_BOOT_VARIABLE = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
-_COMMIT_MARKER = ".easy-x-commit"
+_RELEASE_MARKER = ".easy-x-release"
 _INSTALLED_MARKER = ".easy-x-installed"
+_PREBUILT_SUFFIX = "x86_64"
+_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+\Z")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _REVERSIBLE_QDISC_KINDS = frozenset({"fq", "fq_codel", "pfifo_fast", "mq"})
 _PROBE_KINDS = frozenset({"ingress", "clsact"})
 _INTERFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}\Z")
@@ -88,6 +88,11 @@ def _decode_qdisc_json(text: str, label: str) -> list[dict[str, object]]:
             raise ExternalCommandError(f"{label} 输出包含非对象元素")
         entries.append({str(key): value for key, value in item.items()})
     return entries
+
+
+def _release_asset_url(tag: str, suffix: str) -> str:
+    """The release asset published for one tag and one build flavour."""
+    return f"{SKYLINE_RELEASE_BASE}/{tag}/skyline-speeder-{tag}-{suffix}.tar.gz"
 
 
 class SkylineManager:
@@ -231,29 +236,50 @@ class SkylineManager:
         self.stop_services()
         self.apply_tcp_tuning()
         self.ensure_physical_fq()
+        # 与 Xray Core 一致：始终跟上游 latest，/releases/latest 会重定向到版本标签。
+        latest = self._http.request("GET", SKYLINE_LATEST_RELEASE_URL, timeout=30.0)
+        tag = latest.final_url.rstrip("/").rsplit("/", 1)[-1]
+        if latest.status != 200 or _TAG_RE.fullmatch(tag) is None:
+            raise ExternalCommandError(
+                f"无法解析 Skyline Speeder 最新 release 版本（HTTP {latest.status}）"
+            )
         source = self._paths.skyline_source_dir
-        marker = source / _COMMIT_MARKER
-        if not (self._fs.exists(marker) and self._fs.read_text(marker).strip() == SKYLINE_COMMIT):
-            body = self._download(SKYLINE_SOURCE_URL, timeout=180.0)
-            if hashlib.sha256(body).hexdigest() != SKYLINE_SOURCE_SHA256:
-                raise ExternalCommandError("Skyline Speeder 源码包 SHA256 校验失败")
+        marker = source / _RELEASE_MARKER
+        if not (self._fs.exists(marker) and self._fs.read_text(marker).strip() == tag):
+            body = self._download_verified(_release_asset_url(tag, "source"))
             self._extract(body, source)
             del body
             run_checked(
                 self._runner, ["bash", str(source / "install.sh"), "--check"], timeout=300.0
             )
-            self._fs.write_atomic(marker, f"{SKYLINE_COMMIT}\n".encode(), mode=0o644)
+            self._fs.write_atomic(marker, f"{tag}\n".encode(), mode=0o644)
         script = str(source / "install.sh")
         libc_probe = self._runner.run(["getconf", "GNU_LIBC_VERSION"])
         glibc = parse_version(libc_probe.stdout) if libc_probe.returncode == 0 else None
-        if arch == "amd64" and glibc is not None and glibc >= (2, 38):
-            prebuilt = self._download(SKYLINE_PREBUILT_URL, timeout=180.0)
-            if hashlib.sha256(prebuilt).hexdigest() != SKYLINE_ARTIFACT_SHA256:
-                raise ExternalCommandError("Skyline Speeder 预编译包 SHA256 校验失败")
-            self._extract(prebuilt, source)
+        if arch == "amd64" and glibc is not None and glibc >= SKYLINE_MINIMUM_GLIBC:
+            # 上游 install.sh 自己抓 /releases/latest；把已校验的包交给它，
+            # 装上的才是本次解析到的那份字节。
+            asset_url = _release_asset_url(tag, _PREBUILT_SUFFIX)
+            prebuilt = self._download_verified(asset_url)
+            artifact = source / asset_url.rsplit("/", 1)[-1]
+            self._fs.write_atomic(artifact, prebuilt, mode=0o644)
+            self._fs.write_atomic(
+                Path(f"{artifact}.sha256"),
+                f"{hashlib.sha256(prebuilt).hexdigest()}  {artifact.name}\n".encode(),
+                mode=0o644,
+            )
+            # v0.6.0 起每个 release 都签名，install.sh 解包前会校验：签名缺失时由它报错。
+            signature = self._http.request("GET", f"{asset_url}.sig", timeout=60.0)
+            if signature.status == 200:
+                self._fs.write_atomic(Path(f"{artifact}.sig"), signature.body, mode=0o644)
+            # 解开同一份字节留档到独立子目录：与交给 install.sh 的包一致，且不覆盖源码树。
+            self._extract(prebuilt, source / "prebuilt")
             del prebuilt
             run_checked(
-                self._runner, ["bash", script, "--prebuilt", "--no-enable"], timeout=900.0
+                self._runner,
+                ["bash", script, "--prebuilt", "--no-enable"],
+                timeout=900.0,
+                env={"SKYLINE_ARTIFACT_URL": str(artifact)},
             )
         else:
             run_checked(
@@ -263,10 +289,14 @@ class SkylineManager:
                 env={"CARGO_BUILD_JOBS": "2"},
             )
         version_line = self._run(["skyline-speederd", "--version"]).stdout.strip()
-        if version_line != f"skyline-speederd {SKYLINE_VERSION.removeprefix('v')}":
-            raise ExternalCommandError("skyline-speederd 版本与固定版本不一致")
+        expected_version = f"skyline-speederd {tag.removeprefix('v')}"
+        if version_line != expected_version:
+            raise ExternalCommandError(
+                "skyline-speederd 版本与刚安装的 release 不一致："
+                f"期望 {expected_version!r}，实际 {version_line!r}"
+            )
         marker = self._paths.skyline_source_dir / _INSTALLED_MARKER
-        self._fs.write_atomic(marker, f"{SKYLINE_VERSION}\n".encode(), mode=0o644)
+        self._fs.write_atomic(marker, f"{tag}\n".encode(), mode=0o644)
         self._run(["systemctl", "enable", "--now", DAEMON_UNIT])
         self._run(["systemctl", "enable", "--now", ENABLE_UNIT])
         if not self._runtime_healthy():
@@ -369,6 +399,17 @@ class SkylineManager:
 
     def _download(self, url: str, *, timeout: float) -> bytes:
         return download_bytes(self._http, url, timeout=timeout)
+
+    def _download_verified(self, url: str) -> bytes:
+        """Fetch one release asset and prove it against the digest published beside it."""
+        text = self._download(f"{url}.sha256", timeout=60.0).decode("utf-8", "replace")
+        digests = set(_SHA256_RE.findall(text.lower()))
+        if len(digests) != 1:
+            raise ExternalCommandError(f"发布摘要不含唯一的 sha256：{url}.sha256")
+        body = self._download(url, timeout=180.0)
+        if hashlib.sha256(body).hexdigest() != digests.pop():
+            raise ExternalCommandError(f"Skyline Speeder 下载包与发布摘要不一致：{url}")
+        return body
 
     def _run(
         self,

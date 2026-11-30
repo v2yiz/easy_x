@@ -74,16 +74,10 @@ ZABBLY_SUPPORTED_CODENAMES: frozenset[str] = frozenset(
     {"bookworm", "trixie", "jammy", "noble", "resolute"}
 )
 
-SKYLINE_VERSION = "v0.5.1"
-SKYLINE_COMMIT = "3b371629831da9823503ef303ba2028b40ba208a"
-SKYLINE_SOURCE_SHA256 = "7ae2a724f802e35dced7e61f0f51aa2449944fff8955222e02971e4b21174d44"
-SKYLINE_ARTIFACT_SHA256 = "7bf33c0a814ad6a7e40b11fe5819cd822db10fad1f882587c6da5023ac678858"
+SKYLINE_REPO_URL = "https://github.com/CYBERVERSE-Research/skyline-speeder"
+SKYLINE_LATEST_RELEASE_URL = f"{SKYLINE_REPO_URL}/releases/latest"
+SKYLINE_RELEASE_BASE = f"{SKYLINE_REPO_URL}/releases/download"
 SKYLINE_MINIMUM_KERNEL_VERSION = "6.12"
-SKYLINE_SOURCE_URL = (
-    f"https://codeload.github.com/CYBERVERSE-Research/skyline-speeder/tar.gz/{SKYLINE_COMMIT}"
-)
-SKYLINE_PREBUILT_URL = (
-    f"https://github.com/CYBERVERSE-Research/skyline-speeder/releases/download/"
-    f"{SKYLINE_VERSION}/skyline-speeder-{SKYLINE_VERSION}-x86_64.tar.gz"
-)
+# 预编译包在 AlmaLinux 9 上构建（glibc 2.34），低于此版本的主机改从源码编译。
+SKYLINE_MINIMUM_GLIBC = (2, 34)
 SKYLINE_CONGESTION_CONTROL = "skyline_cc"

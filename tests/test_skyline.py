@@ -11,17 +11,14 @@ from typing import cast
 
 import pytest
 
-from easy_x.adapters import skyline as skyline_module
 from easy_x.adapters.fs import AtomicFileStore
 from easy_x.adapters.lock import FlockLockProvider, SystemClock
 from easy_x.adapters.skyline import SkylineManager
 from easy_x.cli.app import main
 from easy_x.cli.prompts import PromptIO
 from easy_x.domain.constants import (
-    SKYLINE_COMMIT,
-    SKYLINE_PREBUILT_URL,
-    SKYLINE_SOURCE_URL,
-    SKYLINE_VERSION,
+    SKYLINE_LATEST_RELEASE_URL,
+    SKYLINE_RELEASE_BASE,
     STATE_SCHEMA_VERSION,
     ZABBLY_KEY_FINGERPRINT,
     ZABBLY_KEY_URL,
@@ -36,6 +33,7 @@ from easy_x.workflows.container import SKYLINE_SETUP_UNIT, ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
 _ETH0_ROUTE = "default via 203.0.113.1 dev eth0 proto static\n"
+_RELEASE_TAG = "v0.6.0"
 _FQ_QDISC = json.dumps([{"kind": "fq", "handle": "0:", "root": True, "refcnt": 2}])
 _PFIFO_QDISC = json.dumps(
     [{"kind": "pfifo_fast", "handle": "0:", "root": True, "refcnt": 2}]
@@ -98,7 +96,12 @@ class _Http:
         self.urls.append(url)
         if url not in self._responses:
             raise AssertionError(f"unexpected url requested: {url}")
-        return HttpResponse(status=200, headers={}, body=self._responses[url])
+        final_url = (
+            f"{SKYLINE_RELEASE_BASE.rsplit('/releases/download', 1)[0]}/releases/tag/{_RELEASE_TAG}"
+            if url == SKYLINE_LATEST_RELEASE_URL
+            else url
+        )
+        return HttpResponse(status=200, headers={}, body=self._responses[url], final_url=final_url)
 
 
 class _IO:
@@ -137,7 +140,11 @@ def _table(
 
 
 def _healthy_host(
-    *, qdisc: str = _FQ_QDISC, filters: str = "[]", kernel: str = "6.13.0-1-amd64"
+    *,
+    qdisc: str = _FQ_QDISC,
+    filters: str = "[]",
+    kernel: str = "6.13.0-1-amd64",
+    daemon_version: str = _RELEASE_TAG.removeprefix("v"),
 ) -> Callable[[tuple[str, ...]], CommandResult]:
     return _table(
         {
@@ -153,7 +160,7 @@ def _healthy_host(
             ),
             ("sysctl", "-n", "net.core.default_qdisc"): CommandResult(0, "fq\n", ""),
             ("skyline-speederd", "--version"): CommandResult(
-                0, "skyline-speederd 0.5.1\n", ""
+                0, f"skyline-speederd {daemon_version}\n", ""
             ),
         }
     )
@@ -163,7 +170,7 @@ def _tarball(files: Mapping[str, bytes]) -> bytes:
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as bundle:
         for name, payload in files.items():
-            info = tarfile.TarInfo(f"skyline-speeder-{SKYLINE_COMMIT}/{name}")
+            info = tarfile.TarInfo(f"skyline-speeder-{_RELEASE_TAG}/{name}")
             info.size = len(payload)
             info.mode = 0o755 if name.endswith(".sh") else 0o644
             bundle.addfile(info, io.BytesIO(payload))
@@ -178,19 +185,27 @@ def _artifact_archive() -> bytes:
     return _tarball({"usr/bin/skyline-speederd": b"binary\n"})
 
 
-def _pin_digests(monkeypatch: pytest.MonkeyPatch, source: bytes, artifact: bytes) -> None:
-    monkeypatch.setattr(
-        skyline_module, "SKYLINE_SOURCE_SHA256", hashlib.sha256(source).hexdigest()
-    )
-    monkeypatch.setattr(
-        skyline_module, "SKYLINE_ARTIFACT_SHA256", hashlib.sha256(artifact).hexdigest()
-    )
+def _digest_document(data: bytes, name: str) -> bytes:
+    return f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode()
 
 
-def _archives() -> dict[str, bytes]:
+def _release_asset_url(suffix: str) -> str:
+    return f"{SKYLINE_RELEASE_BASE}/{_RELEASE_TAG}/skyline-speeder-{_RELEASE_TAG}-{suffix}.tar.gz"
+
+
+def _archives(*, source_digest: bytes | None = None) -> dict[str, bytes]:
+    """The latest-release redirect plus both assets and their published digests."""
+    source = _source_archive()
+    artifact = _artifact_archive()
     return {
-        SKYLINE_SOURCE_URL: _source_archive(),
-        SKYLINE_PREBUILT_URL: _artifact_archive(),
+        SKYLINE_LATEST_RELEASE_URL: b"",
+        _release_asset_url("source"): source,
+        f"{_release_asset_url('source')}.sha256": _digest_document(
+            source_digest or source, "source"
+        ),
+        _release_asset_url("x86_64"): artifact,
+        f"{_release_asset_url('x86_64')}.sha256": _digest_document(artifact, "x86_64"),
+        f"{_release_asset_url('x86_64')}.sig": b"signature\n",
     }
 
 
@@ -290,15 +305,22 @@ def _run_cli(
     return code, out.getvalue(), err.getvalue()
 
 
-def test_amd64_with_new_glibc_installs_the_prebuilt_package(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _pin_digests(monkeypatch, _source_archive(), _artifact_archive())
+def test_amd64_with_new_glibc_installs_the_prebuilt_package(tmp_path: Path) -> None:
     skyline, runner = _skyline(tmp_path, _healthy_host())
 
     assert skyline.install_and_enable("amd64") == "active"
     script = str(PathLayout.for_root(tmp_path).skyline_source_dir / "install.sh")
-    assert runner.issued("bash", script, "--prebuilt", "--no-enable")
+    # 上游 install.sh 默认装 /releases/latest：必须把已校验的包指定给它并附上摘要。
+    prebuilt_call = runner.issued("bash", script, "--prebuilt", "--no-enable")[0]
+    env = runner.envs[runner.calls.index(prebuilt_call)]
+    assert env is not None
+    artifact = Path(env["SKYLINE_ARTIFACT_URL"])
+    assert artifact.read_bytes() == _artifact_archive()
+    assert (
+        Path(f"{artifact}.sha256").read_text(encoding="utf-8").split()[0]
+        == hashlib.sha256(_artifact_archive()).hexdigest()
+    )
+    assert Path(f"{artifact}.sig").read_bytes() == b"signature\n"
     assert ("tc", "qdisc", "replace", "dev", "eth0", "root", "fq") in runner.calls
     assert runner.issued("systemctl", "enable", "--now", "skyline-speederd.service")
     sysctl_file = tmp_path / "etc" / "sysctl.d" / "99-easy_x.conf"
@@ -310,10 +332,21 @@ def test_amd64_with_new_glibc_installs_the_prebuilt_package(
     assert skyline.status() == "active"
 
 
-def test_arm64_compiles_from_source_with_one_cargo_job(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_a_daemon_version_other_than_the_release_is_refused_with_both_versions(
+    tmp_path: Path,
 ) -> None:
-    _pin_digests(monkeypatch, _source_archive(), _artifact_archive())
+    skyline, _ = _skyline(tmp_path, _healthy_host(daemon_version="0.5.1"))
+
+    with pytest.raises(
+        ExternalCommandError, match="skyline-speederd 版本与刚安装的 release 不一致"
+    ):
+        skyline.install_and_enable("amd64")
+
+    source = PathLayout.for_root(tmp_path).skyline_source_dir
+    assert not (source / ".easy-x-installed").exists()
+
+
+def test_arm64_compiles_from_source_with_one_cargo_job(tmp_path: Path) -> None:
     skyline, runner = _skyline(tmp_path, _healthy_host())
 
     assert skyline.install_and_enable("arm64") == "active"
@@ -322,11 +355,10 @@ def test_arm64_compiles_from_source_with_one_cargo_job(
     assert {"CARGO_BUILD_JOBS": "2"} in runner.envs
 
 
-def test_rejects_a_source_archive_with_the_wrong_digest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _pin_digests(monkeypatch, b"other", _artifact_archive())
-    skyline, runner = _skyline(tmp_path, _healthy_host())
+def test_rejects_a_source_archive_with_the_wrong_digest(tmp_path: Path) -> None:
+    skyline, runner = _skyline(
+        tmp_path, _healthy_host(), archives=_archives(source_digest=b"other")
+    )
 
     with pytest.raises(ExternalCommandError):
         skyline.install_and_enable("amd64")
@@ -432,10 +464,7 @@ def _save_init_marker(host: object, mode: str) -> None:
     )
 
 
-def test_tcp_resume_finishes_the_install_and_drops_the_setup_unit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _pin_digests(monkeypatch, _source_archive(), _artifact_archive())
+def test_tcp_resume_finishes_the_install_and_drops_the_setup_unit(tmp_path: Path) -> None:
     host = _container(tmp_path, _healthy_host())
     _save_init_marker(host, "skyline")
     host.fs.write_atomic(host.paths.kernel_reboot_marker, b"pending\n", mode=0o644)
@@ -483,10 +512,7 @@ def test_tcp_resume_refuses_without_a_host_init_marker(tmp_path: Path) -> None:
     assert "sudo easy_x init" in json.loads(out)["error"]
 
 
-def test_status_reports_the_skyline_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _pin_digests(monkeypatch, _source_archive(), _artifact_archive())
+def test_status_reports_the_skyline_state(tmp_path: Path) -> None:
     host = _container(tmp_path, _healthy_host())
     StateStore(host.fs, host.paths).save_state(_state())
     assert host.skyline.install_and_enable("amd64") == "active"
@@ -650,7 +676,7 @@ def _manager(
 def _installed_marker(root: Path) -> None:
     source = PathLayout.for_root(root).skyline_source_dir
     source.mkdir(parents=True, exist_ok=True)
-    (source / ".easy-x-installed").write_text(f"{SKYLINE_VERSION}\n", encoding="utf-8")
+    (source / ".easy-x-installed").write_text(f"{_RELEASE_TAG}\n", encoding="utf-8")
     (source / "install.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
 
 
@@ -666,9 +692,8 @@ def test_ensure_applied_reuses_a_healthy_install_without_any_download(tmp_path: 
 
 
 def test_ensure_applied_falls_back_to_a_reinstall_when_the_daemon_is_unhealthy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    _pin_digests(monkeypatch, _source_archive(), _artifact_archive())
     healthy = _healthy_host()
 
     def responder(argv: tuple[str, ...]) -> CommandResult:
@@ -681,7 +706,7 @@ def test_ensure_applied_falls_back_to_a_reinstall_when_the_daemon_is_unhealthy(
 
     with pytest.raises(ExternalCommandError, match="运行态验收未通过"):
         skyline.ensure_applied("amd64")
-    assert SKYLINE_SOURCE_URL in http.urls or SKYLINE_PREBUILT_URL in http.urls
+    assert SKYLINE_LATEST_RELEASE_URL in http.urls
     script = str(PathLayout.for_root(tmp_path).skyline_source_dir / "install.sh")
     assert any(call[:2] == ("bash", script) for call in runner.calls)
 
@@ -700,10 +725,7 @@ def test_ensure_physical_fq_keeps_the_pre_install_snapshot(tmp_path: Path) -> No
     assert json.loads(snapshot.read_text(encoding="utf-8"))["qdisc"][0]["kind"] == "fq_codel"
 
 
-def test_ensure_applied_falls_back_when_the_units_fail_to_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _pin_digests(monkeypatch, _source_archive(), _artifact_archive())
+def test_ensure_applied_falls_back_when_the_units_fail_to_start(tmp_path: Path) -> None:
     healthy = _healthy_host()
     source = PathLayout.for_root(tmp_path).skyline_source_dir
     script = str(source / "install.sh")
@@ -724,7 +746,7 @@ def test_ensure_applied_falls_back_when_the_units_fail_to_start(
 
     skyline, runner, _ = _manager(tmp_path, responder)
     _installed_marker(tmp_path)
-    (source / ".easy-x-commit").write_text(f"{SKYLINE_COMMIT}\n", encoding="utf-8")
+    (source / ".easy-x-release").write_text(f"{_RELEASE_TAG}\n", encoding="utf-8")
 
     with pytest.raises(ExternalCommandError, match="运行态验收未通过"):
         skyline.ensure_applied("amd64")
@@ -732,10 +754,7 @@ def test_ensure_applied_falls_back_when_the_units_fail_to_start(
     assert ("systemctl", "disable", "--now", "skyline-speederd.service") in runner.calls
 
 
-def test_health_check_rollback_keeps_the_ipv6_baseline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _pin_digests(monkeypatch, _source_archive(), _artifact_archive())
+def test_health_check_rollback_keeps_the_ipv6_baseline(tmp_path: Path) -> None:
     healthy = _healthy_host()
 
     def responder(argv: tuple[str, ...]) -> CommandResult:

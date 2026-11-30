@@ -67,7 +67,7 @@ sudo easy_x apply-cloud
 
 - **半途初始化边界**：不支持借 `init` 在 `skyline`/`bbr`/`default` 之间切换。半途失败（例如 apt 或 sysctl 中途出错）会留下 UFW 装前快照但没有初始化标记；此时无参重跑 `install` / `init` **不会**默认回落 `skyline`，报错会列出检测到的残留文件（`ufw-preinstall.snapshot.json` / `install-progress.json` / 损坏的 `host-init.json`）并要求显式传 `--tcp-acceleration`，例如 `sudo easy_x install --tcp-acceleration skyline`；若此前已迁移过 SSH 端口（存在 `99-easy_x-port.conf`），报错会一并给出应传的 `--ssh-port`。
 
-- **TCP 加速（默认 Skyline Speeder）**：首次 `install` / `init` 默认 `--tcp-acceleration skyline`，安装 Skyline Speeder `v0.5.1` 并将拥塞控制切到 `skyline_cc`，同时把默认出口网卡的根队列替换为 `fq`（可逆队列才会替换，改动前快照保存在 `/var/lib/easy_x/qdisc-backups/`）。
+- **TCP 加速（默认 Skyline Speeder）**：首次 `install` / `init` 默认 `--tcp-acceleration skyline`，安装 Skyline Speeder 的上游最新发布版（与 Xray Core 同策略：解析 `releases/latest` 的版本标签，只装该标签的资产）并将拥塞控制切到 `skyline_cc`，同时把默认出口网卡的根队列替换为 `fq`（可逆队列才会替换，改动前快照保存在 `/var/lib/easy_x/qdisc-backups/`）。安装前按该 release 发布的 `.sha256` 校验下载包，安装后复核 `skyline-speederd` 版本与刚安装的标签一致；不一致（例如旧版本遗留的二进制）会中止并报出期望与实际版本。
   - **内核低于 6.12**：先按 `/etc/os-release` 的发行版代号配置 Zabbly 6.12+ LTS 内核源（启用 UEFI Secure Boot 的主机会拒绝安装未签名内核），然后写入 `/var/lib/easy_x/kernel-reboot-required` 与 `easy_x-skyline-setup.service`。重启后执行 `sudo easy_x tcp-resume`（该单元也会在开机时自动执行）完成 Skyline 安装；若重启后内核仍低于 6.12，`tcp-resume` 直接报错而不会再次触发内核升级。
   - **可选模式（仅在首次 `install` 或 `init` 时给出）**：`--tcp-acceleration bbr` 保持 BBR + `fq`；`--tcp-acceleration default` 或 `--no-bbr` 只做 IPv6 禁用。`--no-bbr` 与显式 `skyline` / `bbr` 互斥，同时传入会以退出码 `2` 拒绝；模式写入标记后不再支持切换。
   - **单一 sysctl 文件**：无论哪种模式，TCP 与 IPv6 设置都只写入 `/etc/sysctl.d/99-easy_x.conf`，避免多个 `99-*` 文件互相覆盖（`99-easy_x-tcp.conf` 会先于 `99-easy_x.conf` 被 `sysctl --system` 读取）。
