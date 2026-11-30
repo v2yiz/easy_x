@@ -697,6 +697,58 @@ def test_init_interactive_moves_the_port_on_an_initialized_host(tmp_path: Path) 
     assert "host.fail2ban:22443" in host.calls.entries
 
 
+def test_init_force_replays_the_host_baseline_on_an_initialized_host(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr", ssh_port=22222)
+    host.calls.entries.clear()
+
+    io = _FakeIO(tty=True, lines=["1"])  # 迁到 22222，与标记端口一致
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["init", "--force"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    text = out.getvalue()
+    assert code == 0, err.getvalue() or text
+    assert "服务器初始化已完成" in text
+    # --force 必须真的重放整条基线，而不是只对一遍 SSH 端口。
+    assert "host.apt" in host.calls.entries
+    assert "host.sysctl:True" in host.calls.entries
+    assert "host.verify" in host.calls.entries
+
+
+def test_init_without_force_surfaces_baseline_drift(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr", ssh_port=22222)
+    host.host_init.verify_error = "sysctl 文件缺少 net.core.rmem_max = 16777216"
+
+    io = _FakeIO(tty=True, lines=[""])  # 回车默认 22222，与标记端口一致
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["init"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    text = out.getvalue()
+    assert code == 0, err.getvalue() or text
+    # 漂移不能再被默默咽下：要报出来，并且提示可执行的修复命令。
+    assert "net.core.rmem_max = 16777216" in text
+    assert "sudo easy_x init --force" in text
+
+
 def test_init_interactive_rejects_reserved_privileged_and_busy_ports(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.runner.listen_ports.add(22000)

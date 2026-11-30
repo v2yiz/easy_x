@@ -157,18 +157,16 @@ def _resolve_mode(
 def _assert_ssh_port_replay(
     container: ServiceContainer, *, marker: HostInitMarker | None, ssh_port: int | None
 ) -> None:
-    """Refuse to guess the port once a drop-in exists, unless the operator replays it."""
+    """Refuse to guess the port when a drop-in exists but no port is known."""
     drop_in = _read_drop_in(container)
     if drop_in is None or ssh_port is not None:
         return
     if marker is not None and marker.ssh_port is not None:
-        raise UserInputError(
-            f"检测到 {drop_in.path}（当前 Port {drop_in.port_hint}）；"
-            "请先运行 sudo easy_x init 确认或迁移 SSH 端口"
-        )
+        # 标记端口是权威来源：重放按它重写 drop-in，不算“猜”。
+        return
     raise UserInputError(
-        f"检测到 {drop_in.path}（当前 Port {drop_in.port_hint}）但没有初始化标记；"
-        "请先运行 sudo easy_x init --force 重建基线"
+        f"检测到 {drop_in.path}（当前 Port {drop_in.port_hint}）但标记里没有登记端口；"
+        "请先运行 sudo easy_x init 迁移端口，或 sudo easy_x init --force 重建基线"
     )
 
 

@@ -287,17 +287,30 @@ def _cmd_init(
             arch=_resolve_arch(args.arch),
             force=bool(args.force),
         )
+    elif args.force:
+        # --force 重放整条主机基线（apt/时区/sysctl/UFW/Fail2ban），加速模式沿用标记；
+        # 端口“保持现状”时 run_init 按标记里的端口重放，不必再单独迁一次。
+        result = host_init.run_init(
+            container,
+            ssh_port=prompt_ssh_port(
+                io, current_ports=current_ports, listening_ports=listening_ports
+            ),
+            arch=_resolve_arch(args.arch),
+            force=True,
+        )
     else:
         chosen = prompt_ssh_port(
             io, current_ports=current_ports, listening_ports=listening_ports
         )
         # 标记与 drop-in 可能因为上轮中断而对不上；“保持现状”按 sshd 实际监听的端口对齐，
         # 否则 install/apply 的前置校验会一直被这条不一致挡住。
+        drift: str | None = None
         try:
             host_init.require_initialized(container)
             consistent = True
-        except ConfigError:
+        except ConfigError as exc:
             consistent = False
+            drift = str(exc)
         target = chosen if chosen is not None else (None if consistent else min(current_ports))
         if target is not None and not (
             target == existing.ssh_port and target in current_ports
@@ -307,7 +320,11 @@ def _cmd_init(
                 status="ssh_port_changed",
             )
         else:
-            result = host_init.HostInitResult(marker=existing, status="already_initialized")
+            result = host_init.HostInitResult(
+                marker=existing,
+                status="already_initialized",
+                warnings=() if drift is None else (drift,),
+            )
     marker = result.marker
     if args.json:
         _write_json(

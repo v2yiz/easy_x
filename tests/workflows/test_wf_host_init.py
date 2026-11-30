@@ -112,6 +112,42 @@ def test_init_is_idempotent_and_force_rebuilds_a_missing_drop_in(tmp_path: Path)
     assert host.paths.host_init_marker_file.read_bytes() == marker_before
 
 
+def test_force_replays_the_sysctl_baseline_after_it_drifted(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host_init.run_init(host.container, tcp_acceleration="bbr", ssh_port=22222)
+    tuning = host.root / "etc" / "sysctl.d" / "99-easy_x.conf"
+    # 旧版本留在同一个文件里的 Skyline 调优集：键更少、上限 32 MiB。
+    tuning.write_text(
+        "\n".join(
+            (
+                "net.ipv6.conf.all.disable_ipv6 = 1",
+                "net.ipv6.conf.default.disable_ipv6 = 1",
+                "net.ipv6.conf.lo.disable_ipv6 = 1",
+                "net.core.default_qdisc = fq",
+                "net.core.rmem_max = 33554432",
+                "net.core.wmem_max = 33554432",
+                "net.ipv4.tcp_rmem = 4096 87380 33554432",
+                "net.ipv4.tcp_wmem = 4096 65536 33554432",
+                "net.ipv4.tcp_notsent_lowat = 32768",
+                "net.ipv4.tcp_retries2 = 8",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    host.runner.run(["sysctl", "--system"])
+
+    with pytest.raises(ConfigError, match="net.core.rmem_max = 16777216"):
+        host_init.require_initialized(host.container)
+
+    # 端口沿用标记，不必再问一次。
+    replayed = host_init.run_init(host.container, force=True)
+
+    assert replayed.status == "initialized"
+    assert "net.core.rmem_max = 16777216" in tuning.read_text(encoding="utf-8")
+    assert host_init.require_initialized(host.container).ssh_port == 22222
+
+
 def test_init_refuses_to_switch_the_acceleration_mode_even_with_force(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     host_init.run_init(host.container, tcp_acceleration="bbr")

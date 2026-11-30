@@ -24,7 +24,7 @@ from easy_x.domain.constants import (
     PORT_PUBLIC_HTTPS,
     STATE_SCHEMA_VERSION,
 )
-from easy_x.domain.errors import CloudApiError
+from easy_x.domain.errors import CloudApiError, ConfigError
 from easy_x.domain.models import (
     InstallProgress,
     SecretStr,
@@ -310,6 +310,8 @@ class _HostInit:
         self._calls = calls
         self.drop_in = drop_in
         self._runner = runner
+        # Setting this makes the invariant check fail, the way drifted host state does.
+        self.verify_error: str | None = None
 
     def ensure_swap(self, **options: object) -> bool:
         self._calls.add("host.swap")
@@ -327,6 +329,8 @@ class _HostInit:
 
     def verify_initialized(self, marker: object, *, ssh_ports: Sequence[int]) -> None:
         self._calls.add("host.verify")
+        if self.verify_error is not None:
+            raise ConfigError(self.verify_error)
 
     def configure_timezone_and_time_sync(self) -> None:
         self._calls.add("host.time_sync")
