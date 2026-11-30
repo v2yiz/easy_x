@@ -1075,6 +1075,10 @@ def test_install_mode_two_hides_secrets(tmp_path: Path) -> None:
     assert "cloudflare.transform_rule" in host.calls.entries
     assert "firewall.allow:443" in host.calls.entries
     assert (host.paths.subscription_dir / "mihomo.yaml").exists()
+    # 单 Token 路径保持逐字节兼容：allowedTokens 仍是 {"owner": <token>}
+    assert host.state_store.load_state().subscription_config.allowed_tokens == {
+        "owner": SecretStr(_OWNER_TOKEN)
+    }
 
 
 def test_install_requires_tokens_without_prompting(tmp_path: Path) -> None:
@@ -1158,9 +1162,10 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
             "direct-edge",
             "edge",
             "main",
+            _OWNER_TOKEN,
             "203.0.113.10",
         ],
-        secrets=[_OWNER_TOKEN, _CF_TOKEN],
+        secrets=[_CF_TOKEN],
     )
     out = StringIO()
     err = StringIO()
@@ -1232,15 +1237,12 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
             "",  # accept default direct node name ("reality")
             "",  # accept default cdn node prefix ("cdn")
             "",  # accept default sub download name ("easy_x")
+            "short",  # invalid owner token -> retries
+            _OWNER_TOKEN,
             "",  # accept auto-detected IPv4 ("203.0.113.10")
             _AWS_KEY,
         ],
-        secrets=[
-            "short",  # invalid owner token -> retries
-            _OWNER_TOKEN,
-            _CF_TOKEN,
-            _AWS_SECRET,
-        ],
+        secrets=[_CF_TOKEN, _AWS_SECRET],
     )
     out = StringIO()
     err = StringIO()
@@ -1315,9 +1317,10 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
             "reality",
             "cdn",
             "easy_x",
+            _OWNER_TOKEN,
             "203.0.113.10",
         ],
-        secrets=[_OWNER_TOKEN, _CF_TOKEN],
+        secrets=[_CF_TOKEN],
     )
     out = StringIO()
     err = StringIO()
@@ -1378,14 +1381,11 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
             "",  # default direct_node_name ("reality")
             "",  # default cf_node_prefix ("cdn")
             "",  # default sub_download_name ("easy_x")
+            "",  # auto-generate owner_token
             "",  # default detected ipv4 ("203.0.113.10")
             _AWS_KEY,
         ],
-        secrets=[
-            "",  # auto-generate owner_token
-            _CF_TOKEN,
-            _AWS_SECRET,
-        ],
+        secrets=[_CF_TOKEN, _AWS_SECRET],
     )
     out = StringIO()
     err = StringIO()
@@ -1439,9 +1439,10 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
             "",  # default direct_node_name ("reality")
             "",  # default cf_node_prefix ("cdn")
             "",  # default sub_download_name ("easy_x")
+            "",  # auto-generate owner token
             "203.0.113.10",
         ],
-        secrets=["", _CF_TOKEN],
+        secrets=[_CF_TOKEN],
     )
     out = StringIO()
     err = StringIO()
@@ -1466,6 +1467,217 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
     assert state.cf_node_prefix == "cdn"
     assert state.sub_download_name == "easy_x"
     assert TOKEN_VALUE_RE.match(state.owner_token.reveal()) is not None
+
+
+def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "2",
+            "example.com",
+            "",  # default direct_domain ("direct.example.com")
+            "",  # default cf_node_domain ("node.example.com")
+            "",  # default direct_node_name ("reality")
+            "",  # default cf_node_prefix ("cdn")
+            "",  # default sub_download_name ("easy_x")
+            '{"alice": "' + _OWNER_TOKEN + '", "alice": "' + _ALICE_TOKEN + '"}',  # 重复用户名
+            "{",
+            "",  # 空行结束未闭合的粘贴 -> 报错重来
+            *json.dumps({"bob": _ALICE_TOKEN, "alice": _OWNER_TOKEN}, indent=2).splitlines(),
+            "203.0.113.10",
+        ],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "订阅访问密码含重复用户名" in rendered
+    assert "订阅访问密码的 JSON 未闭合" in rendered
+    assert "> " in rendered  # 多行粘贴使用续读提示
+    state = host.state_store.load_state()
+    assert set(state.subscription_config.allowed_tokens) == {"alice", "bob"}
+    assert state.subscription_config.allowed_tokens["bob"].reveal() == _ALICE_TOKEN
+    assert state.subscription_config.nodes == ()
+    assert state.owner_token.reveal() == _OWNER_TOKEN  # 字典序最小用户名 alice 的 token
+    shown_code, shown, shown_err = _run(["show", "--json"], host=host)
+    assert shown_code == 0, shown_err
+    assert set(json.loads(shown)["subscription_urls"]) == {"alice", "bob"}
+    for secret in (_OWNER_TOKEN, _ALICE_TOKEN):
+        assert secret not in out.getvalue()
+        assert secret not in err.getvalue()
+
+
+def test_install_non_interactive_accepts_multi_user_owner_token_env(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    env = dict(_install_env())
+    env["EASY_X_OWNER_TOKEN"] = json.dumps({"bob": _ALICE_TOKEN, "alice": _OWNER_TOKEN})
+    code, out, err = _run(
+        _install_argv(
+            "--protocol",
+            "reality-cloudflare",
+            "--direct-domain",
+            "direct.example.com",
+            "--direct-node-name",
+            "direct-edge",
+        ),
+        host=host,
+        env=env,
+    )
+    assert code == 0, err or out
+    state = host.state_store.load_state()
+    assert set(state.subscription_config.allowed_tokens) == {"alice", "bob"}
+    assert state.subscription_config.nodes == ()
+    assert state.owner_token.reveal() == _OWNER_TOKEN
+    assert _ALICE_TOKEN not in out
+    assert _OWNER_TOKEN not in out
+
+
+def test_install_interactive_env_token_table_skips_the_owner_token_prompt(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(
+        tty=True,
+        env={"EASY_X_ALLOWED_TOKENS": json.dumps({"bob": _ALICE_TOKEN, "alice": _OWNER_TOKEN})},
+        lines=[
+            "2",
+            "example.com",
+            "",  # default direct_domain ("direct.example.com")
+            "",  # default cf_node_domain ("node.example.com")
+            "",  # default direct_node_name ("reality")
+            "",  # default cf_node_prefix ("cdn")
+            "",  # default sub_download_name ("easy_x")
+            "203.0.113.10",
+        ],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert "订阅访问密码" not in "".join(io.written)
+    state = host.state_store.load_state()
+    assert set(state.subscription_config.allowed_tokens) == {"alice", "bob"}
+    assert state.owner_token.reveal() == _OWNER_TOKEN
+
+
+def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "2",
+            "example.com",
+            "",  # default direct_domain ("direct.example.com")
+            "",  # default cf_node_domain ("node.example.com")
+            "",  # default direct_node_name ("reality")
+            "",  # default cf_node_prefix ("cdn")
+            "",  # default sub_download_name ("easy_x")
+            '{"alice": "' + _ALICE_TOKEN + '",}',  # 尾逗号：完整但畸形，不得当成未闭合
+            _OWNER_TOKEN,
+            "203.0.113.10",
+        ],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--tcp-acceleration", "bbr", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "订阅访问密码解析失败" in rendered
+    assert "JSON 未闭合" not in rendered
+    assert host.state_store.load_state().subscription_config.allowed_tokens == {
+        "owner": SecretStr(_OWNER_TOKEN)
+    }
+
+
+def test_install_non_interactive_accepts_allowed_tokens_env(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    env = {
+        "EASY_X_CF_TOKEN": _CF_TOKEN,
+        "EASY_X_ALLOWED_TOKENS": json.dumps({"bob": _ALICE_TOKEN, "alice": _OWNER_TOKEN}),
+    }
+    code, out, err = _run(
+        _install_argv(
+            "--protocol",
+            "reality-cloudflare",
+            "--direct-domain",
+            "direct.example.com",
+            "--direct-node-name",
+            "direct-edge",
+        ),
+        host=host,
+        env=env,
+    )
+    assert code == 0, err or out
+    state = host.state_store.load_state()
+    assert set(state.subscription_config.allowed_tokens) == {"alice", "bob"}
+    assert state.owner_token.reveal() == _OWNER_TOKEN
+
+
+def test_install_rejects_two_token_env_vars_without_leaking_values(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    code, out, err = _run(
+        ["install", "--json"],
+        host=host,
+        env={
+            "EASY_X_OWNER_TOKEN": _OWNER_TOKEN,
+            "EASY_X_ALLOWED_TOKENS": json.dumps({"alice": _ALICE_TOKEN}),
+        },
+    )
+    assert code == 2
+    assert "不能同时设置" in json.loads(out)["error"]
+    for secret in (_OWNER_TOKEN, _ALICE_TOKEN):
+        assert secret not in out
+        assert secret not in err
+
+
+def test_install_rejects_single_token_in_allowed_tokens_env(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    code, out, err = _run(
+        ["install", "--json"],
+        host=host,
+        env={"EASY_X_ALLOWED_TOKENS": _OWNER_TOKEN},
+    )
+    assert code == 2
+    error = json.loads(out)["error"]
+    assert "EASY_X_ALLOWED_TOKENS" in error
+    assert _OWNER_TOKEN not in out
+    assert _OWNER_TOKEN not in err
 
 
 def test_install_mode_one_non_interactive_defaults_cf_origin_domain_to_direct_domain(

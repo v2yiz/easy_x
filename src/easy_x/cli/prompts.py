@@ -1,6 +1,7 @@
 """Interactive prompts, hidden secret input and the injectable CLI terminal surface."""
 
 import getpass
+import json
 import os
 import secrets
 import sys
@@ -14,6 +15,7 @@ from easy_x.domain.models import SecretStr
 from easy_x.domain.topology import TOPOLOGIES, ProtocolId, get_topology
 from easy_x.domain.validators import (
     is_ssrf_private_ipv4,
+    validate_allowed_tokens,
     validate_fqdn,
     validate_ipv4,
     validate_local_node_name,
@@ -156,6 +158,43 @@ def prompt_confirm(
     return io.read_line(f"{label} [y/N]: ").strip().lower() in {"y", "yes"}
 
 
+class _IncompleteTokenTable(UserInputError):
+    """A pasted multi-line token table is still open; the prompt keeps reading the paste."""
+
+
+def parse_token_table(raw: str, *, allow_single_token: bool) -> dict[str, SecretStr]:
+    """Parse one access token or a ``{"user": "token"}`` JSON object into a token table."""
+    candidate = raw.strip()
+    if not candidate:
+        raise ValidationError("订阅访问密码不能为空")
+    if candidate.startswith("{"):
+        try:
+            pairs = json.loads(candidate, object_pairs_hook=list)
+        except json.JSONDecodeError as exc:
+            # A paste is still in progress when the parser ran out of buffer; anything it
+            # rejected before the end is a genuinely malformed document.
+            if exc.pos >= len(candidate):
+                raise _IncompleteTokenTable("订阅访问密码的 JSON 未闭合") from None
+            raise ValidationError(
+                '订阅访问密码解析失败（应为 {"用户": "Token"} 的 JSON 对象）'
+            ) from None
+        if not isinstance(pairs, list) or not all(
+            isinstance(pair, tuple) and len(pair) == 2 for pair in pairs
+        ):
+            raise ValidationError('订阅访问密码必须是 JSON 对象（{"用户": "Token"}）')
+        if len(dict(pairs)) != len(pairs):
+            raise ValidationError("订阅访问密码含重复用户名")
+        return validate_allowed_tokens(dict(pairs))
+    if not allow_single_token:
+        raise ValidationError(
+            f'{ALLOWED_TOKENS_ENV} 必须是 JSON 对象（{{"用户": "Token"}}）'
+        )
+    try:
+        return {"owner": validate_token_value(candidate)}
+    except ValidationError:
+        raise ValidationError("Owner Token 格式无效（需 8-128 位字母、数字或 . _ ~ -）") from None
+
+
 def parse_protocol(value: str) -> ProtocolId:
     """Resolve a protocol name or its 1..2 mode number to a ProtocolId."""
     token = value.strip()
@@ -170,6 +209,7 @@ def parse_protocol(value: str) -> ProtocolId:
 
 CF_TOKEN_ENV = "EASY_X_CF_TOKEN"
 OWNER_TOKEN_ENV = "EASY_X_OWNER_TOKEN"
+ALLOWED_TOKENS_ENV = "EASY_X_ALLOWED_TOKENS"
 AWS_KEY_ID_ENV = "EASY_X_AWS_ACCESS_KEY_ID"
 AWS_SECRET_ENV = "EASY_X_AWS_SECRET_ACCESS_KEY"
 
@@ -195,7 +235,6 @@ _PROMPTED_FIELDS: tuple[tuple[str, str, str, str | None], ...] = (
     ("direct_node_name", "直连节点名称（客户端显示名，如 reality）", "reality", "reality"),
     ("cf_node_prefix", "CDN 节点名称（客户端显示名，如 cdn）", "always", "cdn"),
     ("sub_download_name", "订阅下载文件名（仅字母/数字/._-，如 easy_x）", "always", "easy_x"),
-    ("ipv4", "VPS 公网 IPv4", "always", None),
 )
 
 
@@ -218,7 +257,7 @@ class InstallAnswers:
     protocol: ProtocolId
     fields: Mapping[str, str]
     cf_token: SecretStr
-    owner_token: SecretStr
+    allowed_tokens: Mapping[str, SecretStr]
     aws_access_key_id: str | None
     aws_secret_access_key: SecretStr | None
 
@@ -272,6 +311,19 @@ def _validate_node_choice(
     return normalized
 
 
+_OWNER_TOKEN_PROMPT = (
+    "订阅访问密码（Owner Token，用于订阅链接 ?token=... 鉴权；输入单个 "
+    '8-128 位 Token，或多用户 JSON {"user1": "token1", ...}，可粘贴多行；'
+    "直接回车自动生成，输入会明文回显）: "
+)
+_OWNER_TOKEN_CONTINUE = "> "
+
+
+def _read_token_answer(io: PromptIO) -> str:
+    """One access-password answer line, auto-generated when the operator just hits Enter."""
+    return io.read_line(_OWNER_TOKEN_PROMPT).strip() or secrets.token_urlsafe(24)
+
+
 def collect_install_answers(
     io: PromptIO,
     defaults: Mapping[str, object],
@@ -280,6 +332,19 @@ def collect_install_answers(
 ) -> InstallAnswers:
     """Prompt every install value, honouring the flags and the environment first."""
     interactive = io.is_tty()
+    # Credentials from the environment are resolved before any prompt so a conflicting or
+    # malformed token table fails fast instead of after the operator answered every field.
+    raw_owner = env_credential(io, OWNER_TOKEN_ENV)
+    raw_allowed = env_credential(io, ALLOWED_TOKENS_ENV)
+    if raw_owner is not None and raw_allowed is not None:
+        raise UserInputError(
+            f"{OWNER_TOKEN_ENV} 与 {ALLOWED_TOKENS_ENV} 不能同时设置，请只保留其中一个"
+        )
+    owner_tokens: Mapping[str, SecretStr] | None = None
+    if raw_owner is not None:
+        owner_tokens = parse_token_table(raw_owner, allow_single_token=True)
+    elif raw_allowed is not None:
+        owner_tokens = parse_token_table(raw_allowed, allow_single_token=False)
     raw_protocol = defaults.get("protocol")
     if raw_protocol is None:
         if interactive:
@@ -345,7 +410,6 @@ def collect_install_answers(
             "VPS 公网 IPv4 格式无效（如 203.0.113.10）",
         ),
     }
-    owner_token: SecretStr | None = None
     for name, label, kind, tty_default in _PROMPTED_FIELDS:
         applicable = (
             kind == "always"
@@ -355,26 +419,13 @@ def collect_install_answers(
         )
         if not applicable:
             continue
-        if name == "ipv4":
-            owner_token = prompt_secret(
-                io,
-                "订阅访问密码（Owner Token，用于订阅链接 ?token=... 鉴权；"
-                "8-128位字母/数字/._~-，输入不回显，直接回车自动生成）",
-                env_var=OWNER_TOKEN_ENV,
-                default=secrets.token_urlsafe(24) if interactive else None,
-                validator=lambda secret: _zh_validate(
-                    lambda: validate_token_value(secret.reveal()),
-                    "Owner Token 格式无效（需 8-128 位字母、数字或 . _ ~ -）",
-                ),
-            )
         explicit = defaults.get(name)
         zone = fields.get("cf_zone")
-        if name == "ipv4":
-            fallback = detected_ipv4
-        elif name in _ZONE_SUBDOMAIN_PREFIXES and zone:
-            fallback = f"{_ZONE_SUBDOMAIN_PREFIXES[name]}.{zone}"
-        else:
-            fallback = tty_default
+        fallback: str | None = (
+            f"{_ZONE_SUBDOMAIN_PREFIXES[name]}.{zone}"
+            if name in _ZONE_SUBDOMAIN_PREFIXES and zone
+            else tty_default
+        )
         default = (
             explicit
             if isinstance(explicit, str) and explicit
@@ -386,6 +437,37 @@ def collect_install_answers(
             default=default,
             validator=field_validators[name],
         )
+    # 订阅访问密码允许粘贴多行 JSON，与 IPv4 一并在字段循环之后按固定顺序处理。
+    if owner_tokens is None:
+        if not interactive:
+            raise UserInputError(
+                f"非交互模式缺少必填项：{OWNER_TOKEN_ENV} 或 {ALLOWED_TOKENS_ENV}"
+            )
+        buffered = _read_token_answer(io)
+        while owner_tokens is None:
+            try:
+                owner_tokens = parse_token_table(buffered, allow_single_token=True)
+            except _IncompleteTokenTable:
+                line = io.read_line(_OWNER_TOKEN_CONTINUE).strip()
+                if not line:
+                    io.write("输入无效：订阅访问密码的 JSON 未闭合，请重新输入\n")
+                    buffered = _read_token_answer(io)
+                else:
+                    buffered += "\n" + line
+            except EasyXError as exc:
+                io.write(f"输入无效：{exc}，请重新输入\n")
+                buffered = _read_token_answer(io)
+    explicit_ipv4 = defaults.get("ipv4")
+    fields["ipv4"] = prompt_text(
+        io,
+        "VPS 公网 IPv4",
+        default=(
+            explicit_ipv4
+            if isinstance(explicit_ipv4, str) and explicit_ipv4
+            else (detected_ipv4 if interactive else None)
+        ),
+        validator=field_validators["ipv4"],
+    )
     cf_token = prompt_secret(
         io,
         "Cloudflare API Token（输入不回显）",
@@ -395,7 +477,7 @@ def collect_install_answers(
             "Cloudflare API Token 格式无效（需 20-512 位字母、数字、_ 或 -）",
         ),
     )
-    if cf_token is None or owner_token is None:
+    if cf_token is None or owner_tokens is None:
         raise UserInputError(f"{protocol.value} 需要 Cloudflare API Token 与 Owner Token")
     aws_key_id: str | None = None
     aws_secret: SecretStr | None = None
@@ -427,7 +509,7 @@ def collect_install_answers(
         protocol=protocol,
         fields=fields,
         cf_token=cf_token,
-        owner_token=owner_token,
+        allowed_tokens=owner_tokens,
         aws_access_key_id=aws_key_id,
         aws_secret_access_key=aws_secret,
     )

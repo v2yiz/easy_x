@@ -9,6 +9,9 @@
 | **模式 1 Reality + CloudFront** | Zone Read + DNS Edit | **需要** |
 | **模式 2 Reality + CloudFlare** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | 不需要 |
 
+> [!NOTE]
+> **订阅访问密码（Owner Token）无需提前准备**：`easy_x install` 会提示输入；直接回车自动生成单个 Token。需要多用户时粘贴 `{"user1": "token1", "user2": "token2"}`（单行或多行均可；用户名 1-64 位字母/数字/`._-`，Token 8-128 位字母/数字/`._~-`）。该提示明文回显，不希望回显时改用环境变量 `EASY_X_OWNER_TOKEN`（单个 Token 或 JSON）或 `EASY_X_ALLOWED_TOKENS`（仅 JSON）；两项只对 `easy_x install` 生效且不能同时设置，安装后增删改 Token 用 `easy_x edit-sub`（见[运维手册 §5](operations-guide.md)）。
+
 ---
 
 ## 1. 域名注册与 Cloudflare 托管

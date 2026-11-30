@@ -105,7 +105,7 @@ class InstallRequest:
         protocol: ProtocolId,
         answers: Mapping[str, str],
         cf_token: SecretStr,
-        owner_token: SecretStr,
+        allowed_tokens: Mapping[str, SecretStr],
         aws_access_key_id: str | None,
         aws_secret_access_key: SecretStr | None,
         arch: str,
@@ -117,6 +117,9 @@ class InstallRequest:
         ssh_port: int | None = None,
     ) -> "InstallRequest":
         """Build one install request from the prompted answers and the CLI options."""
+        # The single owner_token field is derived from the token table so a multi-user
+        # table can never be silently collapsed back into one credential.
+        owner_token = allowed_tokens[min(allowed_tokens)]
         return cls(
             protocol=protocol,
             vps_public_ipv4=answers["ipv4"],
@@ -126,9 +129,7 @@ class InstallRequest:
             cf_token=cf_token,
             sub_download_name=answers["sub_download_name"],
             owner_token=owner_token,
-            subscription_config=SubscriptionConfig(
-                allowed_tokens={"owner": owner_token}, nodes=()
-            ),
+            subscription_config=SubscriptionConfig(allowed_tokens=allowed_tokens, nodes=()),
             arch=arch,
             direct_domain=answers.get("direct_domain"),
             direct_node_name=answers.get("direct_node_name"),

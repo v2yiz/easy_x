@@ -240,7 +240,7 @@ def _cmd_install(
             protocol=answers.protocol,
             answers=answers.fields,
             cf_token=answers.cf_token,
-            owner_token=answers.owner_token,
+            allowed_tokens=answers.allowed_tokens,
             aws_access_key_id=answers.aws_access_key_id,
             aws_secret_access_key=answers.aws_secret_access_key,
             arch=_resolve_arch(args.arch),
