@@ -501,6 +501,7 @@ def test_subscription_mihomo_template_is_unified_low_memory() -> None:
     bundle = _bundle("reality-cloudfront")
     mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
     assert "sniffer:" not in mihomo
+    assert "unified-delay: true" in mihomo
     assert "tcp-concurrent: false" in mihomo
     assert "store-fake-ip: false" in mihomo
     assert "GEOIP,LAN" not in mihomo

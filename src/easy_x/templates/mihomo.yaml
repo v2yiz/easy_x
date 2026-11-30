@@ -1,5 +1,6 @@
 # 全平台唯一精简版：面向低内存客户端，按 iPhone NetworkExtension 50 MiB 上限设计。
 # 关闭 sniffer、tcp-concurrent 与 store-fake-ip；用内联 private-ip 替代内置局域网 GeoIP，彻底避免隐式加载 Country.mmdb。
+# 开启 unified-delay：延迟测试只计预热连接上的第二次请求，不含 TCP/Reality 握手与服务端建连；关闭会让同一节点凭空多出约 3 个 RTT，数字与旧订阅不可比。
 # 不加载整库 DAT；仅按需加载 6 个轻量 MRS（private / ai / google / apple-cn / cn / geoip-cn），7 天更新一次以减少重载峰值。
 # 境外 AI 与 Google 优先走代理且拒掉 UDP/443（QUIC 立即回退 HTTP/2 over TCP）；境内流量走直连，未收录域名默认走 PROXY。
 # 小型内联集合同时用于 DNS 与路由，冷启动或 MRS 下载失败时仍保留核心分流能力。
@@ -10,7 +11,7 @@ mode: rule
 log-level: warning
 ipv6: false
 external-controller: '127.0.0.1:9090'
-unified-delay: false
+unified-delay: true
 tcp-concurrent: false
 profile:
     store-selected: true

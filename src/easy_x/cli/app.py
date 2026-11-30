@@ -43,7 +43,7 @@ from easy_x.workflows import cloud_purge, host_init, install, lifecycle, traffic
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.6.4"
+DEFAULT_VERSION = "0.6.5"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",

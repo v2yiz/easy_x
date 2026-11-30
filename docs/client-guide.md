@@ -39,7 +39,7 @@
 - **Reality 通用要求**：服务端使用 Xray Core 生成 Reality 密钥，Mihomo 侧直连节点启用 `support-x25519mlkem768`（与服务端 X25519MLKEM768 混合密钥交换一致）。**时钟同步要求**：服务端已开启 2 分钟抗重放时间窗校验，客户端设备必须开启系统自动校时；若本机与服务端时钟偏差超过 2 分钟，握手会静默回落到伪装站导致直连失败。
 - **iOS 客户端**：
   - 使用 `Shadowrocket（小火箭）` 仅获取节点列表（不包含服务端下发的分流规则），需在客户端内选好分流规则/配置（通常保持默认即可）。
-  - 使用 `Clash Mi` 获取 Mihomo 订阅时直接下发全平台统一的 50 MiB 低内存模板（已默认关闭嗅探、`tcp-concurrent` 与 `store-fake-ip`，且不加载 `Country.mmdb`）。
+  - 使用 `Clash Mi` 获取 Mihomo 订阅时直接下发全平台统一的 50 MiB 低内存模板（已默认关闭嗅探、`tcp-concurrent` 与 `store-fake-ip`，开启 `unified-delay` 使延迟测试不含握手往返，且不加载 `Country.mmdb`）。
 - **Android Google FCM 推送**：
   - 若前台正常但后台收不到推送，请在系统与客户端中：① 关闭“允许绕过 VPN”，确保 Google Play 服务走代理；② 允许代理客户端与 Google Play 服务无限制后台运行；③ 重启设备清理旧 DNS 缓存。
 
