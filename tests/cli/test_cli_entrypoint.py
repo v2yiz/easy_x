@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -29,6 +30,22 @@ def test_module_entrypoint_prints_the_version_banner() -> None:
     completed = _subprocess_completed([sys.executable, "-m", "easy_x", "--version"])
     assert completed.returncode == 0
     assert completed.stdout.startswith("easy_x ")
+
+
+def test_release_version_is_consistent_across_metadata_files() -> None:
+    """A release must bump pyproject, DEFAULT_VERSION and uv.lock together."""
+    root = Path(__file__).resolve().parents[2]
+    declared = re.search(
+        r'^version = "([^"]+)"',
+        (root / "pyproject.toml").read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    assert declared is not None
+    version = declared.group(1)
+    app = (root / "src" / "easy_x" / "cli" / "app.py").read_text(encoding="utf-8")
+    lock = (root / "uv.lock").read_text(encoding="utf-8")
+    assert f'DEFAULT_VERSION = "{version}"' in app
+    assert f'name = "easy-x"\nversion = "{version}"' in lock
 
 
 def test_bootstrap_script_syntax_and_help_are_rootless() -> None:
