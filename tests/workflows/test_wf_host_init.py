@@ -229,3 +229,36 @@ def test_change_ssh_port_records_the_new_port_even_when_a_later_check_fails(
     assert marker["ssh_port"] == 22222
     drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
     assert drop_in.read_text(encoding="utf-8") == "Port 22222\n"
+
+
+def test_retire_stale_ssh_ports_closes_the_old_port_in_ufw(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _init(host, tcp_acceleration="bbr")
+    host_init.change_ssh_port(host.container, port=22222)
+    assert host.runner.ufw_rules == [22, 22222]
+
+    retired = host_init.retire_stale_ssh_ports(host.container)
+
+    assert retired == (22,)
+    assert host.runner.ufw_rules == [22222]
+
+
+def test_retire_stale_ssh_ports_needs_the_new_port_still_allowed(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _init(host, tcp_acceleration="bbr")
+    host_init.change_ssh_port(host.container, port=22222)
+    host.runner.ufw_rules = [22]  # 新端口的放行规则不在了
+
+    with pytest.raises(ConfigError) as excinfo:
+        host_init.retire_stale_ssh_ports(host.container)
+
+    assert "没有 UFW 放行规则" in str(excinfo.value)
+    assert host.runner.ufw_rules == [22]
+
+
+def test_retire_stale_ssh_ports_is_a_noop_without_a_migrated_port(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _init(host, tcp_acceleration="bbr")
+
+    assert host_init.retire_stale_ssh_ports(host.container) == ()
+    assert host.runner.ufw_rules == [22]

@@ -208,6 +208,51 @@ def _confirm_dns_takeover(io: PromptIO, record: DnsRecord, new_content: str) -> 
     )
 
 
+def _offer_reboot(container: ServiceContainer, io: PromptIO) -> None:
+    """Offer to retire the old sshd ports and reboot; both need an explicit REBOOT."""
+    pending = container.fs.exists(container.paths.kernel_reboot_marker)
+    stale = host_init.stale_ssh_ports(container)
+    if not pending and not stale:
+        return
+    reasons = []
+    if pending:
+        reasons.append("加速要重启一次才能生效")
+    if stale:
+        reasons.append(f"sshd 仍监听旧端口 {'、'.join(str(port) for port in stale)}（UFW 仍放行）")
+    io.write(
+        "收尾：\n"
+        + "".join(f"  - {line}\n" for line in reasons)
+        + "  1. 收掉旧端口并立即重启（先另开终端用新端口验证过再选）\n"
+        + "  2. 只收掉旧端口，稍后自己重启\n"
+        + "  3. 什么都不做（默认）\n"
+    )
+    choice = io.read_line("选择（1-3，默认 3）: ").strip() or "3"
+    if choice not in {"1", "2"}:
+        return
+    if io.read_line("收旧端口会关掉旧连接通道，输入 REBOOT 确认: ").strip() != "REBOOT":
+        io.write("已取消：没有收掉旧端口。\n")
+        return
+    if stale:
+        retired = host_init.retire_stale_ssh_ports(container)
+        io.write(f"已收掉旧端口：{'、'.join(str(port) for port in retired)}\n")
+    if choice != "1":
+        return
+    marker = StateStore(container.fs, container.paths).load_host_init_marker()
+    new_port = None if marker is None else marker.ssh_port
+    if stale:
+        io.write(
+            f"即将重启：请用 ssh -p {new_port} 连接；若连不上，用云控制台 VNC 执行 "
+            f"sudo ufw allow {stale[0]}/tcp && sudo systemctl restart ssh 回到旧端口。\n"
+        )
+    else:
+        io.write("即将重启：重启后执行 sudo easy_x status 复核加速状态。\n")
+    result = container.runner.run(["systemctl", "reboot"])
+    if result.returncode != 0:
+        raise ExternalCommandError(
+            f"触发重启失败（退出码 {result.returncode}）：请手动执行 sudo reboot"
+        )
+
+
 def _cmd_init(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
@@ -265,28 +310,29 @@ def _cmd_init(
                 "warnings": list(result.warnings),
             },
         )
-        return 0
-    _write_lines(
-        out,
-        [
-            {
-                "already_initialized": "服务器初始化已完成（无需变更）",
-                "ssh_port_changed": f"SSH 端口已迁到 {marker.ssh_port}",
-                "initialized": "服务器初始化已完成",
-            }[result.status],
-            *(
-                [
-                    f"请保持当前会话，另开一个终端用 ssh -p {marker.ssh_port} <用户>@<IP> 验证；"
-                    "确认可达后再关闭旧会话",
-                    "改端口不会改动代理与订阅，不需要再执行 apply（UFW 与 Fail2ban 已同步）",
-                ]
-                if result.status == "ssh_port_changed"
-                else []
-            ),
-            *(f"警告：{warning}" for warning in result.warnings),
-            "下一步：sudo easy_x install",
-        ],
-    )
+    else:
+        _write_lines(
+            out,
+            [
+                {
+                    "already_initialized": "服务器初始化已完成（无需变更）",
+                    "ssh_port_changed": f"SSH 端口已迁到 {marker.ssh_port}",
+                    "initialized": "服务器初始化已完成",
+                }[result.status],
+                *(
+                    [
+                        f"请保持当前会话，另开一个终端用 ssh -p {marker.ssh_port} "
+                        "<用户>@<IP> 验证；确认可达后再关闭旧会话",
+                        "改端口不会改动代理与订阅，不需要再执行 apply（UFW 与 Fail2ban 已同步）",
+                    ]
+                    if result.status == "ssh_port_changed"
+                    else []
+                ),
+                *(f"警告：{warning}" for warning in result.warnings),
+                "下一步：sudo easy_x install",
+            ],
+        )
+    _offer_reboot(container, io)
     return 0
 
 
@@ -345,18 +391,19 @@ def _cmd_install(
                 "next": _SHOW_HINT,
             },
         )
-        return 0
-    _write_lines(
-        out,
-        [
-            f"安装完成：{state.protocol.value}",
-            *(f"{name}：{value}" for name, value in domains.items()),
-            *(f"警告：{warning}" for warning in result.warnings),
-            *(f"云资源：{entry}" for entry in result.retained_cloud_inventory),
-            *_show_lines(info),
-            _SHOW_HINT,
-        ],
-    )
+    else:
+        _write_lines(
+            out,
+            [
+                f"安装完成：{state.protocol.value}",
+                *(f"{name}：{value}" for name, value in domains.items()),
+                *(f"警告：{warning}" for warning in result.warnings),
+                *(f"云资源：{entry}" for entry in result.retained_cloud_inventory),
+                *_show_lines(info),
+                _SHOW_HINT,
+            ],
+        )
+    _offer_reboot(container, io)
     return 0
 
 

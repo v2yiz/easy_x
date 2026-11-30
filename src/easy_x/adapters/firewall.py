@@ -55,12 +55,10 @@ class UfwFirewallManager:
         payload = json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode("utf-8")
         self._fs.write_atomic(snapshot_path, payload, mode=0o600)
 
-    def delete_stale_rules(
-        self, *, reserved_ports: Collection[int] = (), only_port: int | None = None
-    ) -> None:
-        """Delete every easy_x rule by its ufw rule number, highest number first."""
+    def _managed_allow_rules(self) -> list[tuple[int, int]]:
+        """The easy_x-managed ALLOW IN rules as ``(ufw rule number, port)`` pairs."""
         status = run_checked(self._runner, ["ufw", "status", "numbered"])
-        numbers: list[int] = []
+        rules: list[tuple[int, int]] = []
         for line in status.stdout.splitlines():
             numbered = _NUMBERED_PREFIX_RE.match(line.strip())
             if numbered is None:
@@ -85,11 +83,24 @@ class UfwFirewallManager:
                 or tokens[action_index + 1] != "IN"
                 or port is None
                 or not 1 <= port <= 65535
-                or port in reserved_ports
-                or (only_port is not None and port != only_port)
             ):
                 continue
-            numbers.append(int(numbered.group(1)))
+            rules.append((int(numbered.group(1)), port))
+        return rules
+
+    def managed_allow_ports(self) -> set[int]:
+        """Every TCP port that carries an easy_x-managed ALLOW IN rule."""
+        return {port for _, port in self._managed_allow_rules()}
+
+    def delete_stale_rules(
+        self, *, reserved_ports: Collection[int] = (), only_port: int | None = None
+    ) -> None:
+        """Delete every easy_x rule by its ufw rule number, highest number first."""
+        numbers = [
+            number
+            for number, port in self._managed_allow_rules()
+            if port not in reserved_ports and (only_port is None or port == only_port)
+        ]
         for number in sorted(numbers, reverse=True):
             run_checked(self._runner, ["ufw", "--force", "delete", str(number)])
 

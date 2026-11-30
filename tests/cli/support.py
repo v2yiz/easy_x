@@ -168,6 +168,7 @@ class _Runner:
     def __init__(self, calls: _Calls) -> None:
         self._calls = calls
         self.listen_ports: set[int] = {443, 9443, 10086}
+        self.sshd_ports: tuple[int, ...] = (22,)
         self.journalctl_returncode = 0
         self.journalctl_stdout = ""
         self.bootstrap_returncode = 0
@@ -197,7 +198,7 @@ class _Runner:
                 self.bootstrap_returncode, self.bootstrap_stdout, self.bootstrap_stderr
             )
         if args[:2] == ("sshd", "-T"):
-            return CommandResult(0, "port 22\n", "")
+            return CommandResult(0, "".join(f"port {port}\n" for port in self.sshd_ports), "")
         if args[1:] == ("x25519",):
             return CommandResult(0, _REALITY_STDOUT, "")
         return CommandResult(0, "", "")
@@ -246,6 +247,7 @@ class _Systemd:
 class _Firewall:
     def __init__(self, calls: _Calls) -> None:
         self._calls = calls
+        self.allowed: set[int] = set()
         self.fail_delete: BaseException | None = None
 
     def save_preinstall_snapshot(self, snapshot_path: Path) -> None:
@@ -256,6 +258,10 @@ class _Firewall:
 
     def allow_tcp_port(self, port: int, *, from_cidr: str | None = None) -> None:
         self._calls.add(f"firewall.allow:{port}")
+        self.allowed.add(port)
+
+    def managed_allow_ports(self) -> set[int]:
+        return set(self.allowed)
 
     def enable(self) -> None:
         self._calls.add("firewall.enable")
@@ -274,6 +280,8 @@ class _Firewall:
         self, *, reserved_ports: Sequence[int] = (), only_port: int | None = None
     ) -> None:
         self._calls.add(f"firewall.delete:{only_port}")
+        if only_port is not None:
+            self.allowed.discard(only_port)
         if self.fail_delete is not None:
             raise self.fail_delete
 
@@ -290,9 +298,10 @@ class _Skyline:
 
 
 class _HostInit:
-    def __init__(self, calls: _Calls, drop_in: Path) -> None:
+    def __init__(self, calls: _Calls, drop_in: Path, runner: "_Runner") -> None:
         self._calls = calls
         self.drop_in = drop_in
+        self._runner = runner
 
     def ensure_swap(self, **options: object) -> bool:
         self._calls.add("host.swap")
@@ -313,6 +322,7 @@ class _HostInit:
 
     def configure_ssh_port(self, port: int) -> None:
         self._calls.add(f"host.ssh:{port}")
+        self._runner.sshd_ports = (port,)
 
     def assert_ssh_port_changeable(self) -> None:
         self._calls.add("host.ssh_socket_check")
@@ -634,7 +644,9 @@ class _Host:
         self.firewall = _Firewall(self.calls)
         self.skyline = _Skyline(self.calls)
         self.host_init = _HostInit(
-            self.calls, root / 'etc' / 'ssh' / 'sshd_config.d' / '99-easy_x-port.conf'
+            self.calls,
+            root / 'etc' / 'ssh' / 'sshd_config.d' / '99-easy_x-port.conf',
+            self.runner,
         )
         self.cores = _Cores(self.calls)
         self.mangle = _Mangle(self.calls)

@@ -359,3 +359,42 @@ def change_ssh_port(container: ServiceContainer, *, port: int) -> HostInitMarker
         store.save_host_init_marker(updated)
         _verify_initialized(container, updated)
         return updated
+
+
+def stale_ssh_ports(container: ServiceContainer) -> tuple[int, ...]:
+    """Ports sshd still listens on besides the one recorded in the marker."""
+    marker = StateStore(container.fs, container.paths).load_host_init_marker()
+    if marker is None or marker.ssh_port is None:
+        return ()
+    return tuple(port for port in current_ssh_ports(container) if port != marker.ssh_port)
+
+
+def retire_stale_ssh_ports(container: ServiceContainer) -> tuple[int, ...]:
+    """Close the old sshd ports in UFW, but only once the recorded port is proven safe.
+
+    Retiring is one-way for the operator (the old port stops accepting connections), so it
+    refuses unless sshd really listens on the marker port *and* that port already carries an
+    easy_x ALLOW rule; afterwards the rules are re-read to prove the old ports are gone and
+    the new one survived.
+    """
+    paths = container.paths
+    store = StateStore(container.fs, paths)
+    with container.lock.acquire(paths.runtime_write_lock):
+        marker = store.load_host_init_marker()
+        if marker is None or marker.ssh_port is None:
+            return ()
+        listening = current_ssh_ports(container)
+        if marker.ssh_port not in listening:
+            raise ConfigError(f"sshd 未监听标记端口 {marker.ssh_port}，拒绝收旧端口")
+        allowed = container.firewall.managed_allow_ports()
+        if marker.ssh_port not in allowed:
+            raise ConfigError(f"新端口 {marker.ssh_port} 没有 UFW 放行规则，拒绝收旧端口")
+        stale = tuple(port for port in listening if port != marker.ssh_port)
+        for port in stale:
+            container.firewall.delete_stale_rules(only_port=port)
+        remaining = container.firewall.managed_allow_ports()
+        if marker.ssh_port not in remaining or any(port in remaining for port in stale):
+            raise ConfigError(
+                "收旧端口后复查失败：UFW 放行状态与预期不符，请手工核对 ufw status"
+            )
+        return stale

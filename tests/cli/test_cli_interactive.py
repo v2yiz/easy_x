@@ -723,3 +723,99 @@ def test_init_requires_a_terminal(tmp_path: Path) -> None:
     assert code == 2
     assert "只支持交互运行" in json.loads(out)["error"]
     assert host.calls.entries == []
+
+
+# 已初始化主机上安装：不再问加速模式，问答只剩部署字段。
+_MODE_TWO_FIELDS = [
+    "2",
+    "example.com",
+    "direct.example.com",
+    "node.example.com",
+    "direct-edge",
+    "edge",
+    "main",
+    _OWNER_TOKEN,
+    "203.0.113.10",
+]
+
+
+def _seed_pending_reboot_and_stale_port(host: _Host) -> None:
+    """Mark a pending reboot and a base image that still listens on 22."""
+    host.paths.kernel_reboot_marker.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.kernel_reboot_marker.write_text("pending\n", encoding="utf-8")
+    host.runner.sshd_ports = (22, 22222)
+    host.firewall.allowed.update({22, 22222})
+
+
+def test_install_offers_to_retire_the_old_port_and_reboot(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr", ssh_port=22222)
+    _seed_pending_reboot_and_stale_port(host)
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "1", "REBOOT"], secrets=[_CF_TOKEN])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    text = out.getvalue() + "".join(io.written)
+    assert code == 0, err.getvalue() or text
+    assert "sshd 仍监听旧端口 22" in text
+    assert "已收掉旧端口：22" in text
+    assert "firewall.delete:22" in host.calls.entries
+    assert "runner:systemctl reboot" in host.calls.entries
+    # 重启前必须给出新端口与逃生命令。
+    assert "ssh -p 22222" in text
+    assert "sudo ufw allow 22/tcp" in text
+
+
+def test_install_keeps_the_old_port_when_the_operator_declines(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr", ssh_port=22222)
+    _seed_pending_reboot_and_stale_port(host)
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "3"], secrets=[_CF_TOKEN])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert "firewall.delete:22" not in host.calls.entries
+    assert "runner:systemctl reboot" not in host.calls.entries
+
+
+def test_install_cancels_retiring_when_reboot_is_not_typed(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr", ssh_port=22222)
+    _seed_pending_reboot_and_stale_port(host)
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "1", "y"], secrets=[_CF_TOKEN])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    text = out.getvalue() + "".join(io.written)
+    assert code == 0, err.getvalue() or text
+    assert "已取消：没有收掉旧端口" in text
+    assert "firewall.delete:22" not in host.calls.entries
+    assert "runner:systemctl reboot" not in host.calls.entries
