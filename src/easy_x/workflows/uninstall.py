@@ -89,7 +89,10 @@ def run_uninstall(
         certificate_arn = state.aws_acm_certificate_arn
         distribution_deleted = distribution_id is None
         if spec.cdn_provider == "cloudfront" and credentials is None:
-            errors.append("缺少 AWS 凭据，跳过 CloudFront 分发与 ACM 清理")
+            errors.append(
+                "缺少 AWS 凭据，跳过 CloudFront 分发与 ACM 清理；"
+                "设置 EASY_X_AWS_ACCESS_KEY_ID / EASY_X_AWS_SECRET_ACCESS_KEY 后重跑 uninstall"
+            )
         if (
             spec.cdn_provider == "cloudfront"
             and credentials is not None

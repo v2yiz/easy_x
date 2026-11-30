@@ -44,7 +44,7 @@ from easy_x.workflows import cloud_purge, host_init, install, lifecycle, traffic
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.6.2"
+DEFAULT_VERSION = "0.6.3"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -720,11 +720,24 @@ def _cmd_uninstall(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
     _require_confirmation(io, args, "将删除云资源并回滚本机配置，确认继续")
+    aws_key_id = env_credential(io, AWS_KEY_ID_ENV)
+    aws_password = _env_secret(io, AWS_SECRET_ENV)
+    if (aws_key_id is None or aws_password is None) and io.is_tty() and not args.non_interactive:
+        # AWS 凭据不像 Cloudflare Token 那样落盘，交互卸载只能现场问，否则云端清不掉。
+        state = StateStore(container.fs, container.paths).load_state()
+        if get_topology(state.protocol).cdn_provider == "cloudfront":
+            aws_key_id = aws_key_id or prompt_text(
+                io, "AWS Access Key ID（留空跳过 CloudFront 与 ACM 清理）", default=""
+            )
+            if aws_key_id:
+                aws_password = aws_password or prompt_secret(
+                    io, "AWS Secret Access Key（输入不回显）"
+                )
     report = uninstall.run_uninstall(
         container,
         cf_token=_env_secret(io, CF_TOKEN_ENV),
-        aws_access_key_id=env_credential(io, AWS_KEY_ID_ENV),
-        aws_secret_access_key=_env_secret(io, AWS_SECRET_ENV),
+        aws_access_key_id=aws_key_id,
+        aws_secret_access_key=aws_password,
     )
     rollback = report.local_rollback
     exit_code = 6 if report.cloud_errors else (1 if rollback.non_critical_errors else 0)

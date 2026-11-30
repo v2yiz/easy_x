@@ -618,6 +618,73 @@ def test_uninstall_returns_6_when_cloud_cleanup_errors(tmp_path: Path) -> None:
     assert json.loads(out)["cloud_errors"]
 
 
+def test_uninstall_mode_one_asks_for_aws_and_deletes_cloudfront(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    io = _FakeIO(
+        tty=True,
+        env={"EASY_X_CF_TOKEN": _CF_TOKEN},
+        lines=[_AWS_KEY],
+        secrets=[_AWS_SECRET],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["uninstall", "--yes", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue()
+    payload = json.loads(out.getvalue())
+    assert "aws:cloudfront:dist-1" in payload["cloud_deleted"]
+    assert "cloudfront.delete:dist-1" in host.calls.entries
+    assert not host.paths.state_file.exists()
+    assert any("AWS Access Key ID" in label for label in io.written)
+
+
+def test_uninstall_skips_cloudfront_when_the_key_id_is_left_blank(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    io = _FakeIO(tty=True, env={"EASY_X_CF_TOKEN": _CF_TOKEN}, lines=[""])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["uninstall", "--yes", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 6
+    payload = json.loads(out.getvalue())
+    assert any("AWS Access Key ID" in label for label in io.written)
+    assert not any("AWS Secret" in label for label in io.written)
+    assert "cloudfront.delete:dist-1" not in host.calls.entries
+    assert any("EASY_X_AWS_ACCESS_KEY_ID" in entry for entry in payload["cloud_errors"])
+    assert host.paths.state_file.exists()
+
+
+def test_uninstall_mode_two_never_prompts_for_aws_credentials(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    code, prompts = _run_capturing_prompts(
+        ["uninstall", "--yes", "--json"],
+        host=host,
+        tty=True,
+        env={"EASY_X_CF_TOKEN": _CF_TOKEN},
+    )
+    assert code == 0
+    assert not any("AWS" in label for label in prompts)
+
+
 def test_apply_cloud_mode_two_never_prompts_for_aws_credentials(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_mode2_state())
