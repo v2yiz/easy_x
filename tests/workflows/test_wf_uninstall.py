@@ -2,11 +2,6 @@
 
 from pathlib import Path
 
-import pytest
-
-from easy_x.domain.errors import (
-    RollbackError,
-)
 from easy_x.domain.models import (
     SecretStr,
 )
@@ -56,16 +51,38 @@ def test_uninstall_keeps_state_when_cloud_cleanup_fails(tmp_path: Path) -> None:
     assert (host.paths.etc_dir / "cloudflare.token").exists()
 
 
-def test_uninstall_keeps_state_when_a_critical_step_fails(tmp_path: Path) -> None:
+def test_uninstall_still_deletes_the_certificate_when_the_distribution_fails(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.cloudfront.failures.add("distribution")
+    report = uninstall.run_uninstall(
+        host.container,
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+    assert any(entry.startswith("aws:cloudfront:") for entry in report.cloud_errors)
+    assert any(entry.startswith("aws:acm:") for entry in report.cloud_deleted)
+    assert host.paths.state_file.exists()
+
+
+def test_uninstall_keeps_reverting_after_a_rollback_step_fails(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFRONT)
     host.runner.fail_matches.append("iptables -t mangle")
-    with pytest.raises(RollbackError):
-        uninstall.run_uninstall(
-            host.container,
-            aws_access_key_id=_AWS_KEY,
-            aws_secret_access_key=SecretStr(_AWS_SECRET),
-        )
+    report = uninstall.run_uninstall(
+        host.container,
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+    assert [step for step, _ in report.local_rollback.non_critical_errors] == ["mangle"]
+    # mangle 之后的步骤照样跑完：probe-log 单元与 443 规则都被清掉。
+    assert "probe_log" in report.local_rollback.reverted_steps
+    assert "ufw_rules" in report.local_rollback.reverted_steps
+    assert not (host.paths.systemd_dir / "easy_x-probe-log.service").exists()
+    assert 443 not in host.runner.ufw_rules
+    # 有步骤失败就保留状态文件，修好后重跑即可重试。
     assert host.paths.state_file.exists()
     assert host.paths.host_init_marker_file.exists()
 
@@ -152,7 +169,8 @@ def test_uninstall_keeps_removing_units_after_one_removal_fails(tmp_path: Path) 
         "maintenance_timers"
     ]
     assert not probe_unit.exists()
-    assert not host.paths.state_file.exists()
+    # 有步骤失败就保留状态文件：修好后重跑仍能重试剩下的清理。
+    assert host.paths.state_file.exists()
 
 
 def test_uninstall_keeps_the_cdn_traffic_checkpoint(tmp_path: Path) -> None:

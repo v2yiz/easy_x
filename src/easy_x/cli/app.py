@@ -32,7 +32,6 @@ from easy_x.domain.errors import (
     ConfigError,
     EasyXError,
     ExternalCommandError,
-    RollbackError,
     StateError,
     UserInputError,
     VerificationError,
@@ -44,7 +43,7 @@ from easy_x.workflows import cloud_purge, host_init, install, lifecycle, traffic
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.6.3"
+DEFAULT_VERSION = "0.6.4"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -67,7 +66,6 @@ _EXIT_CODES: tuple[tuple[type[EasyXError], int], ...] = (
     (ExternalCommandError, 5),
     (CloudApiError, 6),
     (VerificationError, 7),
-    (RollbackError, 8),
 )
 
 _Handler = Callable[[argparse.Namespace, ServiceContainer, PromptIO, TextIO], int]
@@ -620,26 +618,8 @@ def _cmd_cleanup_partial(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
     _require_confirmation(io, args, "将回滚未完成的安装，确认继续")
-    try:
-        report = uninstall.run_cleanup_partial(container)
-    except RollbackError as exc:
-        progress = StateStore(container.fs, container.paths).load_progress()
-        retained = [] if progress is None else list(progress.retained_cloud_inventory)
-        if args.json:
-            _write_json(
-                out, {"error": str(exc), "retained_cloud_inventory": retained}
-            )
-            return 8
-        _write_lines(
-            out,
-            [
-                *([f"已建云端资源：{item}" for item in retained] or ["已建云端资源：无记录"]),
-                "修复本地问题后重跑 cleanup-partial；如确认放弃续装，可删除 "
-                f"{container.paths.install_progress_file} 后执行 sudo easy_x purge-cloud"
-                "（install-identity.json 保留，同域重装会沿用节点身份）",
-            ],
-        )
-        raise
+    report = uninstall.run_cleanup_partial(container)
+    exit_code = 8 if report.non_critical_errors else 0
     if args.json:
         _write_json(
             out,
@@ -649,18 +629,24 @@ def _cmd_cleanup_partial(
                 "retained_cloud_inventory": list(report.retained_cloud_inventory),
             },
         )
-        return 1 if report.non_critical_errors else 0
+        return exit_code
     _write_lines(
         out,
         [
             *(f"已回滚：{step}" for step in report.reverted_steps),
-            *(f"警告（{step}）：{msg}" for step, msg in report.non_critical_errors),
+            *(f"回滚失败（{step}）：{msg}" for step, msg in report.non_critical_errors),
             *(f"云端残留（需另行清理）：{item}" for item in report.retained_cloud_inventory),
-            "云端资源需另行清理：sudo easy_x purge-cloud"
-            "（缺 AWS 凭据时不会清理 CloudFront/ACM）",
+            *(
+                [
+                    "修复本地问题后重跑 sudo easy_x cleanup-partial；确需放弃续装可用 "
+                    "sudo easy_x purge-cloud 清理云端残留（缺 AWS 凭据时不会清理 CloudFront/ACM）"
+                ]
+                if report.non_critical_errors or report.retained_cloud_inventory
+                else []
+            ),
         ],
     )
-    return 1 if report.non_critical_errors else 0
+    return exit_code
 
 
 def _cmd_probe_log_apply(
@@ -740,7 +726,7 @@ def _cmd_uninstall(
         aws_secret_access_key=aws_password,
     )
     rollback = report.local_rollback
-    exit_code = 6 if report.cloud_errors else (1 if rollback.non_critical_errors else 0)
+    exit_code = 6 if report.cloud_errors else (8 if rollback.non_critical_errors else 0)
     if args.json:
         _write_json(
             out,
@@ -759,8 +745,16 @@ def _cmd_uninstall(
             *(f"云端已删除：{entry}" for entry in report.cloud_deleted),
             *(f"云端错误：{entry}" for entry in report.cloud_errors),
             *(f"已回滚：{step}" for step in rollback.reverted_steps),
-            *(f"警告（{step}）：{msg}" for step, msg in rollback.non_critical_errors),
+            *(f"回滚失败（{step}）：{msg}" for step, msg in rollback.non_critical_errors),
             *(f"保留待重试：{entry}" for entry in rollback.retained_cloud_inventory),
+            *(
+                [
+                    "已保留 state.json 与 cloudflare.token，修复后重跑 "
+                    "sudo easy_x uninstall 即可收敛"
+                ]
+                if exit_code
+                else []
+            ),
         ],
     )
     return exit_code

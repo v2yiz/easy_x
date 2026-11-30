@@ -152,7 +152,8 @@ def test_aws_delete_acm_certificate_redacts_credentials_from_failures() -> None:
 
 
 def test_aws_delete_acm_certificate_succeeds() -> None:
-    runner = _ScriptedRunner([_aws_result({})])
+    # delete-certificate 成功时没有任何输出。
+    runner = _ScriptedRunner([CommandResult(0, "", "")])
     AwsCloudFrontAdapter(runner, _FakeClock()).delete_acm_certificate(
         _ACCESS_KEY, _SECRET_KEY, _ACM_ARN
     )
@@ -341,7 +342,7 @@ def test_aws_delete_acm_certificate_retries_while_the_distribution_releases_it()
         [
             CommandResult(1, "", "An error occurred (ResourceInUseException)"),
             CommandResult(1, "", "An error occurred (ResourceInUseException)"),
-            _aws_result({}),
+            CommandResult(0, "", ""),
         ]
     )
     AwsCloudFrontAdapter(runner, clock).delete_acm_certificate(

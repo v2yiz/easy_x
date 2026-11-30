@@ -14,7 +14,7 @@
 已由 `bootstrap.sh` 安装的主机可直接用内置命令更新（等价于在安装目录里跑一遍 `bootstrap.sh`）：
 ```bash
 sudo easy_x upgrade              # 默认跟随 main
-sudo easy_x upgrade --ref v0.6.3 # 锁到发版 tag（每个发版都有 tag）
+sudo easy_x upgrade --ref v0.6.4 # 锁到发版 tag（每个发版都有 tag）
 ```
 `upgrade` 只原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，**不改** `/etc/easy_x/state.json`、证书与云端资源；完成后按需执行 `sudo easy_x apply`（仅本机重建）或 `sudo easy_x apply-cloud`（同步云端）。当前进程仍是旧代码，后续 `easy_x` 命令才走新版本。源码目录缺失 `bootstrap.sh`（例如不是经它安装）时会直接报错退出，请改用下面的 curl 入口。
 
@@ -56,7 +56,7 @@ sudo easy_x apply-cloud
 
 ## 2. 常用管理命令速查表
 
-所有命令均支持 `--json` 输出结构化结果：成功时输出该命令的结果字段；`EasyXError` 类失败（校验、状态、本地配置、外部命令、云端与验收错误，以及缺少 root 权限的退出码 `3`）向 stdout 输出 `{"error": <原因>}`、stderr 不再写文本、退出码语义不变。Ctrl-C 中断（`130`）与未预期内部错误（`1`）仍只向 stderr 写文本（内部错误只报类型名，不带细节）；argparse 用法错误退出 `2` 且只写 stderr 文本——注意用户输入校验错误同样退出 `2`，但走上面的结构化输出。`cleanup-partial --json` 在回滚本身失败时不再向 stdout 写纯文本，而是输出 `{"error": <原因>, "retained_cloud_inventory": [<已建云资源>]}` 并以退出码 `8` 结束；成功时输出 `reverted_steps`、`non_critical_errors` 与 `retained_cloud_inventory`：
+所有命令均支持 `--json` 输出结构化结果：成功时输出该命令的结果字段；`EasyXError` 类失败（校验、状态、本地配置、外部命令、云端与验收错误，以及缺少 root 权限的退出码 `3`）向 stdout 输出 `{"error": <原因>}`、stderr 不再写文本、退出码语义不变。Ctrl-C 中断（`130`）与未预期内部错误（`1`）仍只向 stderr 写文本（内部错误只报类型名，不带细节）；argparse 用法错误退出 `2` 且只写 stderr 文本——注意用户输入校验错误同样退出 `2`，但走上面的结构化输出。`cleanup-partial --json` 无论成败都输出同一形状（`reverted_steps`、`non_critical_errors`、`retained_cloud_inventory`），未清理的步骤写在 `non_critical_errors` 里并以退出码 `8` 结束，全部干净时退出码为 `0`：
 
 | 命令 | 功能说明 |
 | :--- | :--- |
@@ -174,9 +174,10 @@ sudo easy_x uninstall
 - **AWS 凭据现场提供**：Cloudflare Token 已落盘（`/etc/easy_x/cloudflare.token`），AWS 凭据不落盘，因此模式 1 卸载时先读 `EASY_X_AWS_ACCESS_KEY_ID` / `EASY_X_AWS_SECRET_ACCESS_KEY`，缺失则在确认后交互提示输入（Access Key ID 留空即放弃 CloudFront/ACM 清理）；`--non-interactive` 或非终端运行不会提问，这两类资源记为未清理并保留 `state.json`。
 - **主机初始化不卸载**：Swap/fstab、`99-easy_x.conf` 与 IPv6/TCP 设置、Skyline/Zabbly 内核与 qdisc、SSH drop-in 与全部 SSH UFW 规则、Fail2ban jail 与服务、UFW enabled 状态与装前快照、全部 apt 包、`/var/lib/easy_x/host-init.json` 都会保留；卸载后可直接 `sudo easy_x install` 重新部署，无需（也不允许）重做初始化。模式 1 的 `/var/lib/easy_x/cdn-traffic.json`（当月计量检查点）同样保留，同月重装会沿用已累计用量而不是从 0 重新计数。
 - `/var/www/easy_x/camouflage` 中用户自行放置的非受管文件会被保留。
-- **本机告警不阻塞卸载**：非关键步骤失败只作为告警输出（带步骤名），卸载仍会完成并删除 `state.json` / `cloudflare.token`；云资源删除具有幂等语义（已不存在的分发/证书/规则视为已删），所以云端失败时会保留状态文件，修复凭据或网络后重跑 `sudo easy_x uninstall` 即可收敛。
-- **告警处置**：`443` 规则删除、mangle、probe-log 属关键步骤，失败以退出码 `8` 中止并保留状态文件，修复后重跑即可；Xray/Caddy 单元、伪装站、证书 lineage、定时器属非关键告警，按告警中的步骤名手工复核。
-- 只有当云端清理无报错时才移除 `state.json`；若部分云资源删除失败，会保留状态与错误清单以便修复凭据或网络后重新运行 `sudo easy_x uninstall`（若节点已销毁或确需放弃状态文件使用无状态 `purge-cloud`，须先备份并移除 `/etc/easy_x/state.json`）。
+- **本机回滚不中断**：逆序逐条执行，某一步失败只记一条「回滚失败（步骤名）」并继续后面的步骤；云资源删除具有幂等语义（已不存在的分发/证书/规则视为已删）。
+- **云端各步互不牵连**：DNS 记录、Transform Rule、CloudFront 分发、ACM 证书各自尝试、各自记错，前一步失败不会跳过后面几步——分发删除失败也照样尝试删除证书（真正仍被占用时 AWS 会以 `ResourceInUseException` 拒绝，同样记为可重试错误），避免把残留留到下一轮才发现。
+- **失败处置**：只要有回滚步骤失败就以退出码 `8` 结束，并按步骤名列出未清理项（`443` 规则、mangle、probe-log、Xray/Caddy 单元、伪装站、证书 lineage、定时器一视同仁，都已尝试过）；重跑 `sudo easy_x uninstall` 对已清理的单元/链/规则是幂等的，不会因重复执行报假错。
+- 只有云端清理与本机回滚都无报错时才移除 `state.json` / `cloudflare.token`；任一步失败都会保留状态与错误清单，修复凭据、网络或本机问题后重跑 `sudo easy_x uninstall` 即可（若节点已销毁或确需放弃状态文件使用无状态 `purge-cloud`，须先备份并移除 `/etc/easy_x/state.json`）。
 
 ### 7.2 独立云端清理（`purge-cloud`）
 若 VPS 已销毁或状态文件丢失，可使用无状态清理命令清除指定 Zone 或域名下归属 `easy_x` 的云资源（通过 `EASY_X_CF_TOKEN` 与可选 `EASY_X_AWS_*` 传入凭据）：

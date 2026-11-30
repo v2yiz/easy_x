@@ -87,7 +87,6 @@ def run_uninstall(
         )
         distribution_id = state.aws_cloudfront_distribution_id
         certificate_arn = state.aws_acm_certificate_arn
-        distribution_deleted = distribution_id is None
         if spec.cdn_provider == "cloudfront" and credentials is None:
             errors.append(
                 "缺少 AWS 凭据，跳过 CloudFront 分发与 ACM 清理；"
@@ -103,16 +102,15 @@ def run_uninstall(
                     credentials[0], credentials[1], distribution_id
                 )
                 deleted.append(f"aws:cloudfront:{distribution_id}")
-                distribution_deleted = True
             except CloudApiError as exc:
-                # The certificate is still in use by the surviving distribution.
                 errors.append(f"aws:cloudfront:{distribution_id} 删除失败：{exc}")
         if (
             spec.cdn_provider == "cloudfront"
             and credentials is not None
             and certificate_arn is not None
-            and distribution_deleted
         ):
+            # 分发删失败也照样试证书：真的仍被占用时 AWS 会以 ResourceInUseException 拒绝，
+            # 那是可重试的报错；反过来跳过证书就把残留留到下一轮，反而更难收拾。
             try:
                 container.cloudfront.delete_acm_certificate(
                     credentials[0], credentials[1], certificate_arn
@@ -128,9 +126,8 @@ def run_uninstall(
             retained_cloud_inventory=(),
         )
         rollback = InstallJournal(store, container).rollback_local(progress)
-        if not errors:
-            # Local rollback warnings are reported by ``rollback``; only a cloud failure
-            # keeps the state file, which is what makes a retry possible.
+        if not errors and not rollback.non_critical_errors:
+            # 云端与本机回滚都干净才删状态：任一步失败都会保留 state.json，重跑即可重试。
             store.remove_state()
             store.remove_cf_token()
         return UninstallReport(

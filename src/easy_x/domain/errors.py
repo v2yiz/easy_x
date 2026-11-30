@@ -31,7 +31,3 @@ class CloudApiError(EasyXError):
 
 class VerificationError(EasyXError):
     """Post-change verification did not confirm the expected end state."""
-
-
-class RollbackError(EasyXError):
-    """Compensating rollback itself failed and needs operator attention."""

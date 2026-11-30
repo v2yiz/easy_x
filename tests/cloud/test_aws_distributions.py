@@ -349,7 +349,8 @@ def test_aws_delete_distribution_disables_waits_and_deletes() -> None:
             ),
             _aws_result({"Distribution": {"Status": "InProgress"}, "ETag": "E2"}),
             _aws_result({"Distribution": {"Status": "Deployed"}, "ETag": "E2"}),
-            _aws_result({}),
+            # delete-distribution 成功时没有任何输出（AWS CLI 的 Output 就是 None）。
+            CommandResult(0, "", ""),
         ]
     )
     AwsCloudFrontAdapter(runner, clock).delete_distribution(
@@ -407,7 +408,7 @@ def test_aws_delete_distribution_waits_when_already_disabled() -> None:
             _aws_result({"DistributionConfig": {"Enabled": False}, "ETag": "E1"}),
             _aws_result({"Distribution": {"Status": "InProgress"}, "ETag": "E1"}),
             _aws_result({"Distribution": {"Status": "Deployed"}, "ETag": "E1"}),
-            _aws_result({}),
+            CommandResult(0, "", ""),
         ]
     )
     AwsCloudFrontAdapter(runner, clock).delete_distribution(

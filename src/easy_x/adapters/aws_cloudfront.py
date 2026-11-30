@@ -296,6 +296,9 @@ class AwsCloudFrontAdapter:
                     _aws_label(args), f"exit {result.returncode}: {result.stderr}", secrets
                 )
             )
+        if not result.stdout.strip():
+            # delete-distribution / delete-certificate 成功时没有任何输出。
+            return {}
         try:
             return json.loads(result.stdout)
         except json.JSONDecodeError:

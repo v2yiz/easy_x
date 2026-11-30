@@ -172,13 +172,13 @@ def test_verification_error_maps_to_exit_code_seven(tmp_path: Path) -> None:
     assert "验收" in err
 
 
-def test_rollback_error_maps_to_exit_code_eight(tmp_path: Path) -> None:
+def test_a_failed_rollback_step_maps_to_exit_code_eight(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_progress(_progress(("ufw_rules",)))
     host.firewall.fail_delete = ExternalCommandError("ufw 不可用")
-    code, _, err = _run(["cleanup-partial", "--yes"], host=host)
+    code, out, _ = _run(["cleanup-partial", "--yes"], host=host)
     assert code == 8
-    assert "ufw" in err
+    assert "ufw" in out
 
 
 def test_unexpected_error_maps_to_exit_code_one_without_leaking_details(

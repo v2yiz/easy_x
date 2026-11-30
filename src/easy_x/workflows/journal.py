@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from easy_x.domain.constants import INSTALL_PROGRESS_SCHEMA_VERSION, PORT_PUBLIC_HTTPS
-from easy_x.domain.errors import EasyXError, RollbackError, StateError, ValidationError
+from easy_x.domain.errors import EasyXError, StateError, ValidationError
 from easy_x.domain.models import InstallProgress
 from easy_x.domain.topology import ProtocolId
 from easy_x.workflows._common import read_camouflage_manifest
@@ -29,7 +29,6 @@ APPLICATION_STEP_ORDER: tuple[str, ...] = (
     "core_services",
     "maintenance_timers",
 )
-CRITICAL_ROLLBACK_STEPS: frozenset[str] = frozenset({"ufw_rules", "mangle", "probe_log"})
 
 
 @dataclass(frozen=True)
@@ -95,7 +94,12 @@ class InstallJournal:
         return updated
 
     def rollback_local(self, progress: InstallProgress) -> RollbackReport:
-        """Revert the registered application steps in reverse order, keeping the host."""
+        """Revert the registered application steps in reverse order, keeping the host.
+
+        Every registered step is attempted: one failure is reported in
+        ``non_critical_errors`` and the remaining steps still run, so a single broken
+        piece never strands the rest of the teardown.
+        """
         registered = set(progress.completed_local_steps)
         reverted: list[str] = []
         errors: list[tuple[str, str]] = []
@@ -105,16 +109,13 @@ class InstallJournal:
             try:
                 warnings = _STEP_HANDLERS[step](self._container, progress.protocol)
             except (EasyXError, OSError) as exc:
-                if step in CRITICAL_ROLLBACK_STEPS:
-                    raise RollbackError(f"本地补偿步骤 {step} 失败：{exc}") from exc
                 errors.append((step, str(exc)))
                 continue
             if warnings:
                 errors.extend(warnings)
             reverted.append(step)
-        # Warnings never block teardown; only a critical step (which raises above) aborts
-        # the rollback and leaves the progress/identity files for a retry. Identity goes
-        # first: cleanup-partial 需要 progress 才能干活，反过来会死锁。
+        # 失败只记不改流程：调用方拿得到全部报告，状态文件由调用方决定保留还是删除。
+        # Identity goes first: cleanup-partial 需要 progress 才能干活，反过来会死锁。
         self._store.remove_identity()
         self._store.remove_progress()
         return RollbackReport(

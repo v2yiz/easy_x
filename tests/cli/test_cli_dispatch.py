@@ -685,6 +685,19 @@ def test_uninstall_mode_two_never_prompts_for_aws_credentials(tmp_path: Path) ->
     assert not any("AWS" in label for label in prompts)
 
 
+def test_uninstall_returns_8_and_keeps_state_when_a_rollback_step_fails(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    host.firewall.fail_delete = ExternalCommandError("ufw 不可用")
+    code, out, err = _run(
+        ["uninstall", "--yes"], host=host, env={"EASY_X_CF_TOKEN": _CF_TOKEN}
+    )
+    assert code == 8, err
+    assert "回滚失败（ufw_rules）：ufw 不可用" in out
+    assert "已保留 state.json" in out
+    assert host.paths.state_file.exists()
+
+
 def test_apply_cloud_mode_two_never_prompts_for_aws_credentials(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_mode2_state())
@@ -720,7 +733,9 @@ def test_apply_cloud_mode_one_prompts_for_aws_and_converges(tmp_path: Path) -> N
     assert any("AWS Secret Access Key" in label for label in io.written)
 
 
-def test_cleanup_partial_rollback_error_prints_the_cloud_inventory(tmp_path: Path) -> None:
+def test_cleanup_partial_reports_failed_steps_and_keeps_the_cloud_inventory(
+    tmp_path: Path,
+) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_progress(
         InstallProgress(
@@ -733,10 +748,10 @@ def test_cleanup_partial_rollback_error_prints_the_cloud_inventory(tmp_path: Pat
     )
     host.firewall.fail_delete = ExternalCommandError("ufw 不可用")
     code, out, err = _run(["cleanup-partial", "--yes"], host=host)
-    assert code == 8
-    assert "已建云端资源：aws:cloudfront:E1" in out
-    assert "purge-cloud" in out
-    assert "ufw" in err
+    assert code == 8, err
+    assert "回滚失败（ufw_rules）：ufw 不可用" in out
+    assert "云端残留（需另行清理）：aws:cloudfront:E1" in out
+    assert "sudo easy_x purge-cloud" in out
 
 
 def test_cleanup_partial_reports_retained_cloud_inventory(tmp_path: Path) -> None:
@@ -765,7 +780,7 @@ def test_probe_log_apply_restores_the_rule(tmp_path: Path) -> None:
     assert "probe_log.ensure_rule" in host.calls.entries
 
 
-def test_cleanup_partial_json_reports_a_structured_rollback_error(tmp_path: Path) -> None:
+def test_cleanup_partial_json_reports_failed_steps(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_progress(
         InstallProgress(
@@ -780,10 +795,10 @@ def test_cleanup_partial_json_reports_a_structured_rollback_error(tmp_path: Path
 
     code, out, err = _run(["cleanup-partial", "--yes", "--json"], host=host)
 
-    assert code == 8
+    assert code == 8, err
     payload = json.loads(out)
     assert payload["retained_cloud_inventory"] == ["aws:cloudfront:E1"]
-    assert "ufw 不可用" in payload["error"]
+    assert payload["non_critical_errors"] == [["ufw_rules", "ufw 不可用"]]
 
 
 def test_edit_sub_rejects_an_invalid_document_without_touching_state(tmp_path: Path) -> None:
