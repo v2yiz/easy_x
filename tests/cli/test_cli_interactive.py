@@ -835,7 +835,7 @@ def test_install_offers_to_retire_the_old_port_and_reboot(tmp_path: Path) -> Non
     assert "runner:systemctl reboot" in host.calls.entries
     # 重启前必须给出新端口与逃生命令。
     assert "ssh -p 22222" in text
-    assert "sudo ufw delete deny 22/tcp" in text
+    assert "sudo ufw allow 22/tcp comment easy_x-managed" in text
 
 
 def test_install_keeps_the_old_port_when_the_operator_declines(tmp_path: Path) -> None:

@@ -269,7 +269,13 @@ class _Firewall:
 
     def deny_tcp_port(self, port: int) -> None:
         self._calls.add(f"firewall.deny:{port}")
+        # 真实 ufw 会把该端口的放行规则就地换成拒绝。
+        self.allowed.discard(port)
         self.denied.add(port)
+
+    def open_ports(self) -> set[int]:
+        """Every port that any rule still keeps open."""
+        return set(self.allowed)
 
     def enable(self) -> None:
         self._calls.add("firewall.enable")

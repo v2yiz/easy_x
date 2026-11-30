@@ -135,6 +135,8 @@ class _Runner:
         self.ufw_active = False
         self.ufw_rules: list[int] = []
         self.ufw_denies: list[int] = []
+        # 第三方规则（带源地址限制）无法被 `ufw deny <port>/tcp` 就地替掉。
+        self.ufw_third_party_allows: set[int] = set()
         # What ``sysctl -n`` reports, kept apart from the drop-in file on disk so a value
         # that never reached the running kernel shows up as drift instead of a copy.
         self.sysctl_runtime: dict[str, str] = {
@@ -214,7 +216,7 @@ class _Runner:
             state = "active" if self.ufw_active else "inactive"
             return CommandResult(0, f"Status: {state}\n", "")
         if args[:3] == ("ufw", "status", "numbered"):
-            # DENY 规则插在第 1 条，按顺序渲染以便按编号删除。
+            # DENY 排在最前（UFW 按顺序匹配）；旧端口被就地替换后不再出现在 ALLOW 里。
             listing = "".join(
                 f"[{index}] {port}/tcp DENY IN Anywhere  # easy_x-managed\n"
                 for index, port in enumerate(self.ufw_denies, start=1)
@@ -222,6 +224,12 @@ class _Runner:
                 f"[{index}] {port}/tcp ALLOW IN Anywhere  # easy_x-managed\n"
                 for index, port in enumerate(
                     self.ufw_rules, start=len(self.ufw_denies) + 1
+                )
+            ) + "".join(
+                f"[{index}] {port}/tcp ALLOW IN 10.0.0.0/8\n"
+                for index, port in enumerate(
+                    sorted(self.ufw_third_party_allows),
+                    start=len(self.ufw_denies) + len(self.ufw_rules) + 1,
                 )
             )
             return CommandResult(0, listing, "")
@@ -232,9 +240,21 @@ class _Runner:
             port = int(args[2].split("/")[0])
             if port not in self.ufw_rules:
                 self.ufw_rules.append(port)
+            self.ufw_denies = [denied for denied in self.ufw_denies if denied != port]
             return CommandResult(0, "", "")
+        if args[0] == "ufw" and args[1:2] == ("deny",):
+            port = int(args[2].split("/")[0])
+            # 真实 ufw：与某条规则只差动作时就地替换，替换不到时追加。
+            if port in self.ufw_rules:
+                self.ufw_rules.remove(port)
+            if port not in self.ufw_denies:
+                self.ufw_denies.append(port)
+            return CommandResult(0, "Rule updated\n", "")
         if args[1:4] == ("insert", "1", "deny"):
             port = int(args[4].split("/")[0])
+            if port in self.ufw_rules or port in self.ufw_third_party_allows:
+                # 真实 ufw 的拒绝插入：“Skipping inserting existing rule”，退出码仍是 0。
+                return CommandResult(0, "Skipping inserting existing rule\n", "")
             if port not in self.ufw_denies:
                 self.ufw_denies.insert(0, port)
             return CommandResult(0, "", "")

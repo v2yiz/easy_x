@@ -48,7 +48,7 @@ from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.8.6"
+DEFAULT_VERSION = "0.8.7"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -260,7 +260,7 @@ def _offer_reboot(container: ServiceContainer, io: PromptIO, *, required: bool) 
     if stale:
         io.write(
             f"即将重启：请用 ssh -p {new_port} 连接；若连不上，用云控制台 VNC 执行 "
-            f"sudo ufw delete deny {stale[0]}/tcp && sudo systemctl restart ssh 回到旧端口。\n"
+            f"sudo ufw allow {stale[0]}/tcp comment easy_x-managed 恢复旧端口放行。\n"
         )
     else:
         io.write("即将重启：重启后执行 sudo easy_x status 复核部署状态。\n")

@@ -380,10 +380,11 @@ def stale_ssh_ports(container: ServiceContainer) -> tuple[int, ...]:
 def retire_stale_ssh_ports(container: ServiceContainer) -> tuple[int, ...]:
     """Close the old sshd ports in UFW, but only once the recorded port is proven safe.
 
-    The old port keeps its ALLOW rule and gets an easy_x DENY inserted at rule #1 instead,
-    so undoing it is just deleting that DENY. It refuses unless sshd really listens on the
-    marker port *and* that port already carries an easy_x ALLOW rule; afterwards the rules
-    are re-read to prove every old port is denied and the new one is not.
+    Each old port's ALLOW rule is turned into an easy_x DENY (ufw replaces a rule that
+    differs only in its action) and a DENY is appended when nothing matches. It refuses
+    unless sshd really listens on the marker port *and* that port already carries an
+    easy_x ALLOW rule; afterwards the rules are re-read to prove every old port is no
+    longer allowed and the new one was not blocked.
     """
     paths = container.paths
     store = StateStore(container.fs, paths)
@@ -398,13 +399,19 @@ def retire_stale_ssh_ports(container: ServiceContainer) -> tuple[int, ...]:
         if marker.ssh_port not in allowed:
             raise ConfigError(f"新端口 {marker.ssh_port} 没有 UFW 放行规则，拒绝收旧端口")
         stale = tuple(port for port in listening if port != marker.ssh_port)
-        denied = container.firewall.managed_deny_ports()
         for port in stale:
-            if port not in denied:
-                container.firewall.deny_tcp_port(port)
-        remaining = container.firewall.managed_deny_ports()
-        if any(port not in remaining for port in stale) or marker.ssh_port in remaining:
+            container.firewall.deny_tcp_port(port)
+        still_open = container.firewall.open_ports()
+        denied = container.firewall.managed_deny_ports()
+        blocked = tuple(port for port in stale if port in still_open or port not in denied)
+        if blocked:
             raise ConfigError(
-                "收旧端口后复查失败：UFW 封禁状态与预期不符，请手工核对 ufw status"
+                f"收旧端口后复查失败：旧端口 {'、'.join(str(port) for port in blocked)} "
+                "仍有放行规则或缺少受管 deny，请用 sudo ufw status numbered 核对"
+            )
+        if marker.ssh_port in denied:
+            raise ConfigError(
+                f"收旧端口后复查失败：新端口 {marker.ssh_port} 带上了受管 deny，"
+                "请用 sudo ufw status numbered 核对"
             )
         return stale

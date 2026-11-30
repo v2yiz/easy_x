@@ -276,9 +276,26 @@ def test_retire_stale_ssh_ports_closes_the_old_port_in_ufw(tmp_path: Path) -> No
     retired = host_init.retire_stale_ssh_ports(host.container)
 
     assert retired == (22,)
-    # 旧端口的 ALLOW 保留，改为在第 1 条插 DENY，便于无损回滚。
-    assert host.runner.ufw_rules == [22, 22222]
+    # 旧端口的放行规则被就地换成受管 DENY：`ufw insert 1 deny` 会被 UFW 静默拒绝。
+    assert host.runner.ufw_rules == [22222]
     assert host.runner.ufw_denies == [22]
+    assert ("ufw", "deny", "22/tcp", "comment", "easy_x-managed") in host.runner.calls
+
+
+def test_retire_stale_ssh_ports_refuses_while_a_foreign_allow_keeps_it_open(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _init(host, tcp_acceleration="bbr")
+    host_init.change_ssh_port(host.container, port=22222)
+    # 带源地址限制的第三方放行规则：`ufw deny 22/tcp` 替换不掉它，端口仍然敞着。
+    host.runner.ufw_third_party_allows.add(22)
+
+    with pytest.raises(ConfigError) as excinfo:
+        host_init.retire_stale_ssh_ports(host.container)
+
+    assert "收旧端口后复查失败" in str(excinfo.value)
+    assert "22" in str(excinfo.value)
 
 
 def test_retire_stale_ssh_ports_needs_the_new_port_still_allowed(tmp_path: Path) -> None:

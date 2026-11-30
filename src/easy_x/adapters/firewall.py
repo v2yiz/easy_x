@@ -55,15 +55,16 @@ class UfwFirewallManager:
         payload = json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode("utf-8")
         self._fs.write_atomic(snapshot_path, payload, mode=0o600)
 
-    def _managed_rule_ports(self, action: str) -> list[tuple[int, int]]:
-        """The easy_x-managed ``action`` IN rules as ``(ufw rule number, port)`` pairs."""
+    def _rule_entries(self) -> list[tuple[int, int, str, str]]:
+        """Every numbered IPv4 rule as ``(ufw rule number, port, action, comment)``."""
         status = run_checked(self._runner, ["ufw", "status", "numbered"])
-        rules: list[tuple[int, int]] = []
+        entries: list[tuple[int, int, str, str]] = []
         for line in status.stdout.splitlines():
-            numbered = _NUMBERED_PREFIX_RE.match(line.strip())
+            stripped = line.strip()
+            numbered = _NUMBERED_PREFIX_RE.match(stripped)
             if numbered is None:
                 continue
-            tokens = line.strip()[numbered.end() :].split()
+            tokens = stripped[numbered.end() :].split()
             action_index = next(
                 (index for index, token in enumerate(tokens) if token in _ACTIONS), None
             )
@@ -74,34 +75,54 @@ class UfwFirewallManager:
             if "(v6)" in target or "(v6)" in remaining:
                 continue
             raw_port = target.rsplit("/", 1)[0]
-            marker = list(remaining).index("#") if "#" in remaining else None
+            marker = remaining.index("#") if "#" in remaining else None
             comment = "" if marker is None else " ".join(remaining[marker + 1 :]).strip()
-            port = int(raw_port) if raw_port.isdigit() else None
             if (
-                comment != self._rule_comment
-                or tokens[action_index] != action
-                or tokens[action_index + 1] != "IN"
-                or port is None
-                or not 1 <= port <= 65535
+                tokens[action_index + 1] != "IN"
+                or not raw_port.isdigit()
+                or not 1 <= int(raw_port) <= 65535
             ):
                 continue
-            rules.append((int(numbered.group(1)), port))
-        return rules
+            entries.append(
+                (int(numbered.group(1)), int(raw_port), tokens[action_index], comment)
+            )
+        return entries
 
     def managed_allow_ports(self) -> set[int]:
         """Every TCP port that carries an easy_x-managed ALLOW IN rule."""
-        return {port for _, port in self._managed_rule_ports("ALLOW")}
+        return {
+            port
+            for _, port, action, comment in self._rule_entries()
+            if action == "ALLOW" and comment == self._rule_comment
+        }
 
     def managed_deny_ports(self) -> set[int]:
         """Every TCP port that carries an easy_x-managed DENY IN rule."""
-        return {port for _, port in self._managed_rule_ports("DENY")}
+        return {
+            port
+            for _, port, action, comment in self._rule_entries()
+            if action == "DENY" and comment == self._rule_comment
+        }
+
+    def open_ports(self) -> set[int]:
+        """Every TCP port that any IN rule still keeps open (``LIMIT`` allows too)."""
+        return {
+            port
+            for _, port, action, _ in self._rule_entries()
+            if action in {"ALLOW", "LIMIT"}
+        }
 
     def deny_tcp_port(self, port: int) -> None:
-        """Block one port ahead of every other rule; the old ALLOW stays for rollback."""
+        """Close one port; ufw replaces a matching rule that differs only in its action.
+
+        ``ufw insert`` cannot do this: when a rule already matches except for its action
+        (exactly the old port's ALLOW), ufw prints "Skipping inserting existing rule" and
+        exits 0 without writing anything, silently leaving the port open.
+        """
         validate_port(port)
         run_checked(
             self._runner,
-            ["ufw", "insert", "1", "deny", f"{port}/tcp", "comment", self._rule_comment],
+            ["ufw", "deny", f"{port}/tcp", "comment", self._rule_comment],
         )
 
     def delete_stale_rules(
@@ -110,8 +131,11 @@ class UfwFirewallManager:
         """Delete every easy_x rule by its ufw rule number, highest number first."""
         numbers = [
             number
-            for number, port in self._managed_rule_ports("ALLOW")
-            if port not in reserved_ports and (only_port is None or port == only_port)
+            for number, port, action, comment in self._rule_entries()
+            if action == "ALLOW"
+            and comment == self._rule_comment
+            and port not in reserved_ports
+            and (only_port is None or port == only_port)
         ]
         for number in sorted(numbers, reverse=True):
             run_checked(self._runner, ["ufw", "--force", "delete", str(number)])
