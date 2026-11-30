@@ -61,6 +61,7 @@
   - 默认回退 → 通用 Base64 节点列表；
   - `&node=all` → 合并 `SubscriptionConfig.nodes` 中的外部聚合节点。
 - **固定 6 份产物**：`base64.txt` / `base64-all.txt` / `mihomo.yaml` / `mihomo-all.yaml` / `mihomo-ios.yaml` / `mihomo-ios-all.yaml`。
+- **订阅名称**：Mihomo 响应的 `Content-Disposition` 下载名直接用 `sub_download_name`，**不带 `.yaml` 后缀**，客户端因此把该名字直接显示为订阅名；默认 `EASY-X`，安装交互或 `--sub-download-name` 可改（仅字母/数字/`._-`，1-64 位）。磁盘上的产物文件名不受影响（仍是上述 6 个固定名）。
 
 ---
 

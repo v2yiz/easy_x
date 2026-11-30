@@ -4,6 +4,8 @@
 
 > **订阅固定输出 6 份产物**：`base64.txt` / `base64-all.txt` / `mihomo.yaml` / `mihomo-all.yaml` / `mihomo-ios.yaml` / `mihomo-ios-all.yaml`。客户端可选 Mihomo 系列（YAML）或导入 Base64 节点列表的通用客户端。
 
+> 客户端里显示的订阅名取自响应头的下载名，**不带 `.yaml` 后缀**，默认 `EASY-X`；需要改名时在 `easy_x install` 的「订阅名称」项或 `--sub-download-name` 指定（仅字母/数字/`._-`）。
+
 > 订阅链接与内部 UUID 属于敏感凭据，请勿泄露或公开分享。
 
 ---

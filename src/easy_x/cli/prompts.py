@@ -234,7 +234,12 @@ _PROMPTED_FIELDS: tuple[tuple[str, str, str, str | None], ...] = (
     ),
     ("direct_node_name", "直连节点名称（客户端显示名，如 reality）", "reality", "reality"),
     ("cf_node_prefix", "CDN 节点名称（客户端显示名，如 cdn）", "always", "cdn"),
-    ("sub_download_name", "订阅下载文件名（仅字母/数字/._-，如 easy_x）", "always", "easy_x"),
+    (
+        "sub_download_name",
+        "订阅名称（客户端显示的订阅名，不带后缀，仅字母/数字/._-，如 EASY-X）",
+        "always",
+        "EASY-X",
+    ),
 )
 
 
@@ -403,7 +408,7 @@ def collect_install_answers(
         ),
         "sub_download_name": lambda v: _zh_validate(
             lambda: validate_sub_download_name(v),
-            "订阅下载文件名格式无效（仅支持 1-64 位字母、数字、._-）",
+            "订阅名称格式无效（仅支持 1-64 位字母、数字、._-）",
         ),
         "ipv4": lambda v: _zh_validate(
             lambda: validate_ipv4(v),

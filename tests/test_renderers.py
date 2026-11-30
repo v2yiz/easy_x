@@ -371,6 +371,10 @@ def test_caddyfile_full_matrix(
     assert "not method GET HEAD" in content
     assert "respond @easy_x_sub_bad_method 405" in content
     assert "!({query.token} in [" in content
+    if subscription_ok:
+        # 客户端显示的订阅名取自下载名，不带 .yaml 后缀；产物文件名不受影响
+        assert f'attachment; filename={state.sub_download_name}"' in content
+        assert f"filename={state.sub_download_name}.yaml" not in content
     assert "@easy_x_vless path /edge /edge/*" in content
     upstream = (
         "h2c://127.0.0.1:10086" if spec.cdn_transport == "xhttp" else "127.0.0.1:10086"

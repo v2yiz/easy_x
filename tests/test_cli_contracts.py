@@ -1187,7 +1187,7 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
     assert rendered.index("直连域名") < rendered.index("CDN 节点域名")
     assert rendered.index("CDN 节点域名") < rendered.index("直连节点名称")
     assert rendered.index("直连节点名称") < rendered.index("CDN 节点名称")
-    assert rendered.index("订阅下载文件名") < rendered.index("订阅访问密码")
+    assert rendered.index("订阅名称") < rendered.index("订阅访问密码")
     assert rendered.index("订阅访问密码") < rendered.index("VPS 公网 IPv4")
     assert rendered.index("VPS 公网 IPv4") < rendered.index("Cloudflare API Token")
     assert json.loads(out.getvalue())["protocol"] == "reality-cloudflare"
@@ -1273,7 +1273,7 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
     assert state.protocol is ProtocolId.REALITY_CLOUDFRONT
     assert state.vps_public_ipv4 == "203.0.113.10"
     assert state.cf_node_prefix == "cdn"
-    assert state.sub_download_name == "easy_x"
+    assert state.sub_download_name == "EASY-X"
     assert state.direct_node_name == "reality"
     assert state.cf_node_domain == "sub.example.com"
     assert state.cf_origin_domain == "direct.example.com"
@@ -1380,7 +1380,7 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
             "",  # default subscription_domain ("sub.example.com")
             "",  # default direct_node_name ("reality")
             "",  # default cf_node_prefix ("cdn")
-            "",  # default sub_download_name ("easy_x")
+            "",  # default sub_download_name ("EASY-X")
             "",  # auto-generate owner_token
             "",  # default detected ipv4 ("203.0.113.10")
             _AWS_KEY,
@@ -1406,7 +1406,10 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
     assert "默认 sub.example.com" in rendered
     assert "直连节点名称（客户端显示名，如 reality）（默认 reality）" in rendered
     assert "CDN 节点名称（客户端显示名，如 cdn）（默认 cdn）" in rendered
-    assert "订阅下载文件名（仅字母/数字/._-，如 easy_x）（默认 easy_x）" in rendered
+    assert (
+        "订阅名称（客户端显示的订阅名，不带后缀，仅字母/数字/._-，如 EASY-X）"
+        "（默认 EASY-X）" in rendered
+    )
     assert "直接回车自动生成" in rendered
     assert "回源域名" not in rendered
     state = host.state_store.load_state()
@@ -1417,7 +1420,7 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
     assert state.cf_node_domain == "sub.example.com"
     assert state.direct_node_name == "reality"
     assert state.cf_node_prefix == "cdn"
-    assert state.sub_download_name == "easy_x"
+    assert state.sub_download_name == "EASY-X"
     assert state.vps_public_ipv4 == "203.0.113.10"
     generated_token = state.owner_token.reveal()
     assert TOKEN_VALUE_RE.match(generated_token) is not None
@@ -1438,7 +1441,7 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
             "",  # default cf_node_domain ("node.example.com")
             "",  # default direct_node_name ("reality")
             "",  # default cf_node_prefix ("cdn")
-            "",  # default sub_download_name ("easy_x")
+            "",  # default sub_download_name ("EASY-X")
             "",  # auto-generate owner token
             "203.0.113.10",
         ],
@@ -1465,7 +1468,7 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
     assert state.cf_node_domain == "node.example.com"
     assert state.direct_node_name == "reality"
     assert state.cf_node_prefix == "cdn"
-    assert state.sub_download_name == "easy_x"
+    assert state.sub_download_name == "EASY-X"
     assert TOKEN_VALUE_RE.match(state.owner_token.reveal()) is not None
 
 
@@ -1480,7 +1483,7 @@ def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> No
             "",  # default cf_node_domain ("node.example.com")
             "",  # default direct_node_name ("reality")
             "",  # default cf_node_prefix ("cdn")
-            "",  # default sub_download_name ("easy_x")
+            "",  # default sub_download_name ("EASY-X")
             '{"alice": "' + _OWNER_TOKEN + '", "alice": "' + _ALICE_TOKEN + '"}',  # 重复用户名
             "{",
             "",  # 空行结束未闭合的粘贴 -> 报错重来
@@ -1559,7 +1562,7 @@ def test_install_interactive_env_token_table_skips_the_owner_token_prompt(
             "",  # default cf_node_domain ("node.example.com")
             "",  # default direct_node_name ("reality")
             "",  # default cf_node_prefix ("cdn")
-            "",  # default sub_download_name ("easy_x")
+            "",  # default sub_download_name ("EASY-X")
             "203.0.113.10",
         ],
         secrets=[_CF_TOKEN],
@@ -1596,7 +1599,7 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
             "",  # default cf_node_domain ("node.example.com")
             "",  # default direct_node_name ("reality")
             "",  # default cf_node_prefix ("cdn")
-            "",  # default sub_download_name ("easy_x")
+            "",  # default sub_download_name ("EASY-X")
             '{"alice": "' + _ALICE_TOKEN + '",}',  # 尾逗号：完整但畸形，不得当成未闭合
             _OWNER_TOKEN,
             "203.0.113.10",

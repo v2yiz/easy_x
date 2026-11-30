@@ -357,7 +357,7 @@ def _mihomo_handler(matcher: str, state: State, indent: str) -> list[str]:
     return [
         f"{body}handle {matcher} {{",
         f'{body}\theader Content-Disposition "attachment; '
-        f'filename={state.sub_download_name}.yaml"',
+        f'filename={state.sub_download_name}"',
         f"{body}\thandle @easy_x_sub_ios {{",
         f"{body}\t\thandle @easy_x_sub_all {{",
         f"{body}\t\t\trewrite * /mihomo-ios-all.yaml",
