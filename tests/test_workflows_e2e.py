@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -368,7 +368,9 @@ class _Cloudflare:
         proxied: bool,
         ttl: int = 1,
         comment: str = "easy_x-managed",
+        confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
     ) -> DnsRecord:
+        # 归属冲突的接管路径由 CloudflareAdapter 的端到端用例覆盖，这里只接受形参。
         self.calls.append(f"upsert:{name}")
         record = DnsRecord(
             id=f"rec-{len(self.records)}",

@@ -4,7 +4,7 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from io import StringIO
@@ -354,6 +354,7 @@ class _Cloudflare:
         self.ssl_mode = "strict"
         self.records: tuple[DnsRecord, ...] = ()
         self.fail_verify: BaseException | None = None
+        self.foreign: set[str] = set()
 
     def verify_token_and_zone(self, token: SecretStr, zone_name: str) -> str:
         self._calls.add("cloudflare.verify")
@@ -393,8 +394,21 @@ class _Cloudflare:
         proxied: bool,
         ttl: int = 1,
         comment: str = "",
+        confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
     ) -> DnsRecord:
         self._calls.add(f"cloudflare.upsert:{name}")
+        if name in self.foreign:
+            owned_elsewhere = DnsRecord(
+                id=f"rec-{name}",
+                record_type=record_type,
+                name=name,
+                content="192.0.2.9",
+                proxied=proxied,
+                ttl=ttl,
+                comment="easy_all-managed",
+            )
+            if confirm_takeover is None or not confirm_takeover(owned_elsewhere, content):
+                raise CloudApiError(f"cloudflare record {name} 不属于 easy_x，拒绝覆盖")
         return DnsRecord(
             id=f"rec-{name}",
             record_type=record_type,
@@ -1079,6 +1093,120 @@ def test_install_mode_two_hides_secrets(tmp_path: Path) -> None:
     assert host.state_store.load_state().subscription_config.allowed_tokens == {
         "owner": SecretStr(_OWNER_TOKEN)
     }
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected_code"),
+    [("y", 0), ("n", 6)],
+    ids=["take-over", "keep-the-record"],
+)
+def test_install_asks_before_taking_over_a_foreign_dns_record(
+    tmp_path: Path, answer: str, expected_code: int
+) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    host.cloudflare.foreign = {"node.example.com"}
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "example.com",
+            "direct.example.com",
+            "node.example.com",
+            "direct-edge",
+            "edge",
+            "main",
+            _OWNER_TOKEN,
+            "203.0.113.10",
+            answer,
+        ],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        _install_argv(
+            "--protocol",
+            "reality-cloudflare",
+            "--direct-domain",
+            "direct.example.com",
+            "--direct-node-name",
+            "direct-edge",
+        ),
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == expected_code, err.getvalue() or out.getvalue()
+    assert any(
+        "node.example.com" in message and "接管并覆盖为 203.0.113.10" in message
+        for message in io.written
+    )
+    assert host.paths.state_file.exists() is (expected_code == 0)
+    if expected_code != 0:
+        assert "不属于 easy_x" in json.loads(out.getvalue())["error"]
+
+
+def test_install_refuses_a_foreign_dns_record_without_a_terminal(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    host.cloudflare.foreign = {"node.example.com"}
+    code, out, err = _run(
+        _install_argv(
+            "--protocol",
+            "reality-cloudflare",
+            "--direct-domain",
+            "direct.example.com",
+            "--direct-node-name",
+            "direct-edge",
+        ),
+        host=host,
+        env=_install_env(),
+    )
+    assert code == 6, err or out
+    assert "不属于 easy_x" in json.loads(out)["error"]
+
+
+def test_apply_cloud_asks_before_taking_over_a_foreign_dns_record(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    host.cloudflare.foreign = {"node.example.com"}
+    io = _FakeIO(tty=True, env={"EASY_X_CF_TOKEN": _CF_TOKEN}, lines=["y"])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["apply-cloud", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert any(
+        "node.example.com" in message and "接管并覆盖为 203.0.113.10" in message
+        for message in io.written
+    )
+
+
+def test_apply_cloud_non_interactive_never_asks_about_takeover(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    host.cloudflare.foreign = {"node.example.com"}
+    # tty=True 且无脚本化答案：任何提示都会抛 AssertionError，故退出码 6 即证明未提问。
+    code, out, err = _run(
+        ["apply-cloud", "--non-interactive", "--json"],
+        host=host,
+        tty=True,
+        env={"EASY_X_CF_TOKEN": _CF_TOKEN},
+    )
+    assert code == 6, err or out
+    assert "不属于 easy_x" in json.loads(out)["error"]
 
 
 def test_install_requires_tokens_without_prompting(tmp_path: Path) -> None:

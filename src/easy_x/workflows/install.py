@@ -2,7 +2,7 @@
 
 import secrets
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
 from easy_x.adapters.cloudflare import validate_cf_token
@@ -37,6 +37,7 @@ from easy_x.domain.validators import (
     validate_subscription_domain_conflict,
     validate_token_value,
 )
+from easy_x.ports.cloud import DnsRecord
 from easy_x.renderers import (
     CamouflageArchetype,
     RealityKeypair,
@@ -193,7 +194,12 @@ def direct_lineage_domains(
     return tuple(ordered)
 
 
-def run_install(container: ServiceContainer, request: InstallRequest) -> InstallResult:
+def run_install(
+    container: ServiceContainer,
+    request: InstallRequest,
+    *,
+    confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
+) -> InstallResult:
     """Install one topology, resuming an interrupted install or rolling local steps back.
 
     The steps below run in a fixed order and are deliberately written as one straight
@@ -379,7 +385,7 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
                 for name, value in validation:
                     container.cloudflare.upsert_dns_record(
                         token, zone_id, record_type="CNAME", name=name, content=value,
-                        proxied=False,
+                        proxied=False, confirm_takeover=confirm_takeover,
                     )
                     progress = journal.record_cloud_resource(progress, f"cloudflare:dns:{name}")
                 container.cloudfront.wait_acm_issued(key_id, aws_secret, cert_arn)
@@ -395,6 +401,7 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
                     origin_secret=origin_secret,
                     origin_ipv4=request.vps_public_ipv4,
                     origin_header_name=ORIGIN_KEY_HEADER,
+                    confirm_takeover=confirm_takeover,
                 )
                 for resource in (
                     f"cloudflare:dns:{request.cf_origin_domain}",
@@ -416,6 +423,7 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
                     name=request.cf_node_domain,
                     content=request.vps_public_ipv4,
                     proxied=True,
+                    confirm_takeover=confirm_takeover,
                 )
                 progress = journal.record_cloud_resource(
                     progress, f"cloudflare:dns:{request.cf_node_domain}"
@@ -432,6 +440,7 @@ def run_install(container: ServiceContainer, request: InstallRequest) -> Install
                     name=request.direct_domain,
                     content=request.vps_public_ipv4,
                     proxied=False,
+                    confirm_takeover=confirm_takeover,
                 )
                 progress = journal.record_cloud_resource(
                     progress, f"cloudflare:dns:{request.direct_domain}"

@@ -1,13 +1,13 @@
 """Shared workflow steps: DNS scoping, CloudFront convergence and the probe LOG unit."""
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from easy_x.domain.errors import CloudApiError, StateError
 from easy_x.domain.models import SecretStr
 from easy_x.domain.validators import matches_domain_scope
-from easy_x.ports.cloud import CloudFrontDistribution
+from easy_x.ports.cloud import CloudFrontDistribution, DnsRecord
 from easy_x.ports.system import FileStore
 from easy_x.workflows.container import ServiceContainer, install_probe_log_unit
 
@@ -60,6 +60,7 @@ def converge_cloudfront_distribution(
     origin_secret: SecretStr,
     origin_ipv4: str,
     origin_header_name: str,
+    confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
 ) -> CloudFrontDistribution:
     """Point the origin A record and the subscription CNAME at one distribution."""
     container.cloudflare.upsert_dns_record(
@@ -69,6 +70,7 @@ def converge_cloudfront_distribution(
         name=origin_domain,
         content=origin_ipv4,
         proxied=False,
+        confirm_takeover=confirm_takeover,
     )
     distribution = container.cloudfront.ensure_distribution(
         aws_access_key_id,
@@ -86,6 +88,7 @@ def converge_cloudfront_distribution(
         name=subscription_domain,
         content=distribution.domain_name,
         proxied=False,
+        confirm_takeover=confirm_takeover,
     )
     return distribution
 

@@ -1,6 +1,6 @@
 """Abstract ports for the cloud providers easy_x provisions and later cleans up."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -95,6 +95,7 @@ class CloudflareGateway(Protocol):
         proxied: bool,
         ttl: int = 1,
         comment: str = CF_MANAGED_COMMENT,
+        confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
     ) -> DnsRecord: ...
 
     def delete_owned_dns_record(

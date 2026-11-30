@@ -7,6 +7,7 @@ import platform
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
+from functools import partial
 from importlib import metadata
 from pathlib import Path
 from typing import TextIO, cast
@@ -38,6 +39,7 @@ from easy_x.domain.errors import (
 )
 from easy_x.domain.models import SecretStr, TcpAcceleration
 from easy_x.domain.topology import get_topology
+from easy_x.ports.cloud import DnsRecord
 from easy_x.workflows import cloud_purge, host_init, install, lifecycle, traffic_guard, uninstall
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
@@ -167,6 +169,19 @@ def _require_confirmation(io: PromptIO, args: argparse.Namespace, label: str) ->
     raise UserInputError("需要 --yes 或交互确认后才执行该操作")
 
 
+def _confirm_dns_takeover(
+    io: PromptIO, record: DnsRecord, new_content: str, *, non_interactive: bool = False
+) -> bool:
+    """Ask before overwriting a same-name DNS record easy_x does not own."""
+    return prompt_confirm(
+        io,
+        f"DNS 记录 {record.record_type} {record.name} 已存在且不属于 easy_x"
+        f"（当前内容 {record.content}，注释 {record.comment or '空'}），"
+        f"接管并覆盖为 {new_content}",
+        non_interactive=non_interactive,
+    )
+
+
 def _add_init_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--tcp-acceleration", choices=("skyline", "bbr", "default"))
     parser.add_argument("--no-bbr", action="store_true")
@@ -255,6 +270,7 @@ def _cmd_install(
             camouflage_seed=args.camouflage_seed,
             verify_public=bool(args.verify_public),
         ),
+        confirm_takeover=partial(_confirm_dns_takeover, io),
     )
     state = result.state
     domains = {
@@ -390,6 +406,7 @@ def _cmd_apply_cloud(
         cf_token=_env_secret(io, CF_TOKEN_ENV),
         aws_access_key_id=aws_key_id,
         aws_secret_access_key=aws_secret,
+        confirm_takeover=partial(_confirm_dns_takeover, io, non_interactive=non_interactive),
     )
     if args.json:
         _write_json(

@@ -439,6 +439,110 @@ def test_cloudflare_upsert_dns_record_refuses_to_overwrite_a_foreign_record() ->
     assert http.methods() == ["GET"]
 
 
+def test_cloudflare_upsert_dns_record_takes_over_a_foreign_record_when_confirmed() -> None:
+    http = _FakeHttpClient(
+        {
+            ("GET", _dns_records_url("zone-1", name="cdn.example.com", record_type="A")): (
+                _cf_success([_dns_payload("record-1", comment="user-note")])
+            ),
+            ("PATCH", _cf_url("/zones/zone-1/dns_records/record-1")): _cf_success(
+                _dns_payload("record-1", content="198.51.100.7")
+            ),
+        }
+    )
+    asked: list[tuple[DnsRecord, str]] = []
+    record = CloudflareAdapter(http).upsert_dns_record(
+        _CF_TOKEN,
+        "zone-1",
+        record_type="A",
+        name="cdn.example.com",
+        content="198.51.100.7",
+        proxied=True,
+        confirm_takeover=lambda existing, new_content: (
+            asked.append((existing, new_content)) or True
+        ),
+    )
+    assert record.content == "198.51.100.7"
+    assert http.methods() == ["GET", "PATCH"]
+    assert [
+        (entry.name, entry.content, entry.comment, new_content)
+        for entry, new_content in asked
+    ] == [("cdn.example.com", "203.0.113.5", "user-note", "198.51.100.7")]
+    taken_over = json.loads(http.calls[-1][3] or b"{}")
+    assert taken_over["comment"] == CF_MANAGED_COMMENT
+
+
+def test_cloudflare_upsert_dns_record_keeps_the_foreign_record_when_takeover_is_declined() -> (
+    None
+):
+    http = _FakeHttpClient(
+        {
+            ("GET", _dns_records_url("zone-1", name="cdn.example.com", record_type="A")): (
+                _cf_success([_dns_payload("record-1", comment="user-note")])
+            )
+        }
+    )
+    with pytest.raises(CloudApiError):
+        CloudflareAdapter(http).upsert_dns_record(
+            _CF_TOKEN,
+            "zone-1",
+            record_type="A",
+            name="cdn.example.com",
+            content="198.51.100.7",
+            proxied=True,
+            confirm_takeover=lambda existing, new_content: False,
+        )
+    assert http.methods() == ["GET"]
+
+
+def test_cloudflare_takeover_stamps_ownership_so_the_next_run_needs_no_takeover() -> None:
+    first = _FakeHttpClient(
+        {
+            ("GET", _dns_records_url("zone-1", name="cdn.example.com", record_type="A")): (
+                _cf_success([_dns_payload("record-1", comment="user-note")])
+            ),
+            ("PATCH", _cf_url("/zones/zone-1/dns_records/record-1")): _cf_success(
+                _dns_payload("record-1")
+            ),
+        }
+    )
+    adopted_comment = (
+        CloudflareAdapter(first)
+        .upsert_dns_record(
+            _CF_TOKEN,
+            "zone-1",
+            record_type="A",
+            name="cdn.example.com",
+            content="203.0.113.5",
+            proxied=True,
+            confirm_takeover=lambda existing, new_content: True,
+        )
+        .comment
+    )
+    assert adopted_comment.startswith("easy_x")
+    # 接管后注释即归属凭证：下一次运行不再需要确认，直接按自有记录收敛。
+    second = _FakeHttpClient(
+        {
+            ("GET", _dns_records_url("zone-1", name="cdn.example.com", record_type="A")): (
+                _cf_success([_dns_payload("record-1", comment=adopted_comment)])
+            ),
+            ("PATCH", _cf_url("/zones/zone-1/dns_records/record-1")): _cf_success(
+                _dns_payload("record-1", content="198.51.100.7")
+            ),
+        }
+    )
+    record = CloudflareAdapter(second).upsert_dns_record(
+        _CF_TOKEN,
+        "zone-1",
+        record_type="A",
+        name="cdn.example.com",
+        content="198.51.100.7",
+        proxied=True,
+    )
+    assert record.content == "198.51.100.7"
+    assert second.methods() == ["GET", "PATCH"]
+
+
 def test_cloudflare_upsert_dns_record_rejects_duplicate_records() -> None:
     http = _FakeHttpClient(
         {

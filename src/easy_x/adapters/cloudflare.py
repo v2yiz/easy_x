@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from easy_x.adapters._common import json_string_field
 from easy_x.domain.constants import (
@@ -236,7 +236,14 @@ class CloudflareAdapter:
         proxied: bool,
         ttl: int = 1,
         comment: str = CF_MANAGED_COMMENT,
+        confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
     ) -> DnsRecord:
+        """Create the record, or converge one easy_x already owns.
+
+        ``confirm_takeover`` is asked once per same-name record created by another tool,
+        with the content about to be written; accepting it rewrites the record together
+        with the easy_x comment, so later runs converge it as an owned record silently.
+        """
         fqdn = validate_fqdn(name, allow_underscore=True)
         normalized_content = (
             content.strip().rstrip(".") if record_type.upper() == "CNAME" else content
@@ -261,9 +268,15 @@ class CloudflareAdapter:
             return _dns_record(created)
         current = existing[0]
         if not current.comment.startswith(CF_OWNED_COMMENT_PREFIX):
-            raise CloudApiError(
-                f"cloudflare record {fqdn} is not managed by easy_x and must not be overwritten"
-            )
+            if confirm_takeover is None or not confirm_takeover(current, normalized_content):
+                raise CloudApiError(
+                    f"cloudflare record {fqdn} 不属于 easy_x（注释不以 {CF_OWNED_COMMENT_PREFIX} "
+                    "开头），拒绝覆盖；请在 Cloudflare 控制台删除它或把注释改成 "
+                    f"{CF_MANAGED_COMMENT}，或在交互终端重跑并在提示时选择接管"
+                )
+            # 接管必须同时写入归属注释，否则下一次运行又会把它当成他人记录。
+            if not comment.startswith(CF_OWNED_COMMENT_PREFIX):
+                raise ValidationError("接管既有 DNS 记录时必须写入 easy_x 归属注释")
         updated, _ = self._api_json(
             "PATCH",
             f"{self._zone_path(zone_id, '/dns_records')}/{_api_id(current.id, 'record id')}",

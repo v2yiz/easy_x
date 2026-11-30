@@ -1,7 +1,7 @@
 """Local and cloud apply, subscription edits, certificate renewal and read-only status."""
 
 import platform
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
 from easy_x.adapters.core_installer import resolve_local_arch
@@ -17,6 +17,7 @@ from easy_x.domain.validators import (
     validate_subscription_config,
     validate_subscription_domain_conflict,
 )
+from easy_x.ports.cloud import DnsRecord
 from easy_x.renderers import build_xray_cdn_uri, build_xray_reality_uri
 from easy_x.workflows._common import (
     converge_cloudfront_distribution,
@@ -195,6 +196,7 @@ def apply_cloud(
     cf_token: SecretStr | None = None,
     aws_access_key_id: str | None = None,
     aws_secret_access_key: SecretStr | None = None,
+    confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
 ) -> State:
     """Converge the cloud DNS, ruleset and distribution records onto the current host."""
     with container.lock.acquire(container.paths.runtime_write_lock):
@@ -232,6 +234,7 @@ def apply_cloud(
                 origin_secret=origin_secret,
                 origin_ipv4=state.vps_public_ipv4,
                 origin_header_name=ORIGIN_KEY_HEADER,
+                confirm_takeover=confirm_takeover,
             )
             state = replace(
                 state,
@@ -246,6 +249,7 @@ def apply_cloud(
                 name=state.cf_node_domain,
                 content=state.vps_public_ipv4,
                 proxied=True,
+                confirm_takeover=confirm_takeover,
             )
         if (
             spec.direct_reality
@@ -259,6 +263,7 @@ def apply_cloud(
                 name=state.direct_domain,
                 content=state.vps_public_ipv4,
                 proxied=False,
+                confirm_takeover=confirm_takeover,
             )
         if spec.cf_rule_kind == "transform_rule_header":
             secret = state.origin_header_secret
