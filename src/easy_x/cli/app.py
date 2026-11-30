@@ -540,9 +540,16 @@ def _cmd_upgrade(
         argv += ["--ref", args.ref]
     result = container.runner.run(argv, timeout=1800.0)
     if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip().splitlines()
+        # 只留最后一行会丢掉真因（git 成功克隆时 stderr 只有一句进度横幅）。
+        detail = [
+            line
+            for stream in (result.stderr, result.stdout)
+            for line in stream.strip().splitlines()[-5:]
+            if line.strip()
+        ]
         raise ExternalCommandError(
-            f"bootstrap.sh 退出码 {result.returncode}" + (f"：{detail[-1]}" if detail else "")
+            f"bootstrap.sh 退出码 {result.returncode}"
+            + ("；最近输出：\n" + "\n".join(detail) if detail else "")
         )
     if args.json:
         _write_json(

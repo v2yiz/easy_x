@@ -402,6 +402,24 @@ def test_upgrade_reports_a_failed_bootstrap(tmp_path: Path) -> None:
     assert "拒绝覆盖" in err
 
 
+def test_upgrade_failure_keeps_the_tail_of_both_streams(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    script = host.paths.install_dir / "bootstrap.sh"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    host.runner.bootstrap_returncode = 1
+    host.runner.bootstrap_stderr = "".join(f"progress {index}\n" for index in range(1, 8))
+    host.runner.bootstrap_stdout = (
+        "mv: cannot move '/usr/local/lib/easy_x': Device or resource busy\n"
+    )
+    code, _, err = _run(["upgrade"], host=host)
+    assert code == 5
+    assert "bootstrap.sh 退出码 1" in err
+    assert "progress 3" in err and "progress 7" in err
+    assert "progress 1" not in err and "progress 2" not in err
+    assert "Device or resource busy" in err
+
+
 def test_upgrade_refuses_when_the_install_dir_lacks_bootstrap(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     code, _, err = _run(["upgrade"], host=host)
