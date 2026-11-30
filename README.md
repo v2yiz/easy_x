@@ -83,6 +83,7 @@ sudo easy_x show
 | `easy_x apply` | 仅在本地重建代理与订阅配置 |
 | `easy_x apply-cloud` | 同步收敛 DNS、CloudFront 与 Transform Rule |
 | `easy_x renew-cert` | 续期 TLS 证书并重载 Caddy |
+| `easy_x upgrade` | 更新 easy_x 自身代码，之后按需 `apply` |
 | `easy_x update-core` | 重新校验更新 Xray / Caddy 核心并重启 |
 | `easy_x uninstall` | 清理关联云端资源并回滚本机配置与防火墙 |
 

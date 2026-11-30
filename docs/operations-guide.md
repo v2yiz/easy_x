@@ -11,7 +11,14 @@
 ## 1. 软件更新与配置应用
 
 ### 1.1 更新 `easy_x` 代码
-通过 `bootstrap.sh` 即可拉取最新代码并原子更新 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`（不改动 `/etc/easy_x/state.json` 与云端资源）。更新时先把该 ref 克隆到同级临时目录（`git clone --depth 1 --branch <ref> -- <repo> <stage>`），再用目录交换原子替换安装目录；克隆/交换/写启动器任一步失败都会把原目录换回（备份保留到启动器写入成功后才删除）。信任假设：默认 `--ref main` 是可移动引用且**不校验签名**，需要可复现时请显式传 `--ref <tag>`。目标目录已存在且是别人的 git checkout（origin 不一致）或有未提交改动时，脚本**拒绝覆盖**。
+已由 `bootstrap.sh` 安装的主机可直接用内置命令更新（等价于在安装目录里跑一遍 `bootstrap.sh`）：
+```bash
+sudo easy_x upgrade              # 默认跟随 main
+sudo easy_x upgrade --ref <tag|commit>  # 锁到指定版本
+```
+`upgrade` 只原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，**不改** `/etc/easy_x/state.json`、证书与云端资源；完成后按需执行 `sudo easy_x apply`（仅本机重建）或 `sudo easy_x apply-cloud`（同步云端）。当前进程仍是旧代码，后续 `easy_x` 命令才走新版本。源码目录缺失 `bootstrap.sh`（例如不是经它安装）时会直接报错退出，请改用下面的 curl 入口。
+
+`bootstrap.sh` 也可独立运行（安装目录损坏、或还没有启动器时），直接拉取最新代码并原子更新 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`（不改动 `/etc/easy_x/state.json` 与云端资源）。更新时先把该 ref 克隆到同级临时目录（`git clone --depth 1 --branch <ref> -- <repo> <stage>`），再用目录交换原子替换安装目录；克隆/交换/写启动器任一步失败都会把原目录换回（备份保留到启动器写入成功后才删除）。信任假设：默认 `--ref main` 是可移动引用且**不校验签名**，需要可复现时请显式传 `--ref <tag>`。目标目录已存在且是别人的 git checkout（origin 不一致）或有未提交改动时，脚本**拒绝覆盖**。
 ```bash
 sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh)'
 ```
@@ -53,6 +60,7 @@ sudo easy_x apply-cloud
 | `sudo easy_x renew-cert` | 通过 Certbot DNS-01 续期证书并重载 Caddy |
 | `sudo easy_x hellogfw` | 分析直连 TCP 443 主动探测日志；`--log-file <path>` 与 `-h` 免 root |
 | `sudo easy_x cdn-traffic-sync` | （仅模式 1）采样 mangle 流量计数器并落实熔断状态 |
+| `sudo easy_x upgrade [--ref <ref>]` | **更新 easy_x 自身代码**：在安装目录执行 `bootstrap.sh`，原子替换源码与启动器（不请求云端 API、不动 `state.json`）；之后按需执行 `apply` / `apply-cloud` |
 | `sudo easy_x update-core` | 重新安装最新版 Xray 与锁定版 Caddy `2.11.9` 并重启 |
 | `sudo easy_x tcp-resume` | 重启进入 6.12+ 内核后完成 Skyline Speeder 安装并清理 `easy_x-skyline-setup.service` |
 | `sudo easy_x cleanup-partial` | 清理未完成安装留下的本机残留（存在 `state.json` 时拒绝执行）；会列出需另行用 `purge-cloud` 清理的云端残留，回滚失败时给出可执行出口 |

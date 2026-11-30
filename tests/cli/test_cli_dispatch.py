@@ -364,6 +364,52 @@ def test_update_core_installs_the_latest_xray_and_pinned_caddy(tmp_path: Path) -
     assert json.loads(out)["versions"] == ["2.11.9", "25.9.11"]
 
 
+def test_upgrade_runs_the_installed_bootstrap_and_points_at_apply(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    script = host.paths.install_dir / "bootstrap.sh"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    code, out, err = _run(["upgrade", "--ref", "v0.5.1", "--json"], host=host)
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["ref"] == "v0.5.1"
+    assert payload["next"] == ["apply", "apply-cloud"]
+    assert f"runner:bash {script} --ref v0.5.1" in host.calls.entries
+
+
+def test_upgrade_without_a_ref_defers_to_the_bootstrap_default(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    script = host.paths.install_dir / "bootstrap.sh"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    host.runner.bootstrap_stdout = "已安装 easy_x 到 /usr/local/lib/easy_x\n"
+    code, out, err = _run(["upgrade"], host=host)
+    assert code == 0, err
+    assert f"runner:bash {script}" in host.calls.entries
+    assert "后续 easy_x 命令已使用新版本" in out
+    assert "sudo easy_x apply" in out
+
+
+def test_upgrade_reports_a_failed_bootstrap(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    script = host.paths.install_dir / "bootstrap.sh"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    host.runner.bootstrap_returncode = 1
+    host.runner.bootstrap_stderr = "错误：/usr/local/lib/easy_x 有未提交改动，拒绝覆盖\n"
+    code, _, err = _run(["upgrade"], host=host)
+    assert code == 5
+    assert "拒绝覆盖" in err
+
+
+def test_upgrade_refuses_when_the_install_dir_lacks_bootstrap(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    code, _, err = _run(["upgrade"], host=host)
+    assert code == 4
+    assert "bootstrap.sh" in err
+    assert host.calls.entries == []
+
+
 def test_cleanup_partial_reverts_a_half_install(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_progress(_progress(("ufw_rules",)))

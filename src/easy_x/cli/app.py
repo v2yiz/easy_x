@@ -526,6 +526,46 @@ def _cmd_update_core(
     return 0
 
 
+def _cmd_upgrade(
+    args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
+) -> int:
+    """Replace the source tree through bootstrap.sh; the caller then runs apply."""
+    script = container.paths.install_dir / "bootstrap.sh"
+    if not container.fs.exists(script):
+        raise ConfigError(
+            f"未找到 {script}：本机不是由 bootstrap.sh 安装的，请按文档用 curl 入口重装"
+        )
+    argv = ["bash", str(script)]
+    if args.ref is not None:
+        argv += ["--ref", args.ref]
+    result = container.runner.run(argv, timeout=1800.0)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        raise ExternalCommandError(
+            f"bootstrap.sh 退出码 {result.returncode}" + (f"：{detail[-1]}" if detail else "")
+        )
+    if args.json:
+        _write_json(
+            out,
+            {
+                "ref": args.ref or "main",
+                "install_dir": str(container.paths.install_dir),
+                "next": ["apply", "apply-cloud"],
+            },
+        )
+        return 0
+    _write_lines(
+        out,
+        [
+            *(line for line in result.stdout.splitlines() if line.strip()),
+            "本次进程仍是旧代码；后续 easy_x 命令已使用新版本。",
+            "接下来按需执行：sudo easy_x apply（仅重建本机配置）"
+            "或 sudo easy_x apply-cloud（同步云端资源）",
+        ],
+    )
+    return 0
+
+
 def _cmd_hellogfw(
     args: argparse.Namespace, container: ServiceContainer | None, io: PromptIO, out: TextIO
 ) -> int:
@@ -771,6 +811,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     update_parser.add_argument("--arch", choices=("amd64", "arm64"))
 
+    upgrade_parser = _add_json(
+        sub.add_parser("upgrade", help="拉取最新 easy_x 代码并原子替换安装目录")
+    )
+    upgrade_parser.add_argument("--ref", help="分支或标签（缺省交给 bootstrap.sh，即 main）")
+
     hellogfw_parser = _add_json(sub.add_parser("hellogfw", help="统计 GFW 探针来源"))
     hellogfw_parser.add_argument("--log-file", help="离线分析本地内核日志文件")
     hellogfw_parser.add_argument("--my-ip", action="append", default=[], metavar="IPV4")
@@ -807,6 +852,7 @@ _HANDLERS: dict[str, _Handler] = {
     "cdn-traffic-sync": _cmd_cdn_traffic_sync,
     "probe-log-apply": _cmd_probe_log_apply,
     "update-core": _cmd_update_core,
+    "upgrade": _cmd_upgrade,
     "cleanup-partial": _cmd_cleanup_partial,
     "purge-cloud": _cmd_purge_cloud,
     "uninstall": _cmd_uninstall,

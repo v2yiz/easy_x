@@ -170,6 +170,9 @@ class _Runner:
         self.listen_ports: set[int] = {443, 9443, 10086}
         self.journalctl_returncode = 0
         self.journalctl_stdout = ""
+        self.bootstrap_returncode = 0
+        self.bootstrap_stdout = ""
+        self.bootstrap_stderr = ""
 
     def run(
         self,
@@ -189,6 +192,10 @@ class _Runner:
             return CommandResult(0, listing + "\n", "")
         if args[0] == "journalctl":
             return CommandResult(self.journalctl_returncode, self.journalctl_stdout, "")
+        if args[0] == "bash":
+            return CommandResult(
+                self.bootstrap_returncode, self.bootstrap_stdout, self.bootstrap_stderr
+            )
         if args[:2] == ("sshd", "-T"):
             return CommandResult(0, "port 22\n", "")
         if args[1:] == ("x25519",):
