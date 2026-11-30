@@ -153,7 +153,8 @@ mkdir -p "$parent_dir"
 stage_dir="$(mktemp -d "$parent_dir/.easy_x-stage.XXXXXX")"
 backup_dir="$parent_dir/.easy_x-backup.$$"
 cleanup_stage() {
-  [ -n "${stage_dir:-}" ] && rm -rf "$stage_dir"
+  # 反写判断：变量已清空时必须返回 0，否则 set -e 会在 EXIT trap 里中止并让脚本以 1 退出。
+  [ -z "${stage_dir:-}" ] || rm -rf "$stage_dir"
 }
 trap cleanup_stage EXIT
 
@@ -177,7 +178,8 @@ launcher_bin_path="export EASY_X_BIN_PATH=$(printf '%q' "$bin_path")"
 mkdir -p "$(dirname "$bin_path")"
 temporary_bin="$(mktemp "$(dirname "$bin_path")/.easy_x-launcher.XXXXXX")"
 cleanup_bin() {
-  [ -n "${temporary_bin:-}" ] && rm -f "$temporary_bin"
+  # 同上：清空后也要返回 0。
+  [ -z "${temporary_bin:-}" ] || rm -f "$temporary_bin"
 }
 trap 'cleanup_bin; cleanup_stage' EXIT
 printf '%s\n' \
