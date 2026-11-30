@@ -9,7 +9,7 @@ from easy_x.ports.system import CommandResult, CommandRunner, HttpClient
 
 _TRUNCATED_DETAIL = 200
 
-# IPv6 关闭是产品基线；TCP 调优集与 easy_all 的 debian-init 对齐。
+# IPv6 关闭是产品基线；TCP 调优集与 easy_all 的 debian-init 对齐（不含已弃用的 ip_local_port_range）。
 IPV6_BASELINE_SETTINGS: tuple[str, ...] = (
     "net.ipv6.conf.all.disable_ipv6 = 1",
     "net.ipv6.conf.default.disable_ipv6 = 1",
@@ -28,7 +28,6 @@ TCP_TUNING_SETTINGS: tuple[str, ...] = (
     "net.ipv4.tcp_keepalive_time = 300",
     "net.ipv4.tcp_keepalive_intvl = 30",
     "net.ipv4.tcp_keepalive_probes = 5",
-    "net.ipv4.ip_local_port_range = 13000 60999",
     "net.ipv4.tcp_notsent_lowat = 32768",
     "net.ipv4.tcp_retries2 = 8",
     "net.ipv4.tcp_tw_reuse = 1",

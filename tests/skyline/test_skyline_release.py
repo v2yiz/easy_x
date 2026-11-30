@@ -45,7 +45,7 @@ def test_amd64_with_new_glibc_installs_the_prebuilt_package(tmp_path: Path) -> N
     sysctl_file = tmp_path / "etc" / "sysctl.d" / "99-easy_x.conf"
     content = sysctl_file.read_text(encoding="utf-8")
     assert "net.core.default_qdisc = fq" in content
-    assert "ip_local_port_range = 13000 60999" in content
+    assert "ip_local_port_range" not in content
     assert "bbr" not in content
     assert not PathLayout.for_root(tmp_path).kernel_reboot_marker.exists()
     assert skyline.status() == "active"

@@ -309,12 +309,6 @@ def run_init(
             ssh_ports = current_ssh_ports(container)
         for port in ssh_ports:
             container.firewall.allow_tcp_port(port)
-        if any(13000 <= port <= 60999 for port in ssh_ports):
-            warnings.append(
-                "TCP 临时端口范围 13000-60999 包含 SSH 端口：极端情况下该端口可能被出站连接"
-                "占用导致 sshd 绑定失败；需要规避请调整 /etc/sysctl.d/99-easy_x.conf 的 "
-                "net.ipv4.ip_local_port_range"
-            )
         container.host_init.configure_fail2ban(
             ssh_port=effective_port if effective_port is not None else min(ssh_ports)
         )
