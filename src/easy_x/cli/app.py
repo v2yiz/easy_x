@@ -208,34 +208,44 @@ def _confirm_dns_takeover(io: PromptIO, record: DnsRecord, new_content: str) -> 
     )
 
 
-def _offer_reboot(container: ServiceContainer, io: PromptIO) -> None:
-    """Offer to retire the old sshd ports and reboot; both need an explicit REBOOT."""
-    pending = container.fs.exists(container.paths.kernel_reboot_marker)
+def _offer_reboot(container: ServiceContainer, io: PromptIO, *, required: bool) -> None:
+    """Offer the closing reboot, retiring the old sshd ports first when there are any.
+
+    ``required`` marks the install path: it always offers the reboot, because a fresh
+    deployment only takes effect after one. ``init`` only asks when it has something to do
+    (a pending kernel activation or ports to retire).
+    """
     stale = host_init.stale_ssh_ports(container)
-    if not pending and not stale:
+    if not required and not stale:
         return
-    reasons = []
-    if pending:
-        reasons.append("加速要重启一次才能生效")
+    io.write("收尾：安装完成后需要重启一次，加速与内核改动才会生效。\n")
     if stale:
-        reasons.append(f"sshd 仍监听旧端口 {'、'.join(str(port) for port in stale)}（UFW 仍放行）")
-    io.write(
-        "收尾：\n"
-        + "".join(f"  - {line}\n" for line in reasons)
-        + "  1. 收掉旧端口并立即重启（先另开终端用新端口验证过再选）\n"
-        + "  2. 只收掉旧端口，稍后自己重启\n"
-        + "  3. 什么都不做（默认）\n"
-    )
-    choice = io.read_line("选择（1-3，默认 3）: ").strip() or "3"
-    if choice not in {"1", "2"}:
+        io.write(f"  - sshd 仍监听旧端口 {'、'.join(str(port) for port in stale)}（UFW 仍放行）\n")
+        actions = {
+            "1": "reboot-retire",
+            "2": "retire",
+            "3": "skip",
+        }
+        io.write(
+            "  1. 收掉旧端口并立即重启（先另开终端用新端口验证过再选）\n"
+            "  2. 只收掉旧端口，稍后自己重启\n"
+            "  3. 稍后自己重启（不动旧端口，默认）\n"
+        )
+    else:
+        actions = {"1": "reboot", "2": "skip"}
+        io.write("  1. 立即重启\n  2. 稍后自己重启（默认）\n")
+    choice = io.read_line("选择: ").strip()
+    action = actions.get(choice)
+    if action in {None, "skip"}:
+        io.write("已结束：稍后请执行 sudo reboot 让改动生效。\n")
         return
-    if io.read_line("收旧端口会关掉旧连接通道，输入 REBOOT 确认: ").strip() != "REBOOT":
-        io.write("已取消：没有收掉旧端口。\n")
-        return
-    if stale:
+    if action in {"reboot-retire", "retire"}:
+        if io.read_line("收旧端口会关掉旧连接通道，输入 REBOOT 确认: ").strip() != "REBOOT":
+            io.write("已取消：没有收掉旧端口。\n")
+            return
         retired = host_init.retire_stale_ssh_ports(container)
         io.write(f"已收掉旧端口：{'、'.join(str(port) for port in retired)}\n")
-    if choice != "1":
+    if action == "retire":
         return
     marker = StateStore(container.fs, container.paths).load_host_init_marker()
     new_port = None if marker is None else marker.ssh_port
@@ -245,7 +255,7 @@ def _offer_reboot(container: ServiceContainer, io: PromptIO) -> None:
             f"sudo ufw allow {stale[0]}/tcp && sudo systemctl restart ssh 回到旧端口。\n"
         )
     else:
-        io.write("即将重启：重启后执行 sudo easy_x status 复核加速状态。\n")
+        io.write("即将重启：重启后执行 sudo easy_x status 复核部署状态。\n")
     result = container.runner.run(["systemctl", "reboot"])
     if result.returncode != 0:
         raise ExternalCommandError(
@@ -332,7 +342,7 @@ def _cmd_init(
                 "下一步：sudo easy_x install",
             ],
         )
-    _offer_reboot(container, io)
+    _offer_reboot(container, io, required=False)
     return 0
 
 
@@ -403,7 +413,7 @@ def _cmd_install(
                 _SHOW_HINT,
             ],
         )
-    _offer_reboot(container, io)
+    _offer_reboot(container, io, required=True)
     return 0
 
 

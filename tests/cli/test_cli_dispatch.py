@@ -836,6 +836,7 @@ def test_edit_sub_rejects_an_invalid_document_without_touching_state(tmp_path: P
             "main",
             _OWNER_TOKEN,
             "203.0.113.10",
+            "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
     )

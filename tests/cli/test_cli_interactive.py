@@ -44,6 +44,7 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
             _OWNER_TOKEN,
             "203.0.113.10",
             "2",  # 加速模式 bbr
+            "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
     )
@@ -122,6 +123,7 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
             "",  # accept auto-detected IPv4 ("203.0.113.10")
             _AWS_KEY,
             "2",  # 加速模式 bbr
+            "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN, _AWS_SECRET],
     )
@@ -201,6 +203,7 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
             _OWNER_TOKEN,
             "203.0.113.10",
             "2",  # 加速模式 bbr
+            "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
     )
@@ -267,6 +270,7 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
             "",  # default detected ipv4 ("203.0.113.10")
             _AWS_KEY,
             "2",  # 加速模式 bbr
+            "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN, _AWS_SECRET],
     )
@@ -344,6 +348,7 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
             "",  # auto-generate owner token
             "203.0.113.10",
             "2",  # 加速模式 bbr
+            "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
     )
@@ -390,6 +395,7 @@ def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> No
             *json.dumps({"bob": _ALICE_TOKEN, "alice": _OWNER_TOKEN}, indent=2).splitlines(),
             "203.0.113.10",
             "2",  # 加速模式 bbr
+            "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
     )
@@ -446,6 +452,7 @@ def test_install_interactive_reprompts_when_the_token_table_has_an_invalid_usern
             "203.0.113.10",
             "2",  # 加速模式 bbr
             "2",  # 加速模式 bbr
+            "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
     )
@@ -485,6 +492,7 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
             _OWNER_TOKEN,
             "203.0.113.10",
             "2",  # 加速模式 bbr
+            "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
     )
@@ -523,6 +531,7 @@ def _fresh_install_lines(acceleration_answer: str, *extra: str) -> list[str]:
         "203.0.113.10",
         acceleration_answer,
         *extra,
+        "",  # 收尾菜单：默认稍后自己重启
     ]
 
 
@@ -819,3 +828,27 @@ def test_install_cancels_retiring_when_reboot_is_not_typed(tmp_path: Path) -> No
     assert "已取消：没有收掉旧端口" in text
     assert "firewall.delete:22" not in host.calls.entries
     assert "runner:systemctl reboot" not in host.calls.entries
+
+
+def test_install_always_offers_the_closing_reboot(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr")  # 没有待重启标记，也没有旧端口
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "1", "REBOOT"], secrets=[_CF_TOKEN])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    text = out.getvalue() + "".join(io.written)
+    assert code == 0, err.getvalue() or text
+    # 安装完成后重启是必做项，与是否待激活内核无关。
+    assert "安装完成后需要重启一次" in text
+    assert "runner:systemctl reboot" in host.calls.entries
+    assert not any(entry.startswith("firewall.delete") for entry in host.calls.entries)

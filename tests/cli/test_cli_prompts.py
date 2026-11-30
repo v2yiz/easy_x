@@ -54,7 +54,7 @@ def _install(
     host: _Host, lines: list[str], secrets: list[str], *extra: str
 ) -> tuple[int, str, str, _FakeIO]:
     """Run one scripted interactive install and return its exit code, streams and prompt log."""
-    io = _FakeIO(tty=True, lines=lines, secrets=secrets)
+    io = _FakeIO(tty=True, lines=[*lines, ""], secrets=secrets)
     out = StringIO()
     err = StringIO()
     code = main(
@@ -217,7 +217,7 @@ def test_install_text_output_discloses_the_subscription_links(tmp_path: Path) ->
         ["install"],
         container=host.container,
         is_root=lambda: True,
-        io=_FakeIO(tty=True, lines=_MODE_TWO_ANSWERS, secrets=[_CF_TOKEN]),
+        io=_FakeIO(tty=True, lines=[*_MODE_TWO_ANSWERS, ""], secrets=[_CF_TOKEN]),
         stdout=out,
         stderr=err,
     )
