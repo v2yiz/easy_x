@@ -236,12 +236,23 @@ def _cmd_init(
         chosen = prompt_ssh_port(
             io, current_ports=current_ports, listening_ports=listening_ports
         )
-        result = host_init.HostInitResult(marker=existing, status="already_initialized")
-        if chosen is not None and chosen != existing.ssh_port:
+        # 标记与 drop-in 可能因为上轮中断而对不上；“保持现状”按 sshd 实际监听的端口对齐，
+        # 否则 install/apply 的前置校验会一直被这条不一致挡住。
+        try:
+            host_init.require_initialized(container)
+            consistent = True
+        except ConfigError:
+            consistent = False
+        target = chosen if chosen is not None else (None if consistent else min(current_ports))
+        if target is not None and not (
+            target == existing.ssh_port and target in current_ports
+        ):
             result = host_init.HostInitResult(
-                marker=host_init.change_ssh_port(container, port=chosen),
+                marker=host_init.change_ssh_port(container, port=target),
                 status="ssh_port_changed",
             )
+        else:
+            result = host_init.HostInitResult(marker=existing, status="already_initialized")
     marker = result.marker
     if args.json:
         _write_json(

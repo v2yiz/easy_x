@@ -193,3 +193,39 @@ def test_init_refuses_a_port_another_service_already_listens_on(tmp_path: Path) 
     # 放行与切换都不能发生：否则 sshd 绑定失败时可能把自己锁在外面。
     assert ("ufw", "allow", "22222/tcp", "comment", "easy_x-managed") not in host.runner.calls
     assert not host.paths.host_init_marker_file.exists()
+
+
+def test_keeping_the_current_port_realigns_a_marker_after_an_interrupted_switch(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _init(host, tcp_acceleration="bbr")  # 标记里 ssh_port 为空
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    drop_in.parent.mkdir(parents=True, exist_ok=True)
+    drop_in.write_text("Port 22222\n", encoding="utf-8")
+
+    # 上一轮切完端口但标记没落盘：install/apply 会被这条不一致挡住。
+    with pytest.raises(ConfigError):
+        host_init.require_initialized(host.container)
+
+    updated = host_init.change_ssh_port(host.container, port=22222)
+
+    assert updated.ssh_port == 22222
+    assert host_init.require_initialized(host.container).ssh_port == 22222
+
+
+def test_change_ssh_port_records_the_new_port_even_when_a_later_check_fails(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _init(host, tcp_acceleration="bbr")
+    host.runner.ufw_active = False
+
+    with pytest.raises(ConfigError) as excinfo:
+        host_init.change_ssh_port(host.container, port=22222)
+
+    assert "UFW 未启用" in str(excinfo.value)
+    marker = json.loads(host.paths.host_init_marker_file.read_text(encoding="utf-8"))
+    assert marker["ssh_port"] == 22222
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    assert drop_in.read_text(encoding="utf-8") == "Port 22222\n"

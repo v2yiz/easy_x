@@ -325,30 +325,37 @@ def run_init(
 
 
 def change_ssh_port(container: ServiceContainer, *, port: int) -> HostInitMarker:
-    """Move sshd to another port on an initialized host and record it in the marker.
+    """Move sshd to ``port`` on an initialized host and record it in the marker.
 
     The UFW rule goes in before sshd switches, exactly like the first initialization, so a
-    failed reload never leaves both the old and the new port unreachable.
+    failed reload never leaves both the old and the new port unreachable. The marker is
+    written as soon as the port is really listening: another invariant that drifted must
+    not leave the marker pointing at a port sshd no longer uses, or the next ``install``
+    would be blocked by a marker/drop-in mismatch that only ``init`` can repair.
     """
     if isinstance(port, bool) or not 1 <= port <= 65535:
         raise UserInputError("ssh_port 必须是 1..65535 的整数")
     paths = container.paths
     store = StateStore(container.fs, paths)
     with container.lock.acquire(paths.runtime_write_lock):
-        marker = require_initialized(container)
-        if port == marker.ssh_port:
-            return marker
+        marker = store.load_host_init_marker()
+        if marker is None:
+            raise StateError(
+                f"未完成服务器初始化：缺少 {paths.host_init_marker_file}；"
+                "请先执行 sudo easy_x init"
+            )
         current = current_ssh_ports(container)
-        if port not in current:
-            if port in listening_tcp_ports(container):
-                raise ConfigError(f"SSH 端口 {port} 已被本机其它服务监听，拒绝迁移")
-            container.host_init.assert_ssh_port_changeable()
-        container.firewall.allow_tcp_port(port)
-        container.host_init.configure_ssh_port(port)
-        for listening in current_ssh_ports(container):
-            container.firewall.allow_tcp_port(listening)
-        container.host_init.configure_fail2ban(ssh_port=port)
+        if port != marker.ssh_port or port not in current:
+            if port not in current:
+                if port in listening_tcp_ports(container):
+                    raise ConfigError(f"SSH 端口 {port} 已被本机其它服务监听，拒绝迁移")
+                container.host_init.assert_ssh_port_changeable()
+            container.firewall.allow_tcp_port(port)
+            container.host_init.configure_ssh_port(port)
+            for listening in current_ssh_ports(container):
+                container.firewall.allow_tcp_port(listening)
+            container.host_init.configure_fail2ban(ssh_port=port)
         updated = replace(marker, ssh_port=port)
-        _verify_initialized(container, updated)
         store.save_host_init_marker(updated)
+        _verify_initialized(container, updated)
         return updated
