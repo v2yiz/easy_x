@@ -1,8 +1,10 @@
 """Interactive prompts, hidden secret input and the injectable CLI terminal surface."""
 
+import contextlib
 import getpass
 import json
 import os
+import re
 import secrets
 import sys
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -29,6 +31,22 @@ from easy_x.domain.validators import (
 )
 from easy_x.ports.system import HttpClient
 
+# 导入即启用行编辑：没有 readline 时 input() 走 stdio 整行读，方向键、Ctrl-U
+# 与粘贴标记会作为字面转义文本混进输入值（easy_all 的 read -e 同理）。
+with contextlib.suppress(ImportError):  # pragma: no cover - 精简镜像可能不带 readline
+    import readline  # noqa: F401
+
+# 终端把光标键/括号粘贴标记一次一个字节交过来，它们是 CSI（ESC [ … 终止符，
+# 终止符除此之外还有 '~'）或 SS3（ESC O …）；剔除后再清掉残留控制字符，
+# 只保留行内的制表符与换行（多行粘贴的 JSON 需要保留换行）。
+_TERMINAL_ESCAPES = re.compile(r"\x1b\[[0-9;?]*[~A-Za-z]|\x1bO[A-Za-z]")
+_TERMINAL_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _strip_terminal_input(value: str) -> str:
+    """Drop the escape/control bytes the terminal hands over with the typed line."""
+    return _TERMINAL_CONTROL_CHARS.sub("", _TERMINAL_ESCAPES.sub("", value))
+
 
 class PromptIO(Protocol):
     """Terminal surface the CLI talks to, injectable so tests never block on stdin."""
@@ -52,14 +70,19 @@ class StdioPromptIO:
 
     def read_line(self, label: str) -> str:
         self.write(label)
+        # 只有终端同时承载 stdout 时才借用 readline：它把回显写到 stdout，
+        # stdout 被重定向时按键会混进文件（--json 的输出就会被撕开）。
         try:
-            return input()
+            line = input() if sys.stdout.isatty() else sys.stdin.readline()
         except EOFError as exc:
             raise UserInputError("标准输入已关闭，无法读取交互输入") from exc
+        if not line:
+            raise UserInputError("标准输入已关闭，无法读取交互输入")
+        return _strip_terminal_input(line.removesuffix("\n"))
 
     def read_secret(self, label: str) -> str:
         try:
-            return getpass.getpass(label)
+            return _strip_terminal_input(getpass.getpass(label))
         except EOFError as exc:
             raise UserInputError("标准输入已关闭，无法读取密钥输入") from exc
 

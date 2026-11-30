@@ -14,7 +14,7 @@
 已由 `bootstrap.sh` 安装的主机可直接用内置命令更新（等价于在安装目录里跑一遍 `bootstrap.sh`）：
 ```bash
 sudo easy_x upgrade              # 默认跟随 main
-sudo easy_x upgrade --ref v0.8.4 # 锁到发版 tag（每个发版都有 tag）
+sudo easy_x upgrade --ref v0.8.5 # 锁到发版 tag（每个发版都有 tag）
 ```
 `upgrade` 只原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，**不改** `/etc/easy_x/state.json`、证书与云端资源；完成后按需执行 `sudo easy_x apply`（仅本机重建）或 `sudo easy_x apply-cloud`（同步云端）。当前进程仍是旧代码，后续 `easy_x` 命令才走新版本。源码目录缺失 `bootstrap.sh`（例如不是经它安装）时会直接报错退出，请改用下面的 curl 入口。
 
@@ -150,6 +150,7 @@ sudo easy_x edit-sub --config-file /path/to/sub-config.json
 ```
 - **安装期多用户入口**：`easy_x install` 的「订阅访问密码」可输入单个 8-128 位 Token（回车自动生成），也可粘贴多用户 JSON `{"user1": "token1", "user2": "token2"}`——单行或多行均可，粘贴完整后自动识别（多行未闭合时空行结束并报错重来）。这是唯一的安装期 Token 入口；安装后增删改用户 Token 一律走 `edit-sub`。
 - **订阅访问密码的输入方式**：安装时明文回显，会留在终端回滚缓冲中；安装期没有环境变量或参数入口，介意的话装完后用 `easy_x edit-sub` 轮换 Token。
+- **交互提示的行编辑与转义序列**：提示行支持行编辑（方向键、Ctrl-U 等由 readline 处理），光标键与括号粘贴标记不会被当成答案内容（终端回传的 CSI/SS3 与残留控制字符在读取时就剔除）；stdout 被重定向（如 `sudo easy_x install | tee install.log`）时退回普通整行读取，行编辑不可用但读取结果一致。
 - **配置结构**：`allowedTokens` 为用户名到 Token 的映射，`nodes` 为外部聚合节点数组（仅支持 `vless`：`reality`/`tcp` 与 `tls`/`xhttp`；模板示例见 `src/easy_x/templates/aggregation.example.json`），CLI 会先加载 `state.json` 中的本地节点名并通过 `validate_subscription_config` 校验（阻止重名冲突；IPv4 字面量的 host 还会拦私网与保留网段，域名形式不做解析校验）。发布成功后才持久化到 `state.json`。
 - **熔断态与检查点**（仅模式 1）：`edit-sub` 会先读取 `/var/lib/easy_x/cdn-traffic.json`。检查点已完整落实（`enforced=true`）时，发布沿用其 `blocked` 目标——熔断期间编辑订阅**不会解除 CDN 阻断**，Caddy 仍返回 `503`，且不会额外重载 Xray；检查点未落实（`enforced=false`）时，会先完成订阅头、Xray、Caddy/订阅的双侧收敛并置 `enforced=true`，再保存新 `state.json`。任意一步失败都不会写入新 `state.json`，修复后重试同一份配置即可。模式 2 不读取也不服从该文件。若 `/var/lib/easy_x/cdn-traffic.json` 损坏导致读取失败，`edit-sub` 会拒绝执行，可按 §6.2 排查。
 - **CDN 优选地址配置**（全模式）：顶层添加 `"cdnEdgeAddress": "优选域名"`，发布后订阅产物即刻生效；移除该字段则恢复默认节点域名。

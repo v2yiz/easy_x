@@ -1,13 +1,15 @@
 """Tests split from orig_cli.py."""
 
+import getpass
 import json
+import sys
 from io import StringIO
 from pathlib import Path
 
 import pytest
 
 from easy_x.cli.app import main
-from easy_x.cli.prompts import prompt_grub_pc
+from easy_x.cli.prompts import StdioPromptIO, prompt_grub_pc
 from easy_x.domain.models import (
     SecretStr,
 )
@@ -239,3 +241,28 @@ def test_prompt_grub_pc_defaults_to_skipping_and_accepts_an_explicit_disk() -> N
     assert "本机磁盘：/dev/vda" in rendered
     assert "输入无效：请填写整盘设备路径，如 /dev/vda" in rendered
     assert "输入无效：请输入 1 或 2" in rendered
+
+
+def test_terminal_input_drops_escape_sequences_from_typed_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """方向键与粘贴标记不能跟着答案一起进校验与状态（参见 easy_all 的同名处理）。"""
+    stdin = StdioPromptIO()
+    # stdout 不是终端（管道/重定向）：走整行读，终端直接把转义序列交上来。
+    monkeypatch.setattr(sys, "stdin", StringIO("node\x1b[D.example.com\r\n"))
+    assert stdin.read_line("直连域名: ") == "node.example.com"
+    # stdout 是终端时 input() 挂着 readline，残留的括号粘贴标记同样要被剔除。
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda: "\x1b[200~token-1234567\x1b[201~")
+    assert stdin.read_line("订阅访问密码: ") == "token-1234567"
+    # 隐藏输入走 getpass（自己读 /dev/tty），同样只留可打印内容。
+    monkeypatch.setattr(getpass, "getpass", lambda label: "\x1b[201~s3cret\r")
+    assert stdin.read_secret("Cloudflare API Token: ") == "s3cret"
+
+
+def test_prompt_layer_enables_terminal_line_editing() -> None:
+    """行编辑交给 readline：方向键/Ctrl-U 不再作为字面转义文本插入输入值。"""
+    import easy_x.cli.prompts as prompts
+
+    # 真行为要真终端才能验；这里守住唯一入口——提示层必须把那套行编辑拉进来。
+    assert hasattr(prompts, "readline")
