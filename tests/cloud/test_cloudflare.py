@@ -220,6 +220,11 @@ def test_cloudflare_upsert_dns_record_takes_over_a_foreign_record_when_confirmed
         }
     )
     asked: list[tuple[DnsRecord, str]] = []
+
+    def _record_takeover(existing: DnsRecord, new_content: str) -> bool:
+        asked.append((existing, new_content))
+        return True
+
     record = CloudflareAdapter(http).upsert_dns_record(
         _CF_TOKEN,
         "zone-1",
@@ -227,9 +232,7 @@ def test_cloudflare_upsert_dns_record_takes_over_a_foreign_record_when_confirmed
         name="cdn.example.com",
         content="198.51.100.7",
         proxied=True,
-        confirm_takeover=lambda existing, new_content: (
-            asked.append((existing, new_content)) or True
-        ),
+        confirm_takeover=_record_takeover,
     )
     assert record.content == "198.51.100.7"
     assert http.methods() == ["GET", "PATCH"]
