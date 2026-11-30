@@ -233,6 +233,10 @@ def _cmd_install(
     tcp_acceleration, ssh_port = _parse_init_options(args)
     if StateStore(container.fs, container.paths).state_exists():
         raise StateError("已存在 state.json，拒绝覆盖已安装节点")
+    # 主机初始化是否可用不依赖交互答案：先校验，避免填完凭据才被拒。
+    host_init.assert_init_ready(
+        container, tcp_acceleration=tcp_acceleration, ssh_port=ssh_port
+    )
     answers = collect_install_answers(io, vars(args), http=container.http)
     result = install.run_install(
         container,

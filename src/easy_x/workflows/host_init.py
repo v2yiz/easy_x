@@ -1,6 +1,8 @@
 """Host initialization: the baseline that survives every application deployment."""
 
+import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from easy_x.domain.constants import HOST_INIT_SCHEMA_VERSION
@@ -14,10 +16,20 @@ from easy_x.workflows.container import (
 )
 from easy_x.workflows.state_store import StateStore
 
-_UNKNOWN_MODE_ERROR = (
-    "未显式指定 TCP 加速模式；请显式传入 --tcp-acceleration skyline|bbr|default，"
-    "已有 SSH drop-in 时还需同时传入 --ssh-port <当前端口>"
-)
+_DROPIN_PORT_RE = re.compile(r"(?m)^\s*Port\s+(\d+)\s*$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class _DropIn:
+    """The easy_x SSH port drop-in as it exists on disk."""
+
+    path: Path
+    ports: tuple[int, ...]
+
+    @property
+    def port_hint(self) -> str:
+        """The port an operator can pass back, or a readable placeholder."""
+        return "或".join(str(port) for port in self.ports) or "<当前 sshd 端口>"
 
 
 @dataclass(frozen=True)
@@ -70,6 +82,123 @@ def _verify_initialized(container: ServiceContainer, marker: HostInitMarker) -> 
     container.firewall.verify_initialized(container.paths.ufw_snapshot_file)
 
 
+def _read_drop_in(container: ServiceContainer) -> _DropIn | None:
+    """The SSH port drop-in when easy_x already migrated the port on this host."""
+    path = container.host_init.sshd_dropin_path
+    if not container.fs.exists(path):
+        return None
+    try:
+        text = container.fs.read_text(path)
+    except (OSError, UnicodeDecodeError):
+        text = ""
+    return _DropIn(
+        path=path,
+        ports=tuple(dict.fromkeys(int(entry) for entry in _DROPIN_PORT_RE.findall(text))),
+    )
+
+
+def _assert_mode_unchanged(
+    marker: HostInitMarker, tcp_acceleration: TcpAcceleration | None
+) -> None:
+    if tcp_acceleration is not None and tcp_acceleration != marker.tcp_acceleration:
+        raise UserInputError("初始化标记已固定 TCP 加速模式，不支持通过 init 切换")
+
+
+def _assert_ssh_port_unchanged(marker: HostInitMarker, ssh_port: int | None) -> None:
+    if ssh_port is not None and ssh_port != marker.ssh_port:
+        raise UserInputError("SSH 端口参数与现有标记不一致，不支持直接变更已固定的 SSH 端口")
+
+
+def _resolve_mode(
+    container: ServiceContainer,
+    store: StateStore,
+    *,
+    marker: HostInitMarker | None,
+    marker_broken: bool,
+    tcp_acceleration: TcpAcceleration | None,
+) -> TcpAcceleration:
+    """The mode this run will apply, refusing a silent default over leftovers."""
+    configured = tcp_acceleration or (None if marker is None else marker.tcp_acceleration)
+    if configured is not None:
+        return configured
+    paths = container.paths
+    leftovers = [
+        label
+        for label, present in (
+            (f"初始化标记 {paths.host_init_marker_file.name} 损坏", marker_broken),
+            (
+                f"安装进度 {paths.install_progress_file.name} 残留",
+                store.load_progress() is not None,
+            ),
+            (
+                f"防火墙装前快照 {paths.ufw_snapshot_file.name} 残留",
+                container.fs.exists(paths.ufw_snapshot_file),
+            ),
+        )
+        if present
+    ]
+    if not leftovers:
+        return "skyline"
+    # 半途失败会留下装前快照但没有标记：没有显式模式时不能静默回落 skyline。
+    drop_in = _read_drop_in(container)
+    ssh_port_note = (
+        f"；已存在 {drop_in.path}，还需同时传入 --ssh-port {drop_in.port_hint}"
+        if drop_in is not None
+        else ""
+    )
+    raise UserInputError(
+        "未显式指定 TCP 加速模式：检测到半途中断的初始化残留"
+        f"（{'、'.join(leftovers)}），不会默认回落 skyline；"
+        "请显式传入 --tcp-acceleration skyline|bbr|default 后重跑" + ssh_port_note
+    )
+
+
+def _assert_ssh_port_replay(
+    container: ServiceContainer, *, marker: HostInitMarker | None, ssh_port: int | None
+) -> None:
+    """Refuse to guess the port once a drop-in exists, unless the operator replays it."""
+    drop_in = _read_drop_in(container)
+    if drop_in is None or ssh_port is not None:
+        return
+    if marker is not None and marker.ssh_port is not None:
+        raise UserInputError(
+            f"检测到 {drop_in.path}；请显式传入 --ssh-port {marker.ssh_port} 以重放"
+            "（期望端口取自初始化标记）"
+        )
+    raise UserInputError(
+        f"检测到 {drop_in.path}；请显式传入 --ssh-port {drop_in.port_hint} 以修复"
+    )
+
+
+def assert_init_ready(
+    container: ServiceContainer,
+    *,
+    tcp_acceleration: TcpAcceleration | None = None,
+    ssh_port: int | None = None,
+) -> None:
+    """Refuse an unusable host before ``install`` asks for credentials.
+
+    Read-only mirror of what ``run_init`` enforces under the runtime lock: only the
+    uncertainties that block the whole run are checked, so the operator is not asked to
+    type every answer before being turned away. ``run_init`` stays authoritative.
+    """
+    store = StateStore(container.fs, container.paths)
+    marker = store.load_host_init_marker()
+    if marker is not None:
+        _assert_mode_unchanged(marker, tcp_acceleration)
+        _assert_ssh_port_unchanged(marker, ssh_port)
+        require_initialized(container)
+        return
+    _resolve_mode(
+        container,
+        store,
+        marker=None,
+        marker_broken=False,
+        tcp_acceleration=tcp_acceleration,
+    )
+    _assert_ssh_port_replay(container, marker=None, ssh_port=ssh_port)
+
+
 def run_init(
     container: ServiceContainer,
     *,
@@ -91,46 +220,27 @@ def run_init(
                 raise
             marker, marker_broken = None, True
         if marker is not None and not force:
-            if tcp_acceleration is not None and tcp_acceleration != marker.tcp_acceleration:
-                raise UserInputError("初始化标记已固定 TCP 加速模式，不支持通过 init 切换")
-            if ssh_port is not None and ssh_port != marker.ssh_port:
-                raise UserInputError(
-                    "SSH 端口参数与现有标记不一致，不支持直接变更已固定的 SSH 端口"
-                )
+            _assert_mode_unchanged(marker, tcp_acceleration)
+            _assert_ssh_port_unchanged(marker, ssh_port)
             return HostInitResult(
                 marker=require_initialized(container), status="already_initialized"
             )
-        if (
-            marker is not None
-            and tcp_acceleration is not None
-            and tcp_acceleration != marker.tcp_acceleration
-        ):
-            raise UserInputError("初始化标记已固定 TCP 加速模式，不支持通过 init 切换")
-        configured = tcp_acceleration or (None if marker is None else marker.tcp_acceleration)
-        if configured is None and (
-            marker_broken
-            or store.load_progress() is not None
-            or container.fs.exists(paths.ufw_snapshot_file)
-        ):
-            # 半途失败会留下装前快照但没有标记：没有显式模式时不能静默回落 skyline。
-            raise UserInputError(_UNKNOWN_MODE_ERROR)
-        mode: TcpAcceleration = configured if configured is not None else "skyline"
+        if marker is not None:
+            _assert_mode_unchanged(marker, tcp_acceleration)
+        mode = _resolve_mode(
+            container,
+            store,
+            marker=marker,
+            marker_broken=marker_broken,
+            tcp_acceleration=tcp_acceleration,
+        )
         validate_tcp_acceleration(mode)
         if ssh_port is not None and (isinstance(ssh_port, bool) or not 1 <= ssh_port <= 65535):
             raise UserInputError("ssh_port 必须是 1..65535 的整数")
         effective_port = (
             ssh_port if ssh_port is not None else (marker.ssh_port if marker is not None else None)
         )
-        drop_in = container.host_init.sshd_dropin_path
-        if container.fs.exists(drop_in) and ssh_port is None:
-            if marker is not None and marker.ssh_port is not None:
-                raise UserInputError(
-                    f"检测到 {drop_in}；请显式传入 --ssh-port {marker.ssh_port} 以重放"
-                    "（期望端口取自初始化标记）"
-                )
-            raise UserInputError(
-                f"检测到 {drop_in}；请显式传入 --ssh-port <当前端口> 以修复"
-            )
+        _assert_ssh_port_replay(container, marker=marker, ssh_port=ssh_port)
         if ssh_port is not None and ssh_port not in current_ssh_ports(container):
             container.host_init.assert_ssh_port_changeable()
         warnings: list[str] = []

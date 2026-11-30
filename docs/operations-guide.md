@@ -63,9 +63,9 @@ sudo easy_x apply-cloud
 
 ## 3. 系统初始化（`easy_x init`）、TCP 加速与 SSH 端口
 
-主机初始化会在首次 `sudo easy_x install` 时自动完成（也可单独执行 `sudo easy_x init` 预先初始化或修复）：写入基础 apt 包、UFW 装前快照、IPv6/TCP 加速、Swap、SSH 端口迁移、Fail2ban 与 UFW 启用，复核通过后保存 `/var/lib/easy_x/host-init.json`；若主机已存在初始化标记，再次执行 `install` 会校验该标记与运行态不变量（漂移或参数冲突时拒绝）。`uninstall` 与 `cleanup-partial` 只回滚节点侧，初始化产物（Swap、`/etc/sysctl.d/99-easy_x.conf`、Skyline/Zabbly/qdisc、SSH drop-in、Fail2ban jail、UFW 基线与装前快照、全部 apt 包、初始化标记）一律保留，因此卸载后可直接重跑 `install`。
+主机初始化会在首次 `sudo easy_x install` 时自动完成（也可单独执行 `sudo easy_x init` 预先初始化或修复）：写入基础 apt 包、UFW 装前快照、IPv6/TCP 加速、Swap、SSH 端口迁移、Fail2ban 与 UFW 启用，复核通过后保存 `/var/lib/easy_x/host-init.json`；若主机已存在初始化标记，再次执行 `install` 会校验该标记与运行态不变量（漂移或参数冲突时拒绝）。`install` 在进入交互提问之前先做一次只读前置校验（标记、半成品残留、SSH 端口 drop-in），主机不满足条件时立即退出，不会让人填完凭据才被拒。`uninstall` 与 `cleanup-partial` 只回滚节点侧，初始化产物（Swap、`/etc/sysctl.d/99-easy_x.conf`、Skyline/Zabbly/qdisc、SSH drop-in、Fail2ban jail、UFW 基线与装前快照、全部 apt 包、初始化标记）一律保留，因此卸载后可直接重跑 `install`。
 
-- **半途初始化边界**：不支持借 `init` 在 `skyline`/`bbr`/`default` 之间切换。半途失败（例如 apt 或 sysctl 中途出错）会留下 UFW 装前快照但没有初始化标记；此时无参重跑 `install` / `init` **不会**默认回落 `skyline`，而是要求显式传 `--tcp-acceleration`。
+- **半途初始化边界**：不支持借 `init` 在 `skyline`/`bbr`/`default` 之间切换。半途失败（例如 apt 或 sysctl 中途出错）会留下 UFW 装前快照但没有初始化标记；此时无参重跑 `install` / `init` **不会**默认回落 `skyline`，报错会列出检测到的残留文件（`ufw-preinstall.snapshot.json` / `install-progress.json` / 损坏的 `host-init.json`）并要求显式传 `--tcp-acceleration`，例如 `sudo easy_x install --tcp-acceleration skyline`；若此前已迁移过 SSH 端口（存在 `99-easy_x-port.conf`），报错会一并给出应传的 `--ssh-port`。
 
 - **TCP 加速（默认 Skyline Speeder）**：首次 `install` / `init` 默认 `--tcp-acceleration skyline`，安装 Skyline Speeder `v0.5.1` 并将拥塞控制切到 `skyline_cc`，同时把默认出口网卡的根队列替换为 `fq`（可逆队列才会替换，改动前快照保存在 `/var/lib/easy_x/qdisc-backups/`）。
   - **内核低于 6.12**：先按 `/etc/os-release` 的发行版代号配置 Zabbly 6.12+ LTS 内核源（启用 UEFI Secure Boot 的主机会拒绝安装未签名内核），然后写入 `/var/lib/easy_x/kernel-reboot-required` 与 `easy_x-skyline-setup.service`。重启后执行 `sudo easy_x tcp-resume`（该单元也会在开机时自动执行）完成 Skyline 安装；若重启后内核仍低于 6.12，`tcp-resume` 直接报错而不会再次触发内核升级。

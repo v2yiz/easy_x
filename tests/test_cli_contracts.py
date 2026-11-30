@@ -1150,6 +1150,33 @@ def test_install_auto_initializes_uninitialized_host(tmp_path: Path) -> None:
     assert host.paths.state_file.exists()
 
 
+def test_install_checks_the_host_before_asking_for_credentials(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.paths.ufw_snapshot_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.ufw_snapshot_file.write_text("{}", encoding="utf-8")
+
+    # tty=True 且没有脚本化答案：任何提问都会抛 AssertionError，故成功断言即证明未提问。
+    code, out, err = _run(_install_argv("--protocol", "reality-cloudflare"), host=host, tty=True)
+
+    assert code == 2, err or out
+    assert "未显式指定 TCP 加速模式" in json.loads(out)["error"]
+    assert not host.paths.install_progress_file.exists()
+
+
+def test_install_reports_the_ssh_drop_in_port_before_asking_for_credentials(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    drop_in.parent.mkdir(parents=True, exist_ok=True)
+    drop_in.write_text("Port 22222\n", encoding="utf-8")
+
+    code, out, err = _run(_install_argv("--protocol", "reality-cloudflare"), host=host, tty=True)
+
+    assert code == 2, err or out
+    assert "--ssh-port 22222" in json.loads(out)["error"]
+
+
 def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     io = _FakeIO(

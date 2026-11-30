@@ -2574,10 +2574,35 @@ def test_init_requires_an_explicit_mode_after_a_half_finished_run(tmp_path: Path
     host.paths.ufw_snapshot_file.parent.mkdir(parents=True, exist_ok=True)
     host.paths.ufw_snapshot_file.write_text("{}", encoding="utf-8")
 
-    with pytest.raises(UserInputError, match="未显式指定 TCP 加速模式"):
+    with pytest.raises(UserInputError) as excinfo:
         host_init.run_init(host.container)
 
+    message = str(excinfo.value)
+    assert message.startswith("未显式指定 TCP 加速模式")
+    assert host.paths.ufw_snapshot_file.name in message
+    assert "--tcp-acceleration skyline|bbr|default" in message
+    # 没有 SSH drop-in 时不能提 --ssh-port，否则用户会传一个无效参数。
+    assert "--ssh-port" not in message
     assert not host.paths.host_init_marker_file.exists()
+
+
+def test_init_names_the_drop_in_port_when_the_mode_and_port_are_both_missing(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    drop_in.parent.mkdir(parents=True, exist_ok=True)
+    drop_in.write_text("Port 22222\n", encoding="utf-8")
+    host.paths.ufw_snapshot_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.ufw_snapshot_file.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(UserInputError) as excinfo:
+        host_init.run_init(host.container)
+    assert "--ssh-port 22222" in str(excinfo.value)
+
+    with pytest.raises(UserInputError) as excinfo:
+        host_init.run_init(host.container, tcp_acceleration="bbr")
+    assert "--ssh-port 22222" in str(excinfo.value)
 
 
 def test_apply_local_fails_acceptance_when_the_certificate_lineage_is_gone(

@@ -16,7 +16,10 @@ from easy_x.paths import PathLayout
 from easy_x.ports.system import FileStore
 
 _SECRET_MODE = 0o600
-_MARKER_HINT = "请修复 {path}，或执行 sudo easy_x init --force 重建初始化标记"
+_MARKER_HINT = (
+    "请修复 {path}，或执行 sudo easy_x init --force "
+    "--tcp-acceleration <skyline|bbr|default> 重建初始化标记"
+)
 
 
 class StateStore:
@@ -50,7 +53,7 @@ class StateStore:
         except OSError as exc:
             raise ConfigError(
                 f"服务器初始化校验失败：无法读取 {path}：{exc}；"
-                "请执行 sudo easy_x init --force 修复后重试"
+                f"{_MARKER_HINT.format(path=path)}"
             ) from exc
         try:
             loaded: object = json.loads(text)
@@ -58,8 +61,8 @@ class StateStore:
             raise StateError(f"初始化标记无效：{exc}；{_MARKER_HINT.format(path=path)}") from exc
         if not isinstance(loaded, Mapping):
             raise StateError(
-                f"初始化标记无效：host init marker must be a JSON object；请修复 {path}，"
-                "或执行 sudo easy_x init --force 重建初始化标记"
+                f"初始化标记无效：host init marker must be a JSON object；"
+                f"{_MARKER_HINT.format(path=path)}"
             )
         try:
             return HostInitMarker.from_json_dict(loaded)
