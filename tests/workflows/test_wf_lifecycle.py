@@ -48,6 +48,26 @@ def test_apply_local_never_calls_the_cloud(tmp_path: Path) -> None:
     assert host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service") == 1
 
 
+def test_apply_local_still_fails_when_caddy_never_binds(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFLARE)
+    # 一直不就绪也不能变成无限等待：轮询用完即按原样报 listen_9443 失败。
+    host.runner.caddy_bind_lag_samples = 10_000
+    host.runner.calls.clear()
+    with pytest.raises(VerificationError, match="listen_9443"):
+        lifecycle.apply_local(host.container)
+    assert host.runner.count("ss", "-ltnH") == 25
+
+
+def test_apply_local_waits_for_caddy_listeners_before_accepting(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFLARE)
+    # Caddy 重启后还要被抽样几次才真正监听 9443：验收要等它就绪，而不是直接判死回滚。
+    host.runner.caddy_bind_lag_samples = 3
+    published = lifecycle.apply_local(host.container)
+    assert published.written_files
+
+
 def test_edit_subscription_publishes_then_persists(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFLARE)

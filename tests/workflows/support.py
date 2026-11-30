@@ -15,6 +15,7 @@ from easy_x.adapters.lock import FlockLockProvider
 from easy_x.domain.constants import (
     INSTALL_PROGRESS_SCHEMA_VERSION,
     PORT_LOCAL_CDN_BACKEND,
+    PORT_LOCAL_REALITY_CAMOUFLAGE,
 )
 from easy_x.domain.errors import (
     CloudApiError,
@@ -125,6 +126,8 @@ class _Runner:
         self.enabled: set[str] = set()
         self.fail_matches: list[str] = []
         self.listen_ports: set[int] = set()
+        # 服务重启后监听是异步的：模拟 Caddy 还要被抽样 N 次才真正监听它的端口。
+        self.caddy_bind_lag_samples = 0
         self.uplink_bytes = 1000
         self.downlink_bytes = 1000
         self.ufw_active = False
@@ -180,6 +183,8 @@ class _Runner:
         if args[:2] == ("systemctl", "reload-or-restart"):
             self.active.add(args[2])
             self._sync_proxy_ports(args[2])
+            if self.caddy_bind_lag_samples:
+                self.listen_ports.discard(PORT_LOCAL_REALITY_CAMOUFLAGE)
             return CommandResult(0, "", "")
         if args[:3] == ("iptables", "-t", "mangle") and "easy_x-cdn" in args:
             if "-L" in args:
@@ -188,6 +193,10 @@ class _Runner:
         if args[0] == "iptables":
             return CommandResult(0, "", "")
         if args[:2] == ("ss", "-ltnH"):
+            if self.caddy_bind_lag_samples:
+                self.caddy_bind_lag_samples -= 1
+                if self.caddy_bind_lag_samples == 0:
+                    self.listen_ports.add(PORT_LOCAL_REALITY_CAMOUFLAGE)
             listing = "".join(
                 f"LISTEN 0 4096 127.0.0.1:{port} 0.0.0.0:*\n" for port in sorted(self.listen_ports)
             )

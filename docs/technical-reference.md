@@ -53,7 +53,7 @@
 
 ## 3. 订阅分发与渲染
 
-订阅发布由 `workflows/subscription_txn.py` 事务执行（快照 → 纯函数渲染 → 核心配置结构校验 → 原子写入 → 重载/验收）：
+订阅发布由 `workflows/subscription_txn.py` 事务执行（快照 → 纯函数渲染 → 核心配置结构校验 → 原子写入 → 重载 → 验收；端口检查前最多轮询 25 次 × 0.2s 等监听就绪）：
 
 - **路径匹配**：Caddy 仅精准放行 `/subscribe` 与 `/sub`，带无效 Token 返回 `403`，其余路径返回 `404`，全部响应附带 `X-Robots-Tag: noindex, nofollow, noarchive`。
 - **多端自适应**：

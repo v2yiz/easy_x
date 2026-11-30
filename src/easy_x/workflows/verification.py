@@ -23,6 +23,10 @@ _SITE_PORTS: Mapping[ProtocolId, int] = {
     ProtocolId.REALITY_CLOUDFLARE: PORT_LOCAL_REALITY_CAMOUFLAGE,
 }
 
+# 端口就绪与 systemd 的 active 不同步：Type=simple 的单元一 fork 就报 active，监听是随后才绑上的。
+_READY_POLL_ATTEMPTS = 25
+_READY_POLL_SECONDS = 0.2
+
 _Check = tuple[str, bool, str]
 
 
@@ -43,6 +47,16 @@ def _origin_guard_headers(state: State) -> dict[str, str]:
     return {ORIGIN_KEY_HEADER: secret.reveal()}
 
 
+def _listening_ports(container: ServiceContainer) -> set[int]:
+    """Every TCP port `ss` reports as listening."""
+    ports: set[int] = set()
+    for line in container.runner.run(["ss", "-ltnH"]).stdout.splitlines():
+        tokens = line.split()
+        if len(tokens) >= 4 and tokens[3].rpartition(":")[2].isdigit():
+            ports.add(int(tokens[3].rpartition(":")[2]))
+    return ports
+
+
 def verify_local_deployment(
     container: ServiceContainer, state: State, *, blocked: bool = False
 ) -> VerificationReport:
@@ -61,16 +75,16 @@ def verify_local_deployment(
             container.proxy_unit(state),
         ),
     ]
-    listing = container.runner.run(["ss", "-ltnH"])
-    listening: set[int] = set()
-    for line in listing.stdout.splitlines():
-        tokens = line.split()
-        if len(tokens) >= 4 and tokens[3].rpartition(":")[2].isdigit():
-            listening.add(int(tokens[3].rpartition(":")[2]))
     skip_port = PORT_LOCAL_CDN_BACKEND if blocked else None
-    for port in required_listen_ports(state.protocol):
-        if port != skip_port:
-            checks.append((f"listen_{port}", port in listening, f"端口 {port} 未监听"))
+    required = [port for port in required_listen_ports(state.protocol) if port != skip_port]
+    listening = _listening_ports(container)
+    for _ in range(_READY_POLL_ATTEMPTS - 1):
+        if set(required) <= listening:
+            break
+        container.clock.sleep(_READY_POLL_SECONDS)
+        listening = _listening_ports(container)
+    for port in required:
+        checks.append((f"listen_{port}", port in listening, f"端口 {port} 未监听"))
     cert_topology = get_topology(state.protocol).cert_topology
     lineage = CERTBOT_LINEAGE_CDN if cert_topology == "split_le" else CERTBOT_LINEAGE_DIRECT
     info = container.certbot.read_cert_info(lineage)
