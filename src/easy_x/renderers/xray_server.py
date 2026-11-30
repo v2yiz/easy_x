@@ -42,11 +42,15 @@ def parse_xray_x25519_output(output: str) -> RealityKeypair:
     for line in output.splitlines():
         label, separator, value = line.partition(":")
         if separator:
-            fields.setdefault(label.replace(" ", "").lower(), value.strip())
+            # 新版把公钥标成 Password (PublicKey)：括号内注解不算字段名。
+            name = label.partition("(")[0].replace(" ", "").lower()
+            fields.setdefault(name, value.strip())
     private_key = fields.get("privatekey")
     chosen_public = fields.get("password") or fields.get("publickey")
     if not private_key or not chosen_public:
-        raise ValidationError("xray x25519 输出缺少私钥或公钥")
+        raise ValidationError(
+            f"xray x25519 输出缺少私钥或公钥（实际字段：{', '.join(sorted(fields)) or '无'}）"
+        )
     for candidate in (private_key, chosen_public):
         if REALITY_PUBLIC_KEY_RE.match(candidate) is None:
             raise ValidationError("xray x25519 输出的密钥格式无效")

@@ -328,6 +328,11 @@ def test_parse_xray_x25519_output() -> None:
     assert keypair.public_key == public
     assert keypair.private_key.reveal() == private
     assert str(keypair.private_key) == "***"
+    labelled = parse_xray_x25519_output(
+        f"PrivateKey: {private}\nPassword (PublicKey): {public}\nHash32: {'h' * 8}\n"
+    )
+    assert labelled.private_key.reveal() == private
+    assert labelled.public_key == public
     legacy = parse_xray_x25519_output(
         f"Private key: {private}\nPublic key: {public}\n"
     )
