@@ -141,6 +141,41 @@ def test_host_init_repairs_a_half_configured_dpkg_then_retries(tmp_path: Path) -
         "apt-get",
     ]
     assert runner.calls[3] == ("dpkg", "--configure", "-a")
+    assert not any(call[0] == "debconf-set-selections" for call in runner.calls)
+
+
+def test_host_init_answers_the_grub_pc_debconf_question_then_retries(tmp_path: Path) -> None:
+    upgrades = 0
+
+    def responder(argv: tuple[str, ...]) -> CommandResult:
+        nonlocal upgrades
+        if argv[:1] == ("apt-get",) and "upgrade" in argv:
+            upgrades += 1
+            if upgrades == 1:
+                return CommandResult(
+                    100,
+                    "dpkg: error processing package grub-pc (--configure):\n"
+                    " installed grub-pc package post-installation script subprocess "
+                    "returned error exit status 1\n",
+                    "E: Sub-process /usr/bin/dpkg returned an error code (1)\n",
+                )
+        return CommandResult(0, "", "")
+
+    runner = _RecordingRunner(responder)
+    warnings = _host_initializer(tmp_path, runner).install_apt_packages(["ufw"])
+    assert [call[0] for call in runner.calls] == [
+        "apt-get",
+        "apt-get",
+        "debconf-set-selections",
+        "dpkg",
+        "apt-get",
+        "apt-get",
+    ]
+    # 不替操作者猜引导盘：只作答“不写引导器”，不碰任何磁盘。
+    assert runner.inputs[2] == b"grub-pc grub-pc/install_devices_empty boolean true\n"
+    assert len(warnings) == 1
+    assert "grub-pc" in warnings[0]
+    assert "dpkg-reconfigure grub-pc" in warnings[0]
 
 
 def test_host_init_names_the_package_dpkg_could_not_configure(tmp_path: Path) -> None:

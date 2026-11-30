@@ -355,7 +355,9 @@ def run_install(
             packages.append("awscli")
         local_warnings: list[str] = []
         try:
-            container.host_init.install_apt_packages(tuple(packages))
+            local_warnings.extend(
+                container.host_init.install_apt_packages(tuple(packages))
+            )
             notify("已完成：系统依赖安装")
             # --- cloud provisioning ------------------------------------------------
             progress = journal.record_stage(progress, "cloud")

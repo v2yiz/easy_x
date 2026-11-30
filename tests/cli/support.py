@@ -317,8 +317,9 @@ class _HostInit:
         self._calls.add("host.swap")
         return False
 
-    def install_apt_packages(self, packages: Sequence[str]) -> None:
+    def install_apt_packages(self, packages: Sequence[str]) -> tuple[str, ...]:
         self._calls.add("host.apt")
+        return ()
 
     def configure_ipv4_and_bbr(self, *, enable_bbr: bool = True) -> None:
         self._calls.add(f"host.sysctl:{enable_bbr}")

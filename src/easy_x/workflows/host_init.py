@@ -259,7 +259,7 @@ def run_init(
         ]
         if mode == "skyline":
             packages.append("gnupg")
-        container.host_init.install_apt_packages(tuple(packages))
+        warnings.extend(container.host_init.install_apt_packages(tuple(packages)))
         container.host_init.configure_timezone_and_time_sync()
         snapshot = paths.ufw_snapshot_file
         if not container.fs.exists(snapshot):

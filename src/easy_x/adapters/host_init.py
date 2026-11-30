@@ -41,6 +41,14 @@ _APT_CONFFILE_OPTIONS = (
 )
 _APT_DETAIL_TAIL = 6
 _APT_DETAIL_LIMIT = 500
+_GRUB_PC_PACKAGE = "grub-pc"
+# grub-pc 的 postinst 在非交互会话里没人回答“装到哪个盘”就直接 exit 1（镜像模板常见）。
+# 按 debconf 里的“不写引导器”作答：不碰任何磁盘，只让配置通过。
+_GRUB_PC_SKIP_PRESEED = b"grub-pc grub-pc/install_devices_empty boolean true\n"
+_GRUB_PC_WARNING = (
+    "grub-pc 无法在非交互会话里确定引导盘：已按“不写引导器”跳过（不改动磁盘，"
+    "重启与内核升级不受影响）；需要重新写入引导器请执行 sudo dpkg-reconfigure grub-pc"
+)
 _IPV6_SETTINGS = (
     "net.ipv6.conf.all.disable_ipv6 = 1",
     "net.ipv6.conf.default.disable_ipv6 = 1",
@@ -123,34 +131,46 @@ class HostInitializer:
             )
         return created
 
-    def install_apt_packages(self, packages: Sequence[str]) -> None:
+    def install_apt_packages(self, packages: Sequence[str]) -> tuple[str, ...]:
+        """Install the base packages, returning the warnings the operator has to see."""
         if not packages:
-            return
+            return ()
         lock = ["-o", _APT_LOCK_WAIT, *_APT_CONFFILE_OPTIONS]
-        self._apt(["apt-get", *lock, "update"], timeout=600.0)
-        self._apt(["apt-get", *lock, "-y", "upgrade"], timeout=1800.0)
-        self._apt(
-            ["apt-get", *lock, "install", "-y", "--no-install-recommends", *packages],
-            timeout=600.0,
+        return tuple(
+            warning
+            for warning in (
+                self._apt(["apt-get", *lock, "update"], timeout=600.0),
+                self._apt(["apt-get", *lock, "-y", "upgrade"], timeout=1800.0),
+                self._apt(
+                    ["apt-get", *lock, "install", "-y", "--no-install-recommends", *packages],
+                    timeout=600.0,
+                ),
+            )
+            if warning is not None
         )
 
-    def _apt(self, argv: Sequence[str], *, timeout: float) -> None:
-        """Run one apt command, repairing a half-configured dpkg shipped by the image once.
+    def _apt(self, argv: Sequence[str], *, timeout: float) -> str | None:
+        """Run one apt command, repairing what a fresh image can get wrong.
 
         ``E: Sub-process /usr/bin/dpkg returned an error code (1)`` 大多来自镜像里没配完
-        的包：``dpkg --configure -a`` 修好后重试同一命令即可收敛，仍失败则把 dpkg 报的
-        包名带回给操作者。
+        的包：``dpkg --configure -a`` 修好后重试同一命令即可收敛；grub-pc 另需一个
+        debconf 答案。仍失败则把 dpkg 报的包名带回给操作者。返回需要上报的警告。
         """
         result = self._runner.run(argv, env=_APT_ENV, timeout=timeout)
         if result.returncode == 0:
-            return
+            return None
         detail = _apt_detail(result)
         repaired = "dpkg" in detail
+        grub_pc = _GRUB_PC_PACKAGE in detail
         if repaired:
+            if grub_pc:
+                self._runner.run(
+                    ["debconf-set-selections"], env=_APT_ENV, input_data=_GRUB_PC_SKIP_PRESEED
+                )
             self._runner.run(["dpkg", "--configure", "-a"], env=_APT_ENV, timeout=timeout)
             result = self._runner.run(argv, env=_APT_ENV, timeout=timeout)
             if result.returncode == 0:
-                return
+                return _GRUB_PC_WARNING if grub_pc else None
             detail = _apt_detail(result)
         raise ExternalCommandError(
             f"{argv[0]} failed with exit code {result.returncode}: {detail}；"
