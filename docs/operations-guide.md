@@ -80,7 +80,7 @@ sudo easy_x apply-cloud
 
 ## 3. 系统初始化（`easy_x init`）、TCP 加速与 SSH 端口
 
-主机初始化会在首次 `sudo easy_x install` 时自动完成（也可单独执行 `sudo easy_x init` 预先初始化或修复）：写入基础 apt 包、UFW 装前快照、IPv6/TCP 加速、Swap、SSH 端口迁移、Fail2ban 与 UFW 启用，复核通过后保存 `/var/lib/easy_x/host-init.json`；若主机已存在初始化标记，再次执行 `install` 会校验该标记与运行态不变量（漂移或参数冲突时拒绝）。`install` 在进入交互提问之前先做一次只读前置校验（标记、半成品残留、SSH 端口 drop-in），主机不满足条件时立即退出，不会让人填完凭据才被拒。`uninstall` 与 `cleanup-partial` 只回滚节点侧，初始化产物（Swap、`/etc/sysctl.d/99-easy_x.conf`、Skyline/Zabbly/qdisc、SSH drop-in、Fail2ban jail、UFW 基线与装前快照、全部 apt 包、初始化标记）一律保留，因此卸载后可直接重跑 `install`。
+主机初始化会在首次 `sudo easy_x install` 时自动完成（也可单独执行 `sudo easy_x init` 预先初始化或修复）：写入基础 apt 包、UFW 装前快照、IPv6/TCP 加速、Swap、SSH 端口、Fail2ban 与 UFW 启用，复核通过后保存 `/var/lib/easy_x/host-init.json`；由 `install` 触发时 SSH 端口保持现状，端口迁移只在单独运行 `easy_x init` 时进行（见下一节）；若主机已存在初始化标记，再次执行 `install` 会校验该标记与运行态不变量（漂移或参数冲突时拒绝）。`install` 在进入交互提问之前先做一次只读前置校验（标记、半成品残留、SSH 端口 drop-in），主机不满足条件时立即退出，不会让人填完凭据才被拒。`uninstall` 与 `cleanup-partial` 只回滚节点侧，初始化产物（Swap、`/etc/sysctl.d/99-easy_x.conf`、Skyline/Zabbly/qdisc、SSH drop-in、Fail2ban jail、UFW 基线与装前快照、全部 apt 包、初始化标记）一律保留，因此卸载后可直接重跑 `install`。
 
 - **半途初始化边界**：不支持借 `init` 在 `skyline`/`bbr`/`default` 之间切换。半途失败（例如 apt 或 sysctl 中途出错）会留下 UFW 装前快照但没有初始化标记；此时 `install` 的预检会拒绝继续，并列出检测到的残留文件（`ufw-preinstall.snapshot.json` / `install-progress.json` / 损坏的 `host-init.json`），提示先执行 `sudo easy_x init --force` 以当前状态重建基线，再重跑 `install`；`init` 自己会在问答里让你明确选择加速模式，不会静默回落 `skyline`。
 
@@ -225,7 +225,8 @@ easy_x hellogfw --help
 
 | 故障现象 | 排查方向与解决办法 |
 | :--- | :--- |
-| **SSH 断开后无法重连** | 检查云厂商安全组是否放通 SSH 端口；检查是否因密码多次输错被 Fail2ban 临时封禁。 |
+| **SSH 断开后无法重连** | 先确认端口：迁移过端口后用 `ssh -p 22222 <用户>@<IP>`（`sudo easy_x status` 与 `host-init.json` 的 `ssh_port` 可查）；再检查云厂商安全组是否放通该端口、是否因密码多次输错被 Fail2ban 临时封禁（`fail2ban-client status sshd`）。彻底连不上时用云控制台 VNC 登录后执行 `sudo ufw allow <旧端口>/tcp && sudo systemctl restart ssh` 回到旧端口。 |
+| **安装完成后功能没生效** | 安装结束的收尾菜单选了「稍后自己重启」：执行 `sudo reboot`（加速与内核改动需要重启一次），重启后 `sudo easy_x status` 复核。 |
 | **安装中断留下本机残留** | 若尚未生成 `state.json`，运行 `sudo easy_x cleanup-partial --yes` 回滚本机步骤；输出里的云端残留（DNS/CloudFront/ACM/Transform Rule）需另外 `sudo easy_x purge-cloud` 清理。 |
 | **报 `cloudflare record <fqdn> 不属于 easy_x`** | 该名字已有不带 `easy_x-managed` 注释的 DNS 记录（常见于旧工具或手工建的同名记录），默认拒绝覆盖。交互终端下重跑 `sudo easy_x install` / `sudo easy_x apply-cloud`，碰到该记录时会列出当前内容并询问是否接管，选 `y` 则覆盖并把它改成 `easy_x-managed` 归属记录（后续运行不再询问）；选 `n` 则保持原记录不变，请在 Cloudflare 控制台删除它或修改其注释。提示期间安装/收敛持有运行时写锁，并发的其它写命令会等锁直到超时（读命令不受影响）；模式 1 的流量守卫采样可能随之顺延一次。 |
 | **`uninstall` / `status` / `apply` 报 `invalid state document`** | `state.json` 被新契约拒绝，报错信息带违约字段名，按四类情形修正后重试：<br>① 外部节点 `path` 以 `/` 结尾或含空白/特殊字符：改为 `/xhttp-<随机串>` 这类无尾斜杠路径；<br>② 外部节点 `pbk` 不是合法 Reality 公钥：换成 43 字符 base64url 公钥；<br>③ `cdn_traffic_protection_gb <= 0`：改为正整数（默认 `985`）；<br>④ 节点名与本地节点冲突：重命名外部节点 `name`。`uninstall` 同样会读取 `state.json`，遇到拒绝时须先按提示修正再执行 `apply` / `uninstall`；若确定放弃本机状态文件，可先备份后删除 `/etc/easy_x/state.json`，再用 `sudo easy_x purge-cloud` 清理云端。 |
