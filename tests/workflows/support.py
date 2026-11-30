@@ -514,6 +514,18 @@ class _CloudFront:
         self.distributions[distribution.distribution_id] = distribution
         return distribution
 
+    def wait_distribution_deployed(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        distribution_id: str,
+        *,
+        timeout_seconds: float = 900.0,
+    ) -> None:
+        if "deploy" in self.failures:
+            raise CloudApiError("injected deployment failure")
+        self.calls.append(f"wait_deployed:{distribution_id}")
+
     def delete_distribution(
         self, access_key_id: str, secret_access_key: SecretStr, distribution_id: str
     ) -> None:

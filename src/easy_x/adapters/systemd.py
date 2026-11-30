@@ -5,8 +5,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from easy_x.adapters._common import is_systemd_active, run_checked
-from easy_x.domain.errors import ValidationError
-from easy_x.ports.system import CommandRunner, FileStore
+from easy_x.domain.errors import ExternalCommandError, ValidationError
+from easy_x.ports.system import CommandResult, CommandRunner, FileStore
 
 _UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9._@-]+\.(service|timer)\Z")
 
@@ -115,17 +115,17 @@ class SystemdManager:
             self._fs.write_atomic(target, payload, mode=0o644)
             targets.append(target)
         if targets:
-            run_checked(self._runner, ["systemctl", "daemon-reload"])
+            self._systemctl("daemon-reload")
         return tuple(targets)
 
     def enable(self, unit: str) -> None:
-        run_checked(self._runner, ["systemctl", "enable", unit])
+        self._systemctl("enable", unit)
 
     def enable_and_start(self, unit: str) -> None:
-        run_checked(self._runner, ["systemctl", "enable", "--now", unit])
+        self._systemctl("enable", "--now", unit)
 
     def reload_or_restart(self, unit: str) -> None:
-        run_checked(self._runner, ["systemctl", "reload-or-restart", unit])
+        self._systemctl("reload-or-restart", unit)
 
     def is_active(self, unit: str) -> bool:
         return is_systemd_active(self._runner, unit)
@@ -133,15 +133,13 @@ class SystemdManager:
     def stop_and_disable(self, unit: str, *, stop_first: bool = True) -> None:
         if _UNIT_NAME_RE.match(unit) is None:
             raise ValidationError(f"invalid systemd unit name: {unit}")
-        state = run_checked(
-            self._runner, ["systemctl", "show", "-p", "LoadState", "--value", unit]
-        )
+        state = self._systemctl("show", "-p", "LoadState", "--value", unit)
         if state.stdout.strip() == "not-found":
             return
         if stop_first:
-            run_checked(self._runner, ["systemctl", "disable", "--now", unit])
+            self._systemctl("disable", "--now", unit)
         else:
-            run_checked(self._runner, ["systemctl", "disable", unit])
+            self._systemctl("disable", unit)
 
     def remove_unit(self, unit: str, *, stop_first: bool = True) -> None:
         self.remove_units((unit,), stop_first=stop_first)
@@ -156,4 +154,11 @@ class SystemdManager:
             self._fs.remove(self._systemd_dir / unit)
             removed = True
         if removed:
-            run_checked(self._runner, ["systemctl", "daemon-reload"])
+            self._systemctl("daemon-reload")
+
+    def _systemctl(self, *args: str) -> CommandResult:
+        """Run one systemctl command: a failure names the exact command and unit."""
+        try:
+            return run_checked(self._runner, ["systemctl", *args])
+        except ExternalCommandError as exc:
+            raise ExternalCommandError(f"systemctl {' '.join(args)} 未能完成：{exc}") from None

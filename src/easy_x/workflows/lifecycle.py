@@ -10,7 +10,13 @@ from easy_x.domain.constants import (
     CERTBOT_LINEAGE_DIRECT,
     ORIGIN_KEY_HEADER,
 )
-from easy_x.domain.errors import ConfigError, StateError, UserInputError, ValidationError
+from easy_x.domain.errors import (
+    ConfigError,
+    StateError,
+    UserInputError,
+    ValidationError,
+    VerificationError,
+)
 from easy_x.domain.models import SecretStr, State
 from easy_x.domain.topology import ProtocolId, get_topology
 from easy_x.domain.validators import (
@@ -22,6 +28,7 @@ from easy_x.renderers import build_xray_cdn_uri, build_xray_reality_uri
 from easy_x.workflows._common import (
     converge_cloudfront_distribution,
     ensure_probe_log_ready,
+    reload_caddy,
 )
 from easy_x.workflows.container import (
     CADDY_UNIT,
@@ -42,6 +49,7 @@ from easy_x.workflows.traffic_guard import (
     quarantine_traffic_usage,
     read_traffic_usage,
 )
+from easy_x.workflows.verification import verify_public_deployment
 
 
 @dataclass(frozen=True)
@@ -66,9 +74,18 @@ class ShowSummary:
 
 
 def apply_local(
-    container: ServiceContainer, *, blocked: bool = False, unblock: bool = False
+    container: ServiceContainer,
+    *,
+    blocked: bool = False,
+    unblock: bool = False,
+    on_step: Callable[[str], None] | None = None,
 ) -> SubscriptionPublishResult:
-    """Rebuild the local proxy configuration and republish without touching any cloud API."""
+    """Rebuild the local proxy configuration and republish without touching any cloud API.
+
+    ``on_step`` gets one line after every finished step: a rebuild that blocks on a slow
+    unit otherwise stays silent for the whole timeout.
+    """
+    notify = (lambda _message: None) if on_step is None else on_step
     if blocked and unblock:
         raise UserInputError("--blocked 与 --unblock 不能同时指定")
     with container.lock.acquire(container.paths.runtime_write_lock):
@@ -133,6 +150,7 @@ def apply_local(
                 effective_blocked = usage.blocked
                 if not usage.enforced:
                     checkpoint = replace(usage, blocked=usage.blocked, enforced=False)
+            notify("已完成：读取流量检查点")
         if state.tcp_acceleration == "skyline":
             status = container.skyline.ensure_applied(
                 arch=resolve_local_arch(platform.machine())
@@ -141,10 +159,13 @@ def apply_local(
                 remove_skyline_setup_unit(container)
             if status == "pending_reboot":
                 install_skyline_setup_unit(container)
+            notify("已完成：Skyline Speeder 调优")
         if spec.traffic_guard and not counters_ready:
             container.mangle.ensure_rules()
+            notify("已完成：流量计数规则")
         if spec.probe_log:
             ensure_probe_log_ready(container)
+            notify("已完成：GFW 探针日志规则")
         if checkpoint is not None:
             # Every checkpoint direction refreshes userinfo and re-publishes once.
             _, published = apply_cdn_traffic_state(
@@ -154,12 +175,17 @@ def apply_local(
                 blocked=checkpoint.blocked,
                 verify=True,
             )
+            notify("已完成：按检查点重建并发布订阅")
             return published
         container.write_proxy_config(state, blocked=effective_blocked)
+        notify("已完成：重建代理配置")
         container.systemd.reload_or_restart(container.proxy_unit(state))
-        return publish_subscription_transaction(
+        notify(f"已完成：重启 {container.proxy_unit(state)}")
+        published = publish_subscription_transaction(
             container, state, blocked=effective_blocked, verify=True
         )
+        notify("已完成：发布订阅并验收")
+        return published
 
 
 def restore_probe_log_rule(container: ServiceContainer) -> None:
@@ -209,9 +235,8 @@ def apply_cloud(
         if spec.cdn_provider == "cloudfront":
             origin_domain = state.cf_origin_domain
             subscription_domain = state.subscription_domain
-            cert_arn = state.aws_acm_certificate_arn
             origin_secret = state.origin_header_secret
-            if origin_domain is None or subscription_domain is None or cert_arn is None:
+            if origin_domain is None or subscription_domain is None:
                 raise StateError(f"{state.protocol.value} 缺少 CloudFront 状态字段")
             if origin_secret is None:
                 raise ConfigError(f"{state.protocol.value} 缺少源站头密钥")
@@ -222,6 +247,21 @@ def apply_cloud(
             )
             if key_id is None or aws_secret_access_key is None:
                 raise ValidationError(f"{state.protocol.value} 需要 AWS 凭据")
+            # 证书以云上现状为准：state 里的 ARN 被删掉或换掉时在这里自愈。
+            cert_arn, validation = container.cloudfront.ensure_acm_certificate(
+                key_id, aws_secret_access_key, subscription_domain
+            )
+            for name, value in validation:
+                container.cloudflare.upsert_dns_record(
+                    token,
+                    zone_id,
+                    record_type="CNAME",
+                    name=name,
+                    content=value,
+                    proxied=False,
+                    confirm_takeover=confirm_takeover,
+                )
+            container.cloudfront.wait_acm_issued(key_id, aws_secret_access_key, cert_arn)
             distribution = converge_cloudfront_distribution(
                 container,
                 token,
@@ -238,8 +278,14 @@ def apply_cloud(
             )
             state = replace(
                 state,
+                aws_acm_certificate_arn=cert_arn,
                 aws_cloudfront_distribution_id=distribution.distribution_id,
                 aws_cloudfront_domain=distribution.domain_name,
+            )
+            # 先落盘再等部署：900s 超时或后续 DNS/规则失败时，state 仍指向本次收敛的分发。
+            store.save_state(state)
+            container.cloudfront.wait_distribution_deployed(
+                key_id, aws_secret_access_key, distribution.distribution_id
             )
         else:
             container.cloudflare.upsert_dns_record(
@@ -278,6 +324,12 @@ def apply_cloud(
                 cloudflare_transform_rule_id=rule_id,
             )
         store.save_state(state)
+        try:
+            verify_public_deployment(container, state)
+        except VerificationError as exc:
+            raise VerificationError(
+                f"{exc}；云端已收敛，本机服务未就绪时先执行 sudo easy_x apply 再重跑 apply-cloud"
+            ) from None
         return state
 
 
@@ -336,7 +388,7 @@ def renew_certificates(
         for lineage, domains in lineages.items():
             container.certbot.issue_or_renew_dns_cf(lineage, domains, cf_token=token)
             renewed.append(lineage)
-        container.systemd.reload_or_restart(CADDY_UNIT)
+        reload_caddy(container)
         return tuple(renewed)
 
 
@@ -354,6 +406,7 @@ def update_cores(container: ServiceContainer, *, arch: str = "amd64") -> tuple[s
         state = StateStore(container.fs, container.paths).load_state()
         versions = [container.core_installer.install_caddy(arch=arch).version]
         versions.append(container.core_installer.install_xray(arch=arch).version)
+        # 两个单元都没有 ExecReload，所以这里真的是重启：新二进制的字节才会被进程加载。
         container.systemd.reload_or_restart(container.proxy_unit(state))
         container.systemd.reload_or_restart(CADDY_UNIT)
         return tuple(versions)

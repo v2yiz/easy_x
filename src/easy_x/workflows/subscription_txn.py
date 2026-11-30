@@ -7,7 +7,8 @@ from pathlib import Path
 from easy_x.domain.errors import EasyXError
 from easy_x.domain.models import State
 from easy_x.renderers import render_caddyfile, render_subscription_bundle, validate_caddyfile
-from easy_x.workflows.container import CADDY_UNIT, ServiceContainer
+from easy_x.workflows._common import reload_caddy
+from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 from easy_x.workflows.verification import verify_local_deployment
 
@@ -33,7 +34,7 @@ def publish_subscription_transaction(
     blocked: bool = False,
     subscription_ok: bool = True,
     verify: bool = True,
-    reload_caddy: bool = True,
+    reload_caddyfile: bool = True,
 ) -> SubscriptionPublishResult:
     """Publish every subscription product and the Caddyfile as one reversible transaction."""
     paths = container.paths
@@ -60,8 +61,8 @@ def publish_subscription_transaction(
             else:
                 fs.write_atomic(target, content, mode=0o600)
         fs.write_atomic(paths.caddy_config, caddyfile.encode("utf-8"), mode=0o600)
-        if reload_caddy:
-            container.systemd.reload_or_restart(CADDY_UNIT)
+        if reload_caddyfile:
+            reload_caddy(container)
         if verify:
             verify_local_deployment(container, state, blocked=blocked)
     except BaseException:
@@ -69,7 +70,7 @@ def publish_subscription_transaction(
         for name, snapshot in stale.items():
             _restore(container, subscription_dir / name, snapshot)
         with contextlib.suppress(EasyXError):
-            container.systemd.reload_or_restart(CADDY_UNIT)
+            reload_caddy(container)
         raise
     return SubscriptionPublishResult(written_files=tuple(sorted(bundle.files)))
 

@@ -44,7 +44,7 @@ from easy_x.workflows import cloud_purge, host_init, install, lifecycle, traffic
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.6.1"
+DEFAULT_VERSION = "0.6.2"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -386,7 +386,10 @@ def _cmd_apply(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
     result = lifecycle.apply_local(
-        container, blocked=bool(args.blocked), unblock=bool(args.unblock)
+        container,
+        blocked=bool(args.blocked),
+        unblock=bool(args.unblock),
+        on_step=lambda message: io.write(f"{message}\n"),
     )
     if args.json:
         _write_json(out, {"written_files": list(result.written_files)})

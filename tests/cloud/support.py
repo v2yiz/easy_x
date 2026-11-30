@@ -94,6 +94,30 @@ class _FakeHttpClient:
     def methods(self) -> list[str]:
         return [method for method, _, _, _ in self.calls]
 
+
+class _ScriptedHttpClient:
+    """HttpClient double answering from an ordered script of responses."""
+
+    def __init__(self, responses: Sequence[HttpResponse]) -> None:
+        self._responses = list(responses)
+        self.calls: list[tuple[str, str]] = []
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | None = None,
+        timeout: float = 30.0,
+        resolve_ip: str | None = None,
+        ca_file: Path | None = None,
+    ) -> HttpResponse:
+        self.calls.append((method, url))
+        if not self._responses:
+            raise AssertionError(f"unexpected request: {method} {url}")
+        return self._responses.pop(0)
+
 class _ScriptedRunner:
     """CommandRunner double answering from an ordered script of results."""
 

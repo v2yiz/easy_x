@@ -34,6 +34,21 @@ _MANAGED_TOP: Mapping[str, object] = {
 _EASY_X_TAG_KEY = CF_MANAGED_COMMENT
 _EASY_X_TAG_VALUE = CF_MANAGED_TAG_VALUE
 _ACM_RETRY_LIMIT = 3
+_AWS_ATTEMPTS = 3
+_AWS_RETRY_BACKOFF = 2.0
+# 限流错误在 AWS 侧就被拒了，重试不会重复应用；其余瞬时错误只对读命令重试。
+_AWS_THROTTLE_MARKERS: tuple[str, ...] = (
+    "Throttling",
+    "RequestLimitExceeded",
+    "TooManyRequests",
+    "Rate exceeded",
+)
+_AWS_TRANSIENT_MARKERS: tuple[str, ...] = (
+    *_AWS_THROTTLE_MARKERS,
+    "ServiceUnavailable",
+    "InternalFailure",
+    "InternalError",
+)
 
 
 def _custom_origin_config() -> dict[str, object]:
@@ -132,6 +147,20 @@ def _aws_label(args: Sequence[str]) -> str:
     service = args[0] if args else "aws"
     operation = args[1] if len(args) > 1 else ""
     return f"aws {service} {operation}".strip()
+
+
+def _retryable_aws_failure(operation: str, detail: str) -> bool:
+    """Whether one failed AWS call may be retried without risking a double apply.
+
+    Throttling is rejected before the request runs, so every operation can be retried.
+    Other transient markers are only retried for reads: a write that actually landed
+    would come back as ``InvalidIfMatchVersion`` on the retry.
+    """
+    if any(marker in detail for marker in _AWS_THROTTLE_MARKERS):
+        return True
+    return operation.startswith(("list-", "get-", "describe-")) and any(
+        marker in detail for marker in _AWS_TRANSIENT_MARKERS
+    )
 
 
 def _mapping_field(value: object, key: str, label: str) -> Mapping[str, object]:
@@ -244,15 +273,24 @@ class AwsCloudFrontAdapter:
         }
         argv = ["aws", *args, "--output", "json"]
         secrets = (access_key_id, secret, *redact)
-        try:
-            result = self._runner.run(
-                argv, env=env, input_data=input_data, clear_env_prefixes=("AWS_",)
-            )
-        except ExternalCommandError as exc:
-            raise CloudApiError(
-                failure_message(_aws_label(args), str(exc), secrets)
-            ) from None
-        if result.returncode != 0:
+        operation = args[1] if len(args) > 1 else ""
+        for attempt in range(1, _AWS_ATTEMPTS + 1):
+            try:
+                result = self._runner.run(
+                    argv, env=env, input_data=input_data, clear_env_prefixes=("AWS_",)
+                )
+            except ExternalCommandError as exc:
+                if attempt < _AWS_ATTEMPTS and _retryable_aws_failure(operation, str(exc)):
+                    self._clock.sleep(_AWS_RETRY_BACKOFF * attempt)
+                    continue
+                raise CloudApiError(
+                    failure_message(_aws_label(args), str(exc), secrets)
+                ) from None
+            if result.returncode == 0:
+                break
+            if attempt < _AWS_ATTEMPTS and _retryable_aws_failure(operation, result.stderr):
+                self._clock.sleep(_AWS_RETRY_BACKOFF * attempt)
+                continue
             raise CloudApiError(
                 failure_message(
                     _aws_label(args), f"exit {result.returncode}: {result.stderr}", secrets
@@ -344,7 +382,15 @@ class AwsCloudFrontAdapter:
             if isinstance(summary, Mapping) and summary.get("DomainName") == domain
         ]
         arn: str | None = None
-        for summary in sorted(summaries, key=lambda item: item.get("Status") != "ISSUED"):
+        # ISSUED 优先，同状态下按 ARN 定序：同名域名存两张可用证书时，每次收敛都要选同一张，
+        # 否则会反复改写分发的 ViewerCertificate，每改一次都多一轮部署与 900s 等待。
+        for summary in sorted(
+            summaries,
+            key=lambda item: (
+                item.get("Status") != "ISSUED",
+                str(item.get("CertificateArn", "")),
+            ),
+        ):
             candidate = summary.get("CertificateArn")
             if not isinstance(candidate, str) or not candidate:
                 continue
@@ -687,6 +733,34 @@ class AwsCloudFrontAdapter:
             redact=(*_origin_header_values(config), request.header_value),
         )
         return updated
+
+    def wait_distribution_deployed(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        distribution_id: str,
+        *,
+        timeout_seconds: float = 900.0,
+    ) -> None:
+        """Poll until CloudFront reports every edge configuration as Deployed."""
+        if not distribution_id:
+            raise ValidationError("cloudfront distribution id must not be empty")
+        deadline = self._clock.monotonic() + timeout_seconds
+        while True:
+            payload = self._run_aws_json(
+                access_key_id,
+                secret_access_key,
+                ["cloudfront", "get-distribution", "--id", distribution_id],
+            )
+            document = _mapping_field(payload, "Distribution", "cloudfront get-distribution")
+            if document.get("Status") == "Deployed":
+                return
+            if self._clock.monotonic() >= deadline:
+                raise CloudApiError(
+                    f"cloudfront distribution {distribution_id} did not reach Deployed "
+                    f"within {timeout_seconds:g} seconds"
+                )
+            self._clock.sleep(self._poll_interval)
 
     def delete_distribution(
         self,

@@ -1,6 +1,7 @@
 """Tests split from orig_cli.py."""
 
 import json
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 
@@ -155,6 +156,51 @@ def test_apply_publishes_local_products(tmp_path: Path) -> None:
     assert "base64.txt" in json.loads(out)["written_files"]
 
 
+def test_apply_reloads_caddy_in_place_instead_of_restarting_the_unit(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    _seed_camouflage(host)
+    host.calls.entries.clear()
+
+    code, out, err = _run(["apply", "--json"], host=host)
+
+    assert code == 0, err or out
+    # 重启 Caddy 会等长连接排空（eternal grace period），重建一度就卡在那次 systemctl 上。
+    assert "systemd.reload:easy_x-caddy.service" not in host.calls.entries
+    assert any(
+        entry.startswith("runner:")
+        and "caddy reload --address unix//run/easy_x-caddy/admin.sock" in entry
+        for entry in host.calls.entries
+    )
+
+
+def test_apply_reports_one_progress_line_per_step(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    _seed_camouflage(host)
+    io = _FakeIO()
+    out, err = StringIO(), StringIO()
+    code = main(
+        ["apply"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert io.written == [
+        "已完成：读取流量检查点\n",
+        "已完成：流量计数规则\n",
+        "已完成：GFW 探针日志规则\n",
+        "已完成：重建代理配置\n",
+        "已完成：重启 easy_x-xray.service\n",
+        "已完成：发布订阅并验收\n",
+    ]
+    # 进度走 io（生产环境为 stderr），stdout 只留最终结果，--json 输出不被污染。
+    assert "已完成" not in out.getvalue()
+
+
 def test_apply_cloud_converges_the_zone(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_mode2_state())
@@ -165,6 +211,88 @@ def test_apply_cloud_converges_the_zone(tmp_path: Path) -> None:
     )
     assert code == 0, err
     assert json.loads(out)["cloudflare_zone_id"] == "zone-1"
+
+
+def test_apply_cloud_waits_for_the_deployment_and_repairs_the_certificate(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(
+        replace(
+            _mode1_state(),
+            aws_acm_certificate_arn="arn:aws:acm:us-east-1:1:certificate/gone",
+            aws_cloudfront_distribution_id="dist-stale",
+        )
+    )
+    host.cloudfront.acm_arn = "arn:aws:acm:us-east-1:1:certificate/cert-new"
+    host.calls.entries.clear()
+
+    code, out, err = _run(
+        ["apply-cloud", "--json"],
+        host=host,
+        env={
+            "EASY_X_CF_TOKEN": _CF_TOKEN,
+            "EASY_X_AWS_ACCESS_KEY_ID": _AWS_KEY,
+            "EASY_X_AWS_SECRET_ACCESS_KEY": _AWS_SECRET,
+        },
+    )
+
+    assert code == 0, err or out
+    entries = host.calls.entries
+    # 证书以云上现状为准：旧 ARN 不存在时重领、写回验证记录并等签发。
+    assert "cloudfront.acm" in entries
+    assert "cloudflare.upsert:_validate.sub.example.com" in entries
+    assert entries.index("cloudfront.wait_acm") < entries.index("cloudfront.ensure_distribution")
+    # 收敛后必须等 CloudFront 部署完成，再对外宣布成功。
+    assert entries.index("cloudfront.ensure_distribution") < entries.index(
+        "cloudfront.wait_deployed:dist-1"
+    )
+    state = host.state_store.load_state()
+    assert state.aws_acm_certificate_arn == "arn:aws:acm:us-east-1:1:certificate/cert-new"
+    assert state.aws_cloudfront_distribution_id == "dist-1"
+
+
+def test_apply_cloud_keeps_the_converged_distribution_when_a_later_step_fails(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(
+        replace(_mode1_state(), aws_cloudfront_distribution_id="dist-stale")
+    )
+    # 直连域名的接管被拒：失败发生在分发收敛之后。
+    host.cloudflare.foreign = {"direct.example.com"}
+
+    code, out, err = _run(
+        ["apply-cloud", "--json"],
+        host=host,
+        env={
+            "EASY_X_CF_TOKEN": _CF_TOKEN,
+            "EASY_X_AWS_ACCESS_KEY_ID": _AWS_KEY,
+            "EASY_X_AWS_SECRET_ACCESS_KEY": _AWS_SECRET,
+        },
+    )
+
+    assert code == 6, err or out
+    assert host.state_store.load_state().aws_cloudfront_distribution_id == "dist-1"
+
+
+def test_apply_cloud_fails_when_the_edge_does_not_answer_the_token_guard(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    host.http.public_probe_status = 200
+
+    code, out, err = _run(
+        ["apply-cloud", "--json"],
+        host=host,
+        env={
+            "EASY_X_CF_TOKEN": _CF_TOKEN,
+            "EASY_X_AWS_ACCESS_KEY_ID": _AWS_KEY,
+            "EASY_X_AWS_SECRET_ACCESS_KEY": _AWS_SECRET,
+        },
+    )
+
+    assert code == 7, err or out
+    message = json.loads(out)["error"]
+    assert "公网验收失败" in message
+    assert "sudo easy_x apply" in message
 
 
 def test_edit_sub_publishes_an_external_node(tmp_path: Path) -> None:
@@ -234,7 +362,8 @@ def test_renew_cert_renews_both_mode_two_lineages_in_order(tmp_path: Path) -> No
     reload_positions = [
         index
         for index, entry in enumerate(host.calls.entries)
-        if entry == "systemd.reload:easy_x-caddy.service"
+        if entry.startswith("runner:")
+        and "caddy reload --address unix//run/easy_x-caddy/admin.sock" in entry
     ]
     assert len(reload_positions) == 1
     assert reload_positions[0] > max(issue_positions)

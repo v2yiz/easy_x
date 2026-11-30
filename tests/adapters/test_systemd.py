@@ -105,6 +105,24 @@ def test_systemd_stop_and_disable_distinguishes_missing_units(tmp_path: Path) ->
         SystemdManager(failing, AtomicFileStore(), tmp_path).stop_and_disable("live.service")
 
 
+def test_systemd_failure_names_the_exact_command_and_unit(tmp_path: Path) -> None:
+    runner = _RecordingRunner(
+        _table(
+            {
+                ("systemctl", "reload-or-restart", "easy_x-caddy.service"): CommandResult(
+                    1, "", "Job for easy_x-caddy.service failed"
+                )
+            }
+        )
+    )
+    manager = SystemdManager(runner, AtomicFileStore(), tmp_path)
+    with pytest.raises(ExternalCommandError) as failure:
+        manager.reload_or_restart("easy_x-caddy.service")
+    message = str(failure.value)
+    assert "systemctl reload-or-restart easy_x-caddy.service" in message
+    assert "Job for easy_x-caddy.service failed" in message
+
+
 def test_systemd_remove_unit_stops_then_deletes(tmp_path: Path) -> None:
     unit_file = tmp_path / "easy_x-cdn.service"
     unit_file.write_text("[Unit]\n", encoding="utf-8")

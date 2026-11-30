@@ -164,6 +164,15 @@ class AwsCloudFrontGateway(Protocol):
         origin_header_secret: SecretStr,
     ) -> CloudFrontDistribution: ...
 
+    def wait_distribution_deployed(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        distribution_id: str,
+        *,
+        timeout_seconds: float = 900.0,
+    ) -> None: ...
+
     def delete_distribution(
         self, access_key_id: str, secret_access_key: SecretStr, distribution_id: str
     ) -> None: ...

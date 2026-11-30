@@ -646,7 +646,7 @@ def run_install(
                     mode=0o600,
                 )
             subscription = publish_subscription_transaction(
-                container, state, verify=False, reload_caddy=False
+                container, state, verify=False, reload_caddyfile=False
             )
             notify("已完成：订阅产物发布")
             container.systemd.enable_and_start(CADDY_UNIT)

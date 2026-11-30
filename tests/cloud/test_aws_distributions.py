@@ -1,11 +1,12 @@
 """Tests split from orig_cloud.py."""
 
 import json
+from collections.abc import Callable
 
 import pytest
 
 from easy_x.adapters.aws_cloudfront import AwsCloudFrontAdapter
-from easy_x.domain.constants import CF_MANAGED_COMMENT
+from easy_x.domain.constants import CF_MANAGED_COMMENT, CF_MANAGED_TAG_VALUE
 from easy_x.domain.errors import CloudApiError
 from easy_x.domain.models import SecretStr
 from easy_x.ports.system import CommandResult
@@ -21,6 +22,7 @@ from tests.cloud.support import (
     _FakeClock,
     _get_path,
     _managed_distribution_config,
+    _RespondingRunner,
     _ScriptedRunner,
     _set_path,
 )
@@ -608,3 +610,132 @@ def test_aws_ensure_distribution_refuses_a_comment_that_only_starts_with_easy_x(
             origin_header_name="X-Easy-X-Origin-Key",
             origin_header_secret=SecretStr("origin-header-secret"),
         )
+
+
+def test_aws_retries_a_throttled_read() -> None:
+    runner = _ScriptedRunner(
+        [
+            CommandResult(
+                1,
+                "",
+                "An error occurred (Throttling) when calling the "
+                "ListDistributions operation (reached max retries: 2)",
+            ),
+            _aws_result({"DistributionList": {"Items": [], "IsTruncated": False}}),
+        ]
+    )
+    clock = _FakeClock()
+
+    distributions = AwsCloudFrontAdapter(runner, clock).list_distributions(
+        _ACCESS_KEY, _SECRET_KEY
+    )
+
+    assert distributions == ()
+    assert len(runner.calls) == 2
+    assert clock.sleeps == [2.0]
+
+
+def test_aws_does_not_retry_a_rejected_write() -> None:
+    runner = _ScriptedRunner(
+        [
+            _aws_result({"CertificateSummaryList": []}),
+            CommandResult(
+                1,
+                "",
+                "An error occurred (ServiceUnavailable) when calling the "
+                "RequestCertificate operation",
+            ),
+        ]
+    )
+
+    with pytest.raises(CloudApiError, match="RequestCertificate"):
+        AwsCloudFrontAdapter(runner, _FakeClock()).ensure_acm_certificate(
+            _ACCESS_KEY, _SECRET_KEY, "sub.example.com"
+        )
+
+    assert len(runner.calls) == 2
+
+
+def test_aws_waits_until_the_distribution_is_deployed() -> None:
+    runner = _ScriptedRunner(
+        [
+            _aws_result({"Distribution": {"Id": "dist-1", "Status": "InProgress"}}),
+            _aws_result({"Distribution": {"Id": "dist-1", "Status": "Deployed"}}),
+        ]
+    )
+    clock = _FakeClock()
+
+    AwsCloudFrontAdapter(runner, clock).wait_distribution_deployed(
+        _ACCESS_KEY, _SECRET_KEY, "dist-1"
+    )
+
+    assert len(runner.calls) == 2
+    assert clock.sleeps == [10.0]
+
+
+def test_aws_reports_a_distribution_that_never_deploys() -> None:
+    runner = _ScriptedRunner(
+        [
+            _aws_result({"Distribution": {"Id": "dist-1", "Status": "InProgress"}}),
+            _aws_result({"Distribution": {"Id": "dist-1", "Status": "InProgress"}}),
+        ]
+    )
+
+    with pytest.raises(CloudApiError, match="did not reach Deployed"):
+        AwsCloudFrontAdapter(runner, _FakeClock()).wait_distribution_deployed(
+            _ACCESS_KEY, _SECRET_KEY, "dist-1", timeout_seconds=10.0
+        )
+
+
+def test_aws_picks_the_same_certificate_when_two_are_issued() -> None:
+    def responder(
+        summaries: list[dict[str, str]],
+    ) -> Callable[[tuple[str, ...], bytes | None], CommandResult]:
+        def answer(command: tuple[str, ...], _input: bytes | None) -> CommandResult:
+            if "list-certificates" in command:
+                return _aws_result({"CertificateSummaryList": list(summaries)})
+            if "list-tags-for-certificate" in command:
+                return _aws_result(
+                    {"Tags": [{"Key": CF_MANAGED_COMMENT, "Value": CF_MANAGED_TAG_VALUE}]}
+                )
+            return _aws_result(
+                {
+                    "Certificate": {
+                        "DomainValidationOptions": [
+                            {
+                                "ResourceRecord": {
+                                    "Type": "CNAME",
+                                    "Name": "_x.sub.example.com.",
+                                    "Value": "_y.acm-validations.aws.",
+                                }
+                            }
+                        ]
+                    }
+                }
+            )
+
+        return answer
+
+    summaries = [
+        {
+            "CertificateArn": "arn:aws:acm:us-east-1:1:certificate/bbb",
+            "DomainName": "sub.example.com",
+            "Status": "ISSUED",
+        },
+        {
+            "CertificateArn": "arn:aws:acm:us-east-1:1:certificate/aaa",
+            "DomainName": "sub.example.com",
+            "Status": "ISSUED",
+        },
+    ]
+    picks = []
+    for order in (summaries, list(reversed(summaries))):
+        adapter = AwsCloudFrontAdapter(_RespondingRunner(responder(order)), _FakeClock())
+        arn, _ = adapter.ensure_acm_certificate(_ACCESS_KEY, _SECRET_KEY, "sub.example.com")
+        picks.append(arn)
+
+    # 同域名两张 ISSUED 证书时选谁必须稳定，否则每轮 apply-cloud 都会改写分发并多一次部署等待。
+    assert picks == [
+        "arn:aws:acm:us-east-1:1:certificate/aaa",
+        "arn:aws:acm:us-east-1:1:certificate/aaa",
+    ]

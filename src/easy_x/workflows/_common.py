@@ -1,15 +1,21 @@
-"""Shared workflow steps: DNS scoping, CloudFront convergence and the probe LOG unit."""
+"""Shared workflow steps: DNS scoping, CloudFront convergence, Caddy reload, probe LOG."""
 
 import json
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from easy_x.domain.errors import CloudApiError, StateError
+from easy_x.adapters._common import failure_message
+from easy_x.domain.errors import CloudApiError, ExternalCommandError, StateError
 from easy_x.domain.models import SecretStr
 from easy_x.domain.validators import matches_domain_scope
 from easy_x.ports.cloud import CloudFrontDistribution, DnsRecord
 from easy_x.ports.system import FileStore
-from easy_x.workflows.container import ServiceContainer, install_probe_log_unit
+from easy_x.workflows.container import (
+    CADDY_ADMIN_SOCKET,
+    CADDY_UNIT,
+    ServiceContainer,
+    install_probe_log_unit,
+)
 
 
 def delete_scoped_dns_records(
@@ -97,6 +103,37 @@ def ensure_probe_log_ready(container: ServiceContainer) -> None:
     """Install the GFW probe LOG rule together with its boot-time unit."""
     container.probe_log.install()
     install_probe_log_unit(container)
+
+
+def reload_caddy(container: ServiceContainer) -> None:
+    """Reload the Caddyfile in place through the admin socket; start Caddy if it is down.
+
+    ``systemctl reload-or-restart`` restarts ``easy_x-caddy.service``: its unit declares no
+    ExecReload, and Caddy then waits for in-flight proxy connections to drain before it
+    exits. A rebuild holding one long-lived CDN tunnel therefore sat inside that single
+    systemctl call until easy_x killed it; reloading over the admin socket closes nothing
+    and returns once the new config is active.
+    """
+    if not container.systemd.is_active(CADDY_UNIT):
+        container.systemd.enable_and_start(CADDY_UNIT)
+        return
+    result = container.runner.run(
+        [
+            str(container.paths.caddy_bin),
+            "reload",
+            "--address",
+            f"unix/{CADDY_ADMIN_SOCKET}",
+            "--config",
+            str(container.paths.caddy_config),
+            "--adapter",
+            "caddyfile",
+            "--force",
+        ]
+    )
+    if result.returncode != 0:
+        raise ExternalCommandError(
+            failure_message("caddy reload", f"exit {result.returncode}: {result.stderr}")
+        )
 
 
 def read_camouflage_manifest(

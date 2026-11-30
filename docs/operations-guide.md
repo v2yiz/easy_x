@@ -14,7 +14,7 @@
 已由 `bootstrap.sh` 安装的主机可直接用内置命令更新（等价于在安装目录里跑一遍 `bootstrap.sh`）：
 ```bash
 sudo easy_x upgrade              # 默认跟随 main
-sudo easy_x upgrade --ref v0.6.1 # 锁到发版 tag（每个发版都有 tag）
+sudo easy_x upgrade --ref v0.6.2 # 锁到发版 tag（每个发版都有 tag）
 ```
 `upgrade` 只原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，**不改** `/etc/easy_x/state.json`、证书与云端资源；完成后按需执行 `sudo easy_x apply`（仅本机重建）或 `sudo easy_x apply-cloud`（同步云端）。当前进程仍是旧代码，后续 `easy_x` 命令才走新版本。源码目录缺失 `bootstrap.sh`（例如不是经它安装）时会直接报错退出，请改用下面的 curl 入口。
 
@@ -31,6 +31,8 @@ sudo easy_x apply
 - **仅本机重建**：根据 `/etc/easy_x/state.json` 重新渲染并原子写入 Xray 代理核心配置、订阅产物，并重载核心与发布订阅事务。**不调用任何云端 API**。
 - **Skyline 加速**：`tcp_acceleration` 为 `skyline` 且加速已安装、运行内核 ≥ 6.12 时，`apply` 只重放 sysctl 与队列设置、重启加速单元，**不会重新下载源码/预编译包或执行 `install.sh`**；若运行态不健康，会先拉起单元，仍不健康则回落一次幂等重装（此时允许下载/编译）。**回落重装或自愈成功才清理待重启标记并移除 `easy_x-skyline-setup.service`；两次健康检查都失败会报错并保留待重启标记**。内核尚待升级时 `apply` 仍会触发内核安装。
 - **开机规则**：`apply` 会补装 `easy_x-probe-log.service`（开机在 UFW 之后重新插入 `GFW_CHK` 探测 LOG 规则），重启后无需手动重建探测规则。
+- **进度输出**：每完成一步打印一行 `已完成：…`，模式 1 的典型序列是：读取流量检查点 → 流量计数规则 → GFW 探针日志规则 → 重建代理配置 → 重启 `easy_x-xray.service` → 发布订阅并验收（`tcp_acceleration=skyline` 时会多一行 Skyline 调优，走检查点重放时末行是「按检查点重建并发布订阅」，模式 2 没有前两行）。进度写 stderr，stdout 仍只有最终结果或 `--json` 文档，因此长时间无新行时，最后一行就是当前正在执行的步骤。
+- **Caddy 就地换配置**：重载 Caddy 走 admin socket（`caddy reload --force`），只有 Caddy 未运行时才启动它；配置换下来不断开在途连接，也不会因为长连接排空而卡在 `systemctl` 上。Xray 仍是重启，会让当前中转连接断一次，客户端会自动重连。
 - **伪装站保留**：只要 `/var/www/easy_x/camouflage/index.html` 已存在，无论是首次生成的原型页面还是用户自定义的静态站点，后续维护均不会覆盖。
 - **熔断保底**：支持 `--blocked` 参数在保持 CDN 阻断的状态下重建本地配置与降级订阅。两个方向都是「检查点先行」：`--blocked` 先写 `blocked=true, enforced=false` 再改写运行态，`--unblock` 先写 `blocked=false, enforced=false` 再改写运行态；**解封或阻断成功后都会置 `enforced=true`**，因此 `enforced=false` 只表示「当前 `blocked` 目标尚未完整落实」，不再区分方向。未完成的目标（`enforced=false` 的两种组合：`true,false`、`false,false`）会被下一次 `cdn-traffic-sync`、无参 `apply` 或 `edit-sub` 按检查点重放一次（跨月时 `cdn-traffic-sync` 按新期解封，见 §6.2），**一旦收敛完成后的同步不会再重复重载 Xray/Caddy**。未传 `--blocked` 时也会读取 `/var/lib/easy_x/cdn-traffic.json`，按检查点的 `blocked` 目标保持阻断或重放解封，防止意外解封；若仅模式 1 因瞬时计数器读失败在配额未耗尽前被保护性熔断，确认环境正常后可执行 `sudo easy_x apply --unblock` 解除本机阻断（与 `--blocked` 互斥）。`--unblock` 会先比较检查点的 `period` 与当前 UTC 月份：跨月时允许解封并把检查点重置为新月份（`used_bytes=0, blocked=false`，成功解封后置 `enforced=true`），同月已达上限时仍拒绝解除。
 
@@ -42,6 +44,13 @@ sudo easy_x apply-cloud
 - 优先读取环境变量 `EASY_X_CF_TOKEN`（未设置时回退读取 `/etc/easy_x/cloudflare.token`）；模式 1 若需收敛 CloudFront 分发，需通过环境变量 `EASY_X_AWS_ACCESS_KEY_ID` / `EASY_X_AWS_SECRET_ACCESS_KEY` 或隐藏交互提供 AWS 凭据。
 - **模式 2**：同步橙云节点 `A` 记录（`direct_domain != cf_node_domain` 时同步直连灰云 `A` 记录），并确保 `X-Easy-X-Origin-Key` 请求头 Transform Rule 存在且与 `state.json` 一致。
 - **模式 1**：同步回源灰云 `A` 记录（存在独立 `direct_domain` 时同步直连 `A` 记录），收敛 CloudFront 分发并更新订阅域名 CNAME。
+
+下面四条对两种模式生效（其中证书与部署等待仅模式 1）：
+
+- **证书以云上现状为准**：模式 1 每次先对订阅域名重跑一次 ACM 复用/申请（带 `easy_x-managed` 标签的现有证书优先），必要时重写验证 `CNAME` 并等证书签发 —— `state.json` 里的 ARN 被删掉或在控制台换掉时会自愈，而不是等分发更新报错。
+- **等部署完成再验收**：分发收敛后轮询到 `Status=Deployed`（上限 900 秒，期间持有运行时写锁，其它写命令会等锁超时）才会返回；最后对公网订阅域名做一次验收（无效 Token 必须返回 `403`），失败时报「公网验收失败」并以退出码 `7` 结束。云端已经收敛而本机服务未就绪时，先 `sudo easy_x apply` 再重跑 `apply-cloud`。
+- **中间态落盘**：分发收敛（含新 ACM ARN）后立刻写一次 `state.json`；后续 DNS/Transform Rule 步骤失败时，`status` 与清理逻辑仍能看到这次已建/已改的云资源。
+- **瞬时错误重试**：AWS 限流（`Throttling` 等）对所有命令重试 2 次，其余 `5xx` 标记只对读命令（`list-`/`get-`/`describe-`）重试，写命令不重试以免重复创建；Cloudflare 侧 `429` 对所有方法重试，`5xx` 与网络异常仅重试 `GET`。
 
 ---
 
@@ -211,8 +220,12 @@ easy_x hellogfw --help
 | **报 `cloudflare record <fqdn> 不属于 easy_x`** | 该名字已有不带 `easy_x-managed` 注释的 DNS 记录（常见于旧工具或手工建的同名记录），默认拒绝覆盖。交互终端下重跑 `sudo easy_x install` / `sudo easy_x apply-cloud`，碰到该记录时会列出当前内容并询问是否接管，选 `y` 则覆盖并把它改成 `easy_x-managed` 归属记录（后续运行不再询问）；选 `n` 或非交互环境则保持原记录不变，请在 Cloudflare 控制台删除它或修改其注释。提示期间安装/收敛持有运行时写锁，并发的其它写命令会等锁直到超时（读命令不受影响）；模式 1 的流量守卫采样可能随之顺延一次。 |
 | **`uninstall` / `status` / `apply` 报 `invalid state document`** | `state.json` 被新契约拒绝，报错信息带违约字段名，按四类情形修正后重试：<br>① 外部节点 `path` 以 `/` 结尾或含空白/特殊字符：改为 `/xhttp-<随机串>` 这类无尾斜杠路径；<br>② 外部节点 `pbk` 不是合法 Reality 公钥：换成 43 字符 base64url 公钥；<br>③ `cdn_traffic_protection_gb <= 0`：改为正整数（默认 `985`）；<br>④ 节点名与本地节点冲突：重命名外部节点 `name`。`uninstall` 同样会读取 `state.json`，遇到拒绝时须先按提示修正再执行 `apply` / `uninstall`；若确定放弃本机状态文件，可先备份后删除 `/etc/easy_x/state.json`，再用 `sudo easy_x purge-cloud` 清理云端。 |
 | **命令报错 command not found** | 重新执行一次 `bootstrap.sh` 即可重建 `/usr/local/bin/easy_x` 启动脚本。 |
+| **`apply` 报 `systemctl … 未能完成：systemctl timed out after 60 seconds`** | 报错里已带完整命令与单元名（例如 `systemctl reload-or-restart easy_x-caddy.service`）。每条 `systemctl` 命令都有 60 秒硬超时，超时只表示 easy_x 不再等待，unit 的任务可能仍在系统里继续跑完：先 `systemctl status <unit>` 与 `journalctl -u <unit> -n 50` 看卡在哪一步，必要时 `systemctl list-jobs` 确认有没有排队/阻塞的任务；单元能正常 `active` 后重跑 `sudo easy_x apply`（幂等，会重新渲染并发布）。反复超时时按 §1.2 的进度行确认具体是哪一步。 |
 | **CloudFront 返回 502** | 检查云安全组是否放行回源 `443`；运行 `sudo easy_x renew-cert` 检查源站证书是否有效。 |
 | **CloudFront 返回 503** | 触发了 985 GiB 流量熔断保护。运行 `sudo easy_x status` 确认配额，可手动切到直连节点。 |
 | **Reality 直连失败或静默回落伪装站** | 服务端开启了 2 分钟时间窗校验，客户端与服务端时钟偏差超过 2 分钟会回落伪装站。运行 `timedatectl status` 核对 VPS NTP 同步，并开启客户端设备自动校时。 |
 | **订阅下载返回 403 / 404** | 403 为 Token 错误；404 为路径错误（仅支持 `/subscribe` 与 `/sub`）。运行 `sudo easy_x show` 核对链接。 |
 | **订阅可下载但节点无法连接** | 1. 核对客户端内核版本与协议支持（Mihomo ≥ 1.19.9）；<br>2. 检查云安全组是否放通公网 `443`（全模式只需 `443`）；<br>3. 模式 2 确认 Cloudflare 面板 SSL/TLS 为 `Full (strict)`，并确认 `easy_x-managed` 请求头 Transform Rule 存在（缺少时回源请求会被伪装站接管）；<br>4. 若启用了 `cdnEdgeAddress`，用 `edit-sub` 临时移除以排除优选域名故障。 |
+| **`apply-cloud` 报「公网验收失败」** | 云端已经收敛，本机侧还没就绪：无效 Token 探活没拿到 `403`（TLS/证书或 Caddy 未监听）。先 `sudo easy_x apply`，必要时 `sudo easy_x status` 确认服务，再重跑 `sudo easy_x apply-cloud`；模式 1 若探活为 `502`，检查回源 `A` 记录与安全组 `443`。 |
+| **`apply-cloud` 报 `did not reach Deployed within 900 seconds`** | CloudFront 分发已提交，但边缘部署没在 15 分钟内完成（通常是 AWS 侧排队）。云端资源已保留：稍后重跑 `sudo easy_x apply-cloud` 即可（幂等，不会重建分发）；持续失败请到 AWS 控制台查看分发的 `Last modified`。 |
+| **`apply-cloud` 仍报 `Throttling` / `429`** | 已自动重试 2 次（退避 2s、4s）；仍失败说明同一账号还有其它调用方在抢配额。隔几分钟重跑即可，收敛是幂等的。 |

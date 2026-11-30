@@ -56,6 +56,7 @@
 订阅发布由 `workflows/subscription_txn.py` 事务执行（快照 → 纯函数渲染 → 核心配置结构校验 → 原子写入 → 重载 → 验收；端口检查前最多轮询 25 次 × 0.2s 等监听就绪）：
 
 - **路径匹配**：Caddy 仅精准放行 `/subscribe` 与 `/sub`，带无效 Token 返回 `403`，其余路径返回 `404`，全部响应附带 `X-Robots-Tag: noindex, nofollow, noarchive`。
+- **Caddy 重载走 admin socket**：发布后用 `caddy reload --address unix//run/easy_x-caddy/admin.sock --config <Caddyfile> --adapter caddyfile --force` 就地换配置，只在 Caddy 未运行时才 `enable --now`。`easy_x-caddy.service` 没有 `ExecReload`，用 `systemctl reload-or-restart` 等于重启，而 Caddy 关停时会等长连接排空（日志里的 `shutting down with eternal grace period`），一个在用的 CDN 长连接就能把那次 `systemctl` 拖到 easy_x 的 60 秒硬超时；换配置则不关进程、不断连接。`update-core` 仍用 `reload-or-restart`（两个单元都无 `ExecReload`，即真重启），新二进制的字节才会被进程加载。
 - **多端自适应**：
   - `User-Agent` 或 `&flag=clash|mihomo|meta|stash|yaml` → 全平台统一低内存 Mihomo YAML；
   - `&flag=base64|uri|v2ray|shadowrocket` → 通用 Base64 节点列表；
@@ -79,6 +80,24 @@
 - `install` 的初始化衔接（`workflows/host_init.py::assert_init_ready` / `run_init` / `require_initialized`）：`install` 在**交互提问之前**先跑一次只读前置校验（标记可解析与参数一致 → 半成品残留需要显式 `--tcp-acceleration` → SSH drop-in 需要显式 `--ssh-port` → 已初始化主机的不变量），不通过就直接退出，不收集任何凭据；未存在标记时由 `install` 自动按默认（或本次传入的 `--tcp-acceleration` / `--ssh-port`）完成主机初始化并落盘标记；已存在标记时校验不变量：标记可解析 → 低内存主机有已激活 swap → sysctl 文件与运行值符合模式 → `sshd -T` 监听标记端口且 drop-in 双向一致（存在 ⇔ 标记非空）→ Fail2ban jail 与 `min(sshd -T 端口)` 一致且服务 active → UFW active 且 `/etc/default/ufw` 的 `IPV6` 不为 `yes`（ufw 读取时统一转小写并去掉引号，`IPV6="NO"` 同样视为关闭 IPv6；缺行时不启用 IPv6） → 装前快照可解析。任一不符以退出码 `4` 拒绝；前置校验只是提前反馈，真正的权威校验仍在 `run_init` 的 `runtime-write.lock` 内重做；Skyline 健康、证书与核心二进制等应用态不在其中。
 - `tcp_acceleration` 的真源是标记；`state.json` 保留部署时的快照供 `apply`/`status` 使用。`easy_x tcp-resume` 只读标记，因此未安装或已卸载主机的待重启加速也能续装（`easy_x-skyline-setup.service` 的条件是标记 + `kernel-reboot-required`）。
 - 损坏的装前快照在重建前会先另存 `ufw-preinstall.snapshot.json.invalid.bak`（`0600`，不参与校验、不随卸载删除）；备份位已被不同内容占用时拒绝重建并零变更。
+
+---
+
+## 3.2 `apply-cloud` 的收敛与验收顺序
+
+`workflows/lifecycle.py::apply_cloud` 固定按一个可重跑的顺序执行（任一步失败都留下可直接重跑的中间态）：
+
+1. `verify_token_and_zone`：先用 Token 核对 Zone，再改任何记录。
+2. 模式 1 的证书阶段：`ensure_acm_certificate` 以云上现状为准（带 `easy_x-managed` 标签的证书优先，绕过用户自备同域名证书、验证失败与超龄 `PENDING_VALIDATION`）→ 写回验证 `CNAME` → `wait_acm_issued`。`state.json` 里的 ARN 被删或换掉时就在这一步自愈。
+3. 分发收敛：`ensure_distribution` 按 alias 反查（CloudFront alias 在账号内唯一），`_converge_distribution` 要求 `Comment` 与回源域名都属于 easy_x，且只在字段真的漂移时用 `--if-match <ETag>` 写回。
+4. `wait_distribution_deployed`：轮询 `get-distribution` 到 `Status=Deployed`（上限 900s）；分布已收敛（连同新 ACM ARN）后**立即写一次** `state.json`，后续 DNS/Transform Rule 失败也不会丢掉已建资源的追踪。
+5. 其余 DNS（直连 `A`）与模式 2 的 Transform Rule；最后再写一次 `state.json`。
+6. `verify_public_deployment`：对公网订阅域名做无效 Token 探活（必须 `403`，模式 1 带源站守卫头），失败报「公网验收失败」（退出码 `7`）并提示先 `apply`。
+
+瞬时错误的重试边界（不靠“重试一切”，因为重试写入可能重复创建）：
+
+- AWS：`Throttling` / `RequestLimitExceeded` / `TooManyRequests` / `Rate exceeded` 对所有命令重试（AWS 在执行前就拒了）；`ServiceUnavailable` / `InternalFailure` 等 `5xx` 标记仅对 `list-` / `get-` / `describe-` 重试（仅凭 stderr 判定，AWS CLI 的连接类错误不含这些标记，不会重试）。共 3 次尝试，退避 2s、4s。
+- Cloudflare：`429` 对所有方法重试；`5xx` 与网络异常只重试 `GET`（创建/修改超时可能已经落地）。共 3 次尝试，退避 2s、4s。
 
 ---
 

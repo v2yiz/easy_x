@@ -25,6 +25,7 @@ from tests.cloud.support import (
     _FakeHttpClient,
     _owned_record,
     _rulesets_url,
+    _ScriptedHttpClient,
 )
 
 
@@ -705,3 +706,39 @@ def test_cloudflare_refuses_a_same_ref_rule_without_action_parameters() -> None:
             _CF_TOKEN, "zone-1", "node.example.com", _ORIGIN_SECRET
         )
     assert http.methods() == ["GET", "GET"]
+
+
+def test_cloudflare_retries_a_rate_limited_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr("easy_x.adapters.cloudflare.time.sleep", sleeps.append)
+    http = _ScriptedHttpClient(
+        [
+            _cf_failure(429, message="rate limited"),
+            _cf_success([{"id": "zone-1", "name": "example.com"}]),
+        ]
+    )
+
+    zone_id = CloudflareAdapter(http).verify_token_and_zone(_CF_TOKEN, "example.com")
+
+    assert zone_id == "zone-1"
+    assert len(http.calls) == 2
+    assert sleeps == [2.0]
+
+
+def test_cloudflare_does_not_retry_a_rejected_create(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr("easy_x.adapters.cloudflare.time.sleep", sleeps.append)
+    http = _ScriptedHttpClient([_cf_success([]), _cf_failure(503, message="unavailable")])
+
+    with pytest.raises(CloudApiError):
+        CloudflareAdapter(http).upsert_dns_record(
+            _CF_TOKEN,
+            "zone-1",
+            record_type="A",
+            name="node.example.com",
+            content="203.0.113.10",
+            proxied=True,
+        )
+
+    assert [method for method, _ in http.calls] == ["GET", "POST"]
+    assert sleeps == []

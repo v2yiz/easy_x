@@ -298,7 +298,7 @@ def test_sync_retries_a_failed_cross_month_unblock(tmp_path: Path) -> None:
     lifecycle.apply_local(host.container, blocked=True)
     host.clock.now = datetime(2026, 6, 1, 0, 30, tzinfo=timezone.utc)
     state = host.state_store.load_state()
-    host.runner.fail_matches.append("reload-or-restart easy_x-caddy.service")
+    host.runner.fail_matches.append("caddy reload")
 
     with pytest.raises(ExternalCommandError):
         traffic_guard.sync_cdn_traffic(host.container, state)

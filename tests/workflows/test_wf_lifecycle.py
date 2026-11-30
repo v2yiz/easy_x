@@ -10,10 +10,12 @@ from easy_x.domain.constants import (
     PORT_LOCAL_CDN_BACKEND,
 )
 from easy_x.domain.errors import (
+    CloudApiError,
     ConfigError,
     ExternalCommandError,
     VerificationError,
 )
+from easy_x.domain.models import SecretStr
 from easy_x.domain.topology import ProtocolId
 from easy_x.workflows import (
     lifecycle,
@@ -22,6 +24,8 @@ from easy_x.workflows import (
 from easy_x.workflows.container import ServiceContainer
 from tests.workflows.support import (
     _ALICE_TOKEN,
+    _AWS_KEY,
+    _AWS_SECRET,
     _BOB_TOKEN,
     _caddy_is_blocked,
     _external_node_document,
@@ -85,7 +89,7 @@ def test_edit_subscription_rolls_back_when_caddy_reload_fails(tmp_path: Path) ->
     _install(host, ProtocolId.REALITY_CLOUDFLARE)
     before_caddy = host.paths.caddy_config.read_bytes()
     before_state = host.paths.state_file.read_bytes()
-    host.runner.fail_matches.append("reload-or-restart easy_x-caddy.service")
+    host.runner.fail_matches.append("caddy reload")
     with pytest.raises(ExternalCommandError):
         lifecycle.edit_subscription(
             host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
@@ -220,7 +224,7 @@ def test_edit_subscription_rolls_back_a_pending_publish_when_caddy_reload_fails(
         name: (host.paths.subscription_dir / name).read_bytes()
         for name in _subscription_products(host)
     }
-    host.runner.fail_matches.append("reload-or-restart easy_x-caddy.service")
+    host.runner.fail_matches.append("caddy reload")
 
     with pytest.raises(ExternalCommandError):
         lifecycle.edit_subscription(host.container, _external_node_document())
@@ -299,7 +303,7 @@ def test_renew_certificates_renews_the_single_mode_one_lineage_and_reloads_caddy
     renewed = lifecycle.renew_certificates(host.container)
     assert renewed == (CERTBOT_LINEAGE_DIRECT,)
     assert host.certbot.calls == [f"issue:{CERTBOT_LINEAGE_DIRECT}"]
-    assert host.runner.count("systemctl", "reload-or-restart", "easy_x-caddy.service") == 1
+    assert host.runner.count(str(host.paths.caddy_bin), "reload") == 1
 
 
 def test_apply_cloud_converges_dns_and_edge_rules(tmp_path: Path) -> None:
@@ -371,6 +375,32 @@ def test_apply_local_fails_acceptance_when_the_certificate_lineage_is_gone(
 
     with pytest.raises(VerificationError, match="origin_tls_fingerprint"):
         lifecycle.apply_local(host.container)
+
+
+def test_apply_cloud_persists_the_distribution_before_waiting_for_deployment(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    # 模拟 state 落后于云端（旧 id），才能区分“先落盘”与“等完再落盘”。
+    host.state_store.save_state(
+        replace(host.state_store.load_state(), aws_cloudfront_distribution_id="dist-stale")
+    )
+    host.cloudfront.failures.add("deploy")
+
+    with pytest.raises(CloudApiError):
+        lifecycle.apply_cloud(
+            host.container,
+            aws_access_key_id=_AWS_KEY,
+            aws_secret_access_key=SecretStr(_AWS_SECRET),
+        )
+
+    # 部署等待失败不能丢掉已收敛的分发：否则 uninstall 只按 state 里的旧 id 删除。
+    converged = next(iter(host.cloudfront.distributions.values()))
+    assert (
+        host.state_store.load_state().aws_cloudfront_distribution_id
+        == converged.distribution_id
+    )
 
 
 def test_apply_cloud_reports_an_unreadable_cf_token_file(tmp_path: Path) -> None:

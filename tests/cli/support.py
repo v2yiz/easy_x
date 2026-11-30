@@ -454,13 +454,14 @@ class _CloudFront:
         self._calls = calls
         self.acm_certificates: tuple[AcmCertificateSummary, ...] = ()
         self.credentials: list[tuple[str, str]] = []
+        self.acm_arn = "arn:aws:acm:us-east-1:1:certificate/cert-1"
 
     def ensure_acm_certificate(
         self, access_key_id: str, secret_access_key: SecretStr, domain_name: str
     ) -> tuple[str, tuple[tuple[str, str], ...]]:
         self._calls.add("cloudfront.acm")
         return (
-            "arn:aws:acm:us-east-1:1:certificate/cert-1",
+            self.acm_arn,
             ((f"_validate.{domain_name}", "_acme.validation.example"),),
         )
 
@@ -515,6 +516,16 @@ class _CloudFront:
             acm_certificate_arn=acm_certificate_arn,
             etag="etag-1",
         )
+
+    def wait_distribution_deployed(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        distribution_id: str,
+        *,
+        timeout_seconds: float = 900.0,
+    ) -> None:
+        self._calls.add(f"cloudfront.wait_deployed:{distribution_id}")
 
     def delete_distribution(
         self, access_key_id: str, secret_access_key: SecretStr, distribution_id: str
@@ -575,6 +586,7 @@ class _Http:
 
     def __init__(self, camouflage_dir: Path) -> None:
         self._index = camouflage_dir / "index.html"
+        self.public_probe_status = 403
 
     def request(
         self,
@@ -588,7 +600,10 @@ class _Http:
         ca_file: Path | None = None,
     ) -> HttpResponse:
         if "subscribe?token=" in url:
-            return HttpResponse(status=403, headers={"X-Robots-Tag": "noindex"}, body=b"")
+            status = 403 if resolve_ip is not None else self.public_probe_status
+            return HttpResponse(
+                status=status, headers={"X-Robots-Tag": "noindex"}, body=b""
+            )
         if "__easy_x_404_check__" in url:
             return HttpResponse(status=404, headers={}, body=b"")
         payload = self._index.read_bytes() if self._index.exists() else b""

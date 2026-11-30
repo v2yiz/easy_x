@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import time
 from collections.abc import Callable, Mapping, Sequence
 
 from easy_x.adapters._common import json_string_field
@@ -25,6 +26,9 @@ _CF_TRANSFORM_RULESET_NAME = "easy_x-transform-rules"
 _PAGE_SIZE = 100
 _RULE_HOST_RE = re.compile(r'http\.host\s+eq\s+"([^"]+)"')
 _API_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
+_CF_ATTEMPTS = 3
+_CF_RETRY_BACKOFF = 2.0
+_CF_RETRYABLE_SERVER_STATUS = frozenset({500, 502, 503, 504})
 
 
 def validate_cf_token(token: SecretStr) -> str:
@@ -106,12 +110,25 @@ class CloudflareAdapter:
             "Content-Type": "application/json",
         }
         body = None if payload is None else json.dumps(payload).encode("utf-8")
-        try:
-            response = self._http.request(
-                method, f"{self._api_base}{path}", headers=headers, body=body
+        for attempt in range(1, _CF_ATTEMPTS + 1):
+            try:
+                response = self._http.request(
+                    method, f"{self._api_base}{path}", headers=headers, body=body
+                )
+            except ExternalCommandError as exc:
+                # 只重试读命令：超时的创建/修改可能已经落地。
+                if method == "GET" and attempt < _CF_ATTEMPTS:
+                    time.sleep(_CF_RETRY_BACKOFF * attempt)
+                    continue
+                raise CloudApiError(f"cloudflare {method} {path} failed: {exc}") from None
+            # 429 在请求执行前就被拒，任何方法都可重试；5xx 可能已经落地，只重试读命令。
+            retryable = response.status == 429 or (
+                method == "GET" and response.status in _CF_RETRYABLE_SERVER_STATUS
             )
-        except ExternalCommandError as exc:
-            raise CloudApiError(f"cloudflare {method} {path} failed: {exc}") from None
+            if attempt < _CF_ATTEMPTS and retryable:
+                time.sleep(_CF_RETRY_BACKOFF * attempt)
+                continue
+            break
         if method == "DELETE" and response.status in (200, 204) and not response.body:
             return None, {}
         document: dict[str, object] | None = None
