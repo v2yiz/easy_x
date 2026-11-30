@@ -25,8 +25,6 @@ _BASE64_FLAGS = ("base64", "uri", "v2ray", "shadowrocket")
 _REWRITE_TARGETS = (
     "mihomo.yaml",
     "mihomo-all.yaml",
-    "mihomo-ios.yaml",
-    "mihomo-ios-all.yaml",
     "base64.txt",
     "base64-all.txt",
 )
@@ -34,7 +32,6 @@ _SUB_MATCHERS = (
     "@easy_x_sub_yaml_flag",
     "@easy_x_sub_base64_flag",
     "@easy_x_sub_yaml_ua",
-    "@easy_x_sub_ios",
     "@easy_x_sub_all",
 )
 
@@ -85,10 +82,6 @@ _SUB_ROUTE_MATCHERS = (
     "%(indent)s\t\t@easy_x_sub_yaml_ua expression "
     "{http.request.header.User-Agent}.lowerAscii()"
     ".matches('.*(clash|mihomo|stash|flclash|verge|bettbox).*')",
-    "%(indent)s\t\t@easy_x_sub_ios expression "
-    "{query.os}.lowerAscii() in ['ios','iphone','ipad'] || "
-    "{http.request.header.User-Agent}.lowerAscii()"
-    ".matches('.*(iphone|ipad|ipod|(^|[^a-z])ios([^a-z]|$)).*')",
     "%(indent)s\t\t@easy_x_sub_all expression {query.node}.lowerAscii() == 'all'",
 )
 
@@ -142,11 +135,6 @@ _SUB_BLOCK_SNIPPETS: tuple[tuple[str, str], ...] = (
 )
 
 _NORMALIZED_SUB_SNIPPETS: tuple[tuple[str, str], ...] = (
-    (
-        "handle @easy_x_sub_ios { handle @easy_x_sub_all "
-        "{ rewrite * /mihomo-ios-all.yaml } handle { rewrite * /mihomo-ios.yaml } }",
-        "Mihomo iOS 分支必须合并为单个 handle @easy_x_sub_ios 块",
-    ),
     (
         "handle @easy_x_sub_all { rewrite * /mihomo-all.yaml } handle { rewrite * /mihomo.yaml }",
         "Mihomo 分支缺少 node=all 与默认兜底",
@@ -358,14 +346,6 @@ def _mihomo_handler(matcher: str, state: State, indent: str) -> list[str]:
         f"{body}handle {matcher} {{",
         f'{body}\theader Content-Disposition "attachment; '
         f'filename={state.sub_download_name}"',
-        f"{body}\thandle @easy_x_sub_ios {{",
-        f"{body}\t\thandle @easy_x_sub_all {{",
-        f"{body}\t\t\trewrite * /mihomo-ios-all.yaml",
-        f"{body}\t\t}}",
-        f"{body}\t\thandle {{",
-        f"{body}\t\t\trewrite * /mihomo-ios.yaml",
-        f"{body}\t\t}}",
-        f"{body}\t}}",
         f"{body}\thandle @easy_x_sub_all {{",
         f"{body}\t\trewrite * /mihomo-all.yaml",
         f"{body}\t}}",
@@ -440,8 +420,8 @@ def validate_caddyfile(
         for snippet, message in (*_SUB_BLOCK_SNIPPETS, *_NORMALIZED_SUB_SNIPPETS):
             _expect(snippet in subscription or snippet in normalized, message)
         _expect(
-            normalized.count("handle @easy_x_sub_ios {") == 2,
-            "Mihomo 分发必须只含单个同级的 handle @easy_x_sub_ios 块",
+            "@easy_x_sub_ios" not in subscription and "mihomo-ios" not in subscription,
+            "Caddyfile 不得保留已移除的 iOS 订阅分支",
         )
         for snippet, message in _SUB_ABSENT_SNIPPETS:
             _expect(snippet not in normalized, message)

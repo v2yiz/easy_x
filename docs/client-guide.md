@@ -2,7 +2,7 @@
 
 安装结束时 `easy_x install` 会直接打印订阅链接与节点 URI（与 `sudo easy_x show` 的内容一致），复制订阅链接导入客户端即可；之后需要重新查看时执行 `sudo easy_x show`（或 `sudo easy_x subscription`）。订阅链接会自动识别客户端类型并下发对应格式（亦可在链接末尾追加 `&flag=clash|base64` 强制指定）。
 
-> **订阅固定输出 6 份产物**：`base64.txt` / `base64-all.txt` / `mihomo.yaml` / `mihomo-all.yaml` / `mihomo-ios.yaml` / `mihomo-ios-all.yaml`。客户端可选 Mihomo 系列（YAML）或导入 Base64 节点列表的通用客户端。
+> **订阅固定输出 4 份产物**：`base64.txt` / `base64-all.txt` / `mihomo.yaml` / `mihomo-all.yaml`。客户端可选 Mihomo 系列（YAML，全平台统一低内存模板）或导入 Base64 节点列表的通用客户端。
 
 > 客户端里显示的订阅名取自响应头的下载名，**不带 `.yaml` 后缀**，默认 `EASY-X`；需要改名时在 `easy_x install` 的「订阅名称」项或 `--sub-download-name` 指定（仅字母/数字/`._-`）。
 
@@ -39,7 +39,7 @@
 - **Reality 通用要求**：服务端使用 Xray Core 生成 Reality 密钥，Mihomo 侧直连节点启用 `support-x25519mlkem768`（与服务端 X25519MLKEM768 混合密钥交换一致）。**时钟同步要求**：服务端已开启 2 分钟抗重放时间窗校验，客户端设备必须开启系统自动校时；若本机与服务端时钟偏差超过 2 分钟，握手会静默回落到伪装站导致直连失败。
 - **iOS 客户端**：
   - 使用 `Shadowrocket（小火箭）` 仅获取节点列表（不包含服务端下发的分流规则），需在客户端内选好分流规则/配置（通常保持默认即可）。
-  - 使用 `Clash Mi` 获取 Mihomo 订阅时（或链接追加 `&os=ios`）会自动精简嗅探配置并关闭 `tcp-concurrent`，降低后台内存占用。
+  - 使用 `Clash Mi` 获取 Mihomo 订阅时直接下发全平台统一的 50 MiB 低内存模板（已默认关闭嗅探、`tcp-concurrent` 与 `store-fake-ip`，且不加载 `Country.mmdb`）。
 - **Android Google FCM 推送**：
   - 若前台正常但后台收不到推送，请在系统与客户端中：① 关闭“允许绕过 VPN”，确保 Google Play 服务走代理；② 允许代理客户端与 Google Play 服务无限制后台运行；③ 重启设备清理旧 DNS 缓存。
 

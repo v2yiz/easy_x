@@ -57,12 +57,12 @@
 
 - **路径匹配**：Caddy 仅精准放行 `/subscribe` 与 `/sub`，带无效 Token 返回 `403`，其余路径返回 `404`，全部响应附带 `X-Robots-Tag: noindex, nofollow, noarchive`。
 - **多端自适应**：
-  - `User-Agent` 或 `&flag=clash|mihomo|yaml` → Mihomo YAML（支持 `&os=ios` 低内存精简变体）；
-  - `&flag=base64|uri|v2ray` → 通用 Base64 节点列表；
+  - `User-Agent` 或 `&flag=clash|mihomo|meta|stash|yaml` → 全平台统一低内存 Mihomo YAML；
+  - `&flag=base64|uri|v2ray|shadowrocket` → 通用 Base64 节点列表；
   - 默认回退 → 通用 Base64 节点列表；
   - `&node=all` → 合并 `SubscriptionConfig.nodes` 中的外部聚合节点。
-- **固定 6 份产物**：`base64.txt` / `base64-all.txt` / `mihomo.yaml` / `mihomo-all.yaml` / `mihomo-ios.yaml` / `mihomo-ios-all.yaml`。
-- **订阅名称**：Mihomo 响应的 `Content-Disposition` 下载名直接用 `sub_download_name`，**不带 `.yaml` 后缀**，客户端因此把该名字直接显示为订阅名；默认 `EASY-X`，安装交互或 `--sub-download-name` 可改（仅字母/数字/`._-`，1-64 位）。磁盘上的产物文件名不受影响（仍是上述 6 个固定名）。
+- **固定 4 份产物**：`base64.txt` / `base64-all.txt` / `mihomo.yaml` / `mihomo-all.yaml`。
+- **订阅名称**：Mihomo 响应的 `Content-Disposition` 下载名直接用 `sub_download_name`，**不带 `.yaml` 后缀**，客户端因此把该名字直接显示为订阅名；默认 `EASY-X`，安装交互或 `--sub-download-name` 可改（仅字母/数字/`._-`，1-64 位）。磁盘上的产物文件名不受影响（仍是上述 4 个固定名）。
 
 ---
 

@@ -32,7 +32,6 @@ from easy_x.renderers import (
     render_camouflage_site,
     render_subscription_bundle,
     render_xray_server_config,
-    strip_mihomo_sniffer_for_ios,
     validate_caddyfile,
     validate_xray_server_config,
 )
@@ -446,15 +445,13 @@ def test_caddyfile_validation_rejects_missing_guards() -> None:
 
 
 @pytest.mark.parametrize("protocol", _TOPOLOGIES)
-def test_subscription_bundle_has_six_products(protocol: str) -> None:
+def test_subscription_bundle_has_four_products(protocol: str) -> None:
     bundle = _bundle(protocol)
     assert set(bundle.files) == {
         "base64.txt",
         "base64-all.txt",
         "mihomo.yaml",
         "mihomo-all.yaml",
-        "mihomo-ios.yaml",
-        "mihomo-ios-all.yaml",
     }
 
 
@@ -500,21 +497,67 @@ def test_subscription_mihomo_external_nodes() -> None:
     assert '  - name: "opt-reality-ext"' in all_mihomo
 
 
-def test_subscription_ios_variants_strip_sniffer() -> None:
+def test_subscription_mihomo_template_is_unified_low_memory() -> None:
     bundle = _bundle("reality-cloudfront")
-    desktop = bundle.files["mihomo.yaml"].decode("utf-8")
-    ios = bundle.files["mihomo-ios.yaml"].decode("utf-8")
-    assert "sniffer:" in desktop
-    assert "tcp-concurrent: true" in desktop
-    assert "sniffer:" not in ios
-    assert "tcp-concurrent: false" in ios
-    assert "proxies:" in ios
-    assert "rules:" in ios
+    mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
+    assert "sniffer:" not in mihomo
+    assert "tcp-concurrent: false" in mihomo
+    assert "store-fake-ip: false" in mihomo
+    assert "GEOIP,LAN" not in mihomo
+    assert "RULE-SET,private-ip,DIRECT,no-resolve" in mihomo
+    assert "RULE-SET,proxy-services,PROXY" in mihomo
+    assert "RULE-SET,geosite-ai,PROXY" in mihomo
+    assert "AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,geosite-google)),REJECT" in mihomo
+    assert mihomo.index("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT") < mihomo.index(
+        "RULE-SET,telegram-fallback,PROXY,no-resolve"
+    )
+    assert "proxies:" in mihomo
+    assert "rules:" in mihomo
 
 
-def test_strip_mihomo_sniffer_rejects_inline_mapping() -> None:
-    with pytest.raises(ConfigError):
-        strip_mihomo_sniffer_for_ios("sniffer: {enable: true}\nrules: []\n")
+def test_mihomo_template_domain_patterns_reject_partial_wildcards() -> None:
+    """Mirror mihomo ValidAndSplitDomain: '*' must occupy an entire DNS label."""
+    lines = _template("mihomo.yaml").splitlines()
+    section = ""
+    collecting = ""
+    invalid: list[str] = []
+    scanned = {"fake-ip-filter": 0, "payload": 0}
+    for line in lines:
+        if line and not line[0].isspace():
+            section = line.rstrip(":")
+            collecting = ""
+            continue
+        indent = len(line) - len(line.lstrip())
+        if section == "dns" and line.strip() == "fake-ip-filter:":
+            collecting = "fake-ip-filter"
+            continue
+        if section == "rule-providers":
+            stripped = line.strip()
+            if stripped == "behavior: domain":
+                collecting = "payload"
+                continue
+            if stripped.startswith("behavior:") or re.match(r"^    [a-z0-9-]+:$", line):
+                collecting = ""
+                continue
+        if collecting and indent <= 4:
+            collecting = ""
+        if not collecting:
+            continue
+        match = re.match(r"^\s*-\s+'([^']+)'\s*$", line)
+        if not match:
+            continue
+        pattern = match.group(1)
+        if pattern.startswith("rule-set:"):
+            continue
+        scanned[collecting] += 1
+        for label in pattern.lstrip("+.").split("."):
+            if "*" in label and label != "*":
+                invalid.append(pattern)
+                break
+    # 两个采集区都必须真采到内容，否则缩进一变本护栏就静默空转。
+    assert scanned["fake-ip-filter"] > 0
+    assert scanned["payload"] > 0
+    assert invalid == []
 
 
 def test_subscription_rejects_broken_templates() -> None:
@@ -622,11 +665,8 @@ def test_caddyfile_subscription_dispatch_structure() -> None:
     state = _state("reality-cloudfront")
     content = render_caddyfile(state, _caddy_paths())
     normalized = _normalized(content)
-    assert normalized.count("handle @easy_x_sub_ios {") == 2
-    assert (
-        "handle @easy_x_sub_ios { handle @easy_x_sub_all "
-        "{ rewrite * /mihomo-ios-all.yaml } handle { rewrite * /mihomo-ios.yaml } }"
-    ) in normalized
+    assert "@easy_x_sub_ios" not in normalized
+    assert "mihomo-ios" not in normalized
     assert "handle @easy_x_sub_all { handle @easy_x_sub_all" not in normalized
     assert (
         "handle @easy_x_sub_all { rewrite * /mihomo-all.yaml } "
@@ -642,16 +682,16 @@ def test_caddyfile_subscription_dispatch_structure() -> None:
 def test_caddyfile_validation_rejects_broken_dispatch() -> None:
     state = _state("reality-cloudfront")
     content = render_caddyfile(state, _caddy_paths())
-    without_ios_fallback = content.replace("rewrite * /mihomo-ios.yaml", "respond 404")
+    without_mihomo_fallback = content.replace("rewrite * /mihomo.yaml", "respond 404")
     with pytest.raises(ConfigError):
-        validate_caddyfile(without_ios_fallback, state=state)
+        validate_caddyfile(without_mihomo_fallback, state=state)
     nested_all = content.replace(
         "rewrite * /base64-all.txt",
         "handle @easy_x_sub_all { rewrite * /base64-all.txt }",
     )
     with pytest.raises(ConfigError):
         validate_caddyfile(nested_all, state=state)
-    duplicated_ios = content.replace(
+    legacy_ios = content.replace(
         "@easy_x_sub_all expression {query.node}.lowerAscii() == 'all'",
         "@easy_x_sub_all expression {query.node}.lowerAscii() == 'all'\n"
         "\t\thandle @easy_x_sub_ios {\n"
@@ -660,7 +700,7 @@ def test_caddyfile_validation_rejects_broken_dispatch() -> None:
         1,
     )
     with pytest.raises(ConfigError):
-        validate_caddyfile(duplicated_ios, state=state)
+        validate_caddyfile(legacy_ios, state=state)
 
 
 def test_camouflage_h1_matches_the_seeded_title_without_placeholders() -> None:

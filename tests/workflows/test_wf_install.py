@@ -60,7 +60,7 @@ def test_install_every_topology_end_to_end(tmp_path: Path, protocol: ProtocolId)
 
     assert host.paths.caddy_config.exists()
     assert host.container.proxy_config_path(result.state).exists()
-    expected_products = 6
+    expected_products = 4
     assert len(_subscription_products(host)) == expected_products
     assert (host.paths.systemd_dir / "easy_x-caddy.service").exists()
     assert (host.paths.systemd_dir / host.container.proxy_unit(result.state)).exists()

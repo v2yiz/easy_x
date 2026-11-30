@@ -71,7 +71,7 @@ def test_traffic_guard_state_machine(tmp_path: Path) -> None:
     userinfo = host.container.userinfo_file().read_text(encoding="utf-8")
     assert f"download={blocked.usage.used_bytes}" in userinfo
     assert f"total={limit}" in userinfo
-    assert len(_subscription_products(host)) == 6
+    assert len(_subscription_products(host)) == 4
     proxy_config = json.loads(host.container.proxy_config_path(state).read_text(encoding="utf-8"))
     assert [inbound["tag"] for inbound in proxy_config["inbounds"]] == ["vless-reality-in"]
 

@@ -16,8 +16,6 @@ _SUBSCRIPTION_FILES: tuple[str, ...] = (
     "base64-all.txt",
     "mihomo.yaml",
     "mihomo-all.yaml",
-    "mihomo-ios.yaml",
-    "mihomo-ios-all.yaml",
 )
 
 

@@ -9,7 +9,6 @@ from easy_x.renderers.camouflage import (
 from easy_x.renderers.subscription import (
     SubscriptionBundle,
     render_subscription_bundle,
-    strip_mihomo_sniffer_for_ios,
 )
 from easy_x.renderers.xray_server import (
     RealityKeypair,
@@ -37,7 +36,6 @@ __all__ = [
     "render_camouflage_site",
     "render_subscription_bundle",
     "render_xray_server_config",
-    "strip_mihomo_sniffer_for_ios",
     "validate_caddyfile",
     "validate_xray_server_config",
 ]

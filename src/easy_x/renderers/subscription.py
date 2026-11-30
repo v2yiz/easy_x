@@ -3,8 +3,7 @@
 import base64
 import binascii
 import json
-import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from easy_x.domain.errors import ConfigError
@@ -25,8 +24,6 @@ from easy_x.renderers.xray_server import (
 _NODE_MARKER = "# EASY_X_PROXY_NODE"
 _NAME_MARKER = "# EASY_X_PROXY_NAME"
 _GROUP_MARKER = "# EASY_X_PROXY_GROUP"
-_SNIFFER_MARKER = "sniffer:"
-_TCP_CONCURRENT_RE = re.compile(r"^tcp-concurrent:[ \t]*true[ \t]*(#.*)?\Z")
 
 
 @dataclass(frozen=True)
@@ -36,37 +33,8 @@ class SubscriptionBundle:
     files: Mapping[str, bytes]
 
 
-def strip_mihomo_sniffer_for_ios(yaml_text: str) -> str:
-    """Drop the top-level sniffer block and disable tcp-concurrent for iOS clients."""
-    output: list[str] = []
-    skipping = False
-    for line in yaml_text.splitlines():
-        if not skipping and line.startswith(_SNIFFER_MARKER):
-            remainder = line[len(_SNIFFER_MARKER) :].strip()
-            if remainder and not remainder.startswith("#"):
-                raise ConfigError("Mihomo 模板的 sniffer 段必须写成块映射")
-            skipping = True
-            continue
-        if skipping:
-            if line.startswith("#"):
-                output.append(line)
-                continue
-            if line and not line[0].isspace():
-                skipping = False
-            else:
-                continue
-        if _TCP_CONCURRENT_RE.match(line):
-            output.append("tcp-concurrent: false")
-            continue
-        output.append(line)
-    stripped = "\n".join(output)
-    if yaml_text.endswith("\n"):
-        stripped += "\n"
-    return stripped
-
-
 def render_subscription_bundle(state: State, *, mihomo_template: str) -> SubscriptionBundle:
-    """Render every subscription product once per node and publish both variants."""
+    """Render every subscription product once per node for both default and -all variants."""
     spec = get_topology(state.protocol)
     products: list[tuple[bool, str, str, str]] = []
     if spec.direct_reality:
@@ -93,7 +61,6 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
     for marker in (_NODE_MARKER, _NAME_MARKER, _GROUP_MARKER):
         if sum(1 for line in lines if line == marker) != 1:
             raise ConfigError(f"Mihomo 模板占位符必须且只能出现一次：{marker}")
-    ios_lines = strip_mihomo_sniffer_for_ios(mihomo_template).splitlines()
     files: dict[str, bytes] = {}
     for suffix, include_optional in (("", False), ("-all", True)):
         chosen = [entry for entry in products if include_optional or not entry[0]]
@@ -101,9 +68,17 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
         names = [name for _, name, _, _ in chosen]
         blocks = [block for _, _, _, block in chosen]
         files[f"base64{suffix}.txt"] = base64.b64encode("\n".join(uris).encode()) + b"\n"
-        files[f"mihomo{suffix}.yaml"] = _substitute_mihomo(lines, names, blocks).encode()
-        ios = _substitute_mihomo(ios_lines, names, blocks)
-        files[f"mihomo-ios{suffix}.yaml"] = ios.encode()
+        output: list[str] = []
+        for line in lines:
+            if line == _NODE_MARKER:
+                output.extend(text for block in blocks for text in block.splitlines())
+                continue
+            if line == _NAME_MARKER:
+                output.extend(f"        - {json_scalar(name)}" for name in names)
+                continue
+            if line != _GROUP_MARKER:
+                output.append(line)
+        files[f"mihomo{suffix}.yaml"] = ("\n".join(output) + "\n").encode()
     for label, secret in (
         ("源站头密钥", state.origin_header_secret),
         ("Reality 私钥", state.reality_private_key),
@@ -121,24 +96,6 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
             if plaintext in scanned or plaintext in content:
                 raise ConfigError(f"订阅产物 {name} 泄露{label}")
     return SubscriptionBundle(files=files)
-
-
-def _substitute_mihomo(
-    template_lines: Sequence[str], names: Sequence[str], blocks: Sequence[str]
-) -> str:
-    """Expand the three template markers with the node blocks and proxy names."""
-    output: list[str] = []
-    for line in template_lines:
-        if line == _NODE_MARKER:
-            for block in blocks:
-                output.extend(block.splitlines())
-            continue
-        if line == _NAME_MARKER:
-            output.extend(f"        - {json_scalar(name)}" for name in names)
-            continue
-        if line != _GROUP_MARKER:
-            output.append(line)
-    return "\n".join(output) + "\n"
 
 
 def _reality_product(node: VlessRealityNode, *, yaml_block: bool) -> str:
