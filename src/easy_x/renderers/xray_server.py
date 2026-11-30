@@ -39,8 +39,12 @@ class RealityKeypair:
 def parse_xray_x25519_output(output: str) -> RealityKeypair:
     """Parse ``xray x25519`` output across the old and new field names."""
     fields: dict[str, str] = {}
+    observed: list[str] = []
     for line in output.splitlines():
+        if not line.strip():
+            continue
         label, separator, value = line.partition(":")
+        observed.append(label.strip()[:40])
         if separator:
             # 新版把公钥标成 Password (PublicKey)：括号内注解不算字段名。
             name = label.partition("(")[0].replace(" ", "").lower()
@@ -49,7 +53,8 @@ def parse_xray_x25519_output(output: str) -> RealityKeypair:
     chosen_public = fields.get("password") or fields.get("publickey")
     if not private_key or not chosen_public:
         raise ValidationError(
-            f"xray x25519 输出缺少私钥或公钥（实际字段：{', '.join(sorted(fields)) or '无'}）"
+            "xray x25519 输出缺少私钥或公钥"
+            f"（实际字段：{'、'.join(observed) or '无输出'}）"
         )
     for candidate in (private_key, chosen_public):
         if REALITY_PUBLIC_KEY_RE.match(candidate) is None:

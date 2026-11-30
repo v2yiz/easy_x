@@ -354,6 +354,16 @@ def test_parse_xray_x25519_rejects_incomplete_output(output: str) -> None:
         parse_xray_x25519_output(output)
 
 
+def test_parse_xray_x25519_reports_observed_labels() -> None:
+    with pytest.raises(ValidationError) as missing_public:
+        parse_xray_x25519_output(f"PrivateKey: {'P' * 43}\nSeed: {'s' * 43}\n")
+    assert "PrivateKey" in str(missing_public.value)
+    assert "Seed" in str(missing_public.value)
+    with pytest.raises(ValidationError) as silent:
+        parse_xray_x25519_output("")
+    assert "无输出" in str(silent.value)
+
+
 @pytest.mark.parametrize("protocol", _TOPOLOGIES)
 @pytest.mark.parametrize("blocked", [False, True])
 @pytest.mark.parametrize("subscription_ok", [True, False])
