@@ -21,8 +21,8 @@ from tests.cli.support import (
     _run,
 )
 
-# 模式 2：部署模式 → 根域名 → 直连域名 → 节点域名 → 两个节点名 → 订阅名 → Owner Token
-# → IPv4；CF Token 走不回显输入。
+# 模式 2：加速模式（仅未初始化主机问）→ 部署模式 → 根域名 → 直连域名 → 节点域名
+# → 两个节点名 → 订阅名 → Owner Token → IPv4；CF Token 走不回显输入。
 _MODE_TWO_ANSWERS = [
     "2",
     "example.com",
@@ -130,7 +130,7 @@ def test_install_requires_a_terminal(tmp_path: Path) -> None:
 
 def test_install_auto_initializes_uninitialized_host(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    code, out, err, _ = _install(host, [*_MODE_TWO_ANSWERS, "2"], [_CF_TOKEN])
+    code, out, err, _ = _install(host, ["2", *_MODE_TWO_ANSWERS], [_CF_TOKEN])
     assert code == 0, err or out
     marker = host.state_store.load_host_init_marker()
     assert marker is not None

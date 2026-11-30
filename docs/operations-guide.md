@@ -14,7 +14,7 @@
 已由 `bootstrap.sh` 安装的主机可直接用内置命令更新（等价于在安装目录里跑一遍 `bootstrap.sh`）：
 ```bash
 sudo easy_x upgrade              # 默认跟随 main
-sudo easy_x upgrade --ref v0.8.1 # 锁到发版 tag（每个发版都有 tag）
+sudo easy_x upgrade --ref v0.8.2 # 锁到发版 tag（每个发版都有 tag）
 ```
 `upgrade` 只原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，**不改** `/etc/easy_x/state.json`、证书与云端资源；完成后按需执行 `sudo easy_x apply`（仅本机重建）或 `sudo easy_x apply-cloud`（同步云端）。当前进程仍是旧代码，后续 `easy_x` 命令才走新版本。源码目录缺失 `bootstrap.sh`（例如不是经它安装）时会直接报错退出，请改用下面的 curl 入口。
 
@@ -80,11 +80,13 @@ sudo easy_x apply-cloud
 
 ## 3. 系统初始化（`easy_x init`）、TCP 加速与 SSH 端口
 
-主机初始化会在首次 `sudo easy_x install` 时自动完成（也可单独执行 `sudo easy_x init` 预先初始化或修复）：先 `apt-get update` + `apt-get upgrade`（带 `DPkg::Lock::Timeout=300`，后台升级占用 dpkg 锁时最多等 5 分钟）再装基础包（`ca-certificates curl openssl ufw iptables iproute2 fail2ban vim sudo systemd-timesyncd`），随后对齐时区与时间同步、UFW 装前快照、IPv6 与 TCP 调优、Swap、SSH 端口、Fail2ban，最后显式设置 UFW 默认策略并启用，复核通过后保存 `/var/lib/easy_x/host-init.json`；由 `install` 触发时 SSH 端口保持现状，端口迁移只在单独运行 `easy_x init` 时进行（见下一节）；若主机已存在初始化标记，再次执行 `install` 会校验该标记与运行态不变量（漂移或参数冲突时拒绝）。`install` 在进入交互提问之前先做一次只读前置校验（标记、半成品残留、SSH 端口 drop-in），主机不满足条件时立即退出，不会让人填完凭据才被拒。`uninstall` 与 `cleanup-partial` 只回滚节点侧，初始化产物（Swap、`/etc/sysctl.d/99-easy_x.conf`、Skyline/Zabbly/qdisc、SSH drop-in、Fail2ban jail、UFW 基线与装前快照、全部 apt 包、初始化标记）一律保留，因此卸载后可直接重跑 `install`。
+主机初始化会在首次 `sudo easy_x install` 时自动完成（也可单独执行 `sudo easy_x init` 预先初始化或修复）：先 `apt-get update` + `apt-get upgrade`（带 `DPkg::Lock::Timeout=300`，后台升级占用 dpkg 锁时最多等 5 分钟；同时用 `--force-confdef/--force-confold` 保留本地 conffile 并跳过 needrestart，避免非交互会话卡在 dpkg 问答上）再装基础包（`ca-certificates curl openssl ufw iptables iproute2 fail2ban vim sudo systemd-timesyncd`），随后对齐时区与时间同步、UFW 装前快照、IPv6 与 TCP 调优、Swap、SSH 端口、Fail2ban，最后显式设置 UFW 默认策略并启用，复核通过后保存 `/var/lib/easy_x/host-init.json`；由 `install` 触发时 SSH 端口保持现状，端口迁移只在单独运行 `easy_x init` 时进行（见下一节）；若主机已存在初始化标记，再次执行 `install` 会校验该标记与运行态不变量（漂移或参数冲突时拒绝）。`install` 在进入交互提问之前先做一次只读前置校验（标记、半成品残留、SSH 端口 drop-in），主机不满足条件时立即退出，不会让人填完凭据才被拒；加速模式的提问紧跟在这次预检之后，在部署字段与凭据之前完成。`uninstall` 与 `cleanup-partial` 只回滚节点侧，初始化产物（Swap、`/etc/sysctl.d/99-easy_x.conf`、Skyline/Zabbly/qdisc、SSH drop-in、Fail2ban jail、UFW 基线与装前快照、全部 apt 包、初始化标记）一律保留，因此卸载后可直接重跑 `install`。
+
+- **apt 失败的处理**：`apt-get update` / `upgrade` / `install` 任一失败且输出提到 dpkg（典型是镜像自带未配置完的包报 `E: Sub-process /usr/bin/dpkg returned an error code (1)`）时，会先执行一次 `sudo dpkg --configure -a` 再重试同一命令；重试仍失败才中止，并在错误里带上 dpkg 报出的包名与输出末尾几行，便于按包名手工修复（`sudo apt-get -f install`）后重跑。
 
 - **半途初始化边界**：不支持借 `init` 在 `skyline`/`bbr`/`default` 之间切换。半途失败（例如 apt 或 sysctl 中途出错）会留下 UFW 装前快照但没有初始化标记；此时 `install` 的预检会拒绝继续，并列出检测到的残留文件（`ufw-preinstall.snapshot.json` / `install-progress.json` / 损坏的 `host-init.json`），提示先执行 `sudo easy_x init --force` 以当前状态重建基线，再重跑 `install`；`init` 自己会在问答里让你明确选择加速模式，不会静默回落 `skyline`。
 
-- **TCP 加速（默认 Skyline Speeder）**：首次 `install`（以及首次 `init`）会在部署信息问完后询问加速模式，三选一——`1` `skyline`（回车默认）、`2` `bbr`、`3` `default`（不加速，只禁用 IPv6）；没有跳过提问的参数。`skyline` 安装 Skyline Speeder 的上游最新发布版面（与 Xray Core 同策略：解析 `releases/latest` 的版本标签，只装该标签的资产）并将拥塞控制切到 `skyline_cc`，同时把默认出口网卡的根队列替换为 `fq`（可逆队列才会替换，改动前快照保存在 `/var/lib/easy_x/qdisc-backups/`）。安装前按该 release 发布的 `.sha256` 校验下载包，安装后复核 `skyline-speederd` 版本与刚安装的标签一致；不一致（例如旧版本遗留的二进制）会中止并报出期望与实际版本。
+- **TCP 加速（默认 Skyline Speeder）**：首次 `install`（以及首次 `init`）会在收集部署信息之前先询问加速模式，三选一——`1` `skyline`（回车默认）、`2` `bbr`、`3` `default`（不加速，只禁用 IPv6）；没有跳过提问的参数。`skyline` 安装 Skyline Speeder 的上游最新发布版面（与 Xray Core 同策略：解析 `releases/latest` 的版本标签，只装该标签的资产）并将拥塞控制切到 `skyline_cc`，同时把默认出口网卡的根队列替换为 `fq`（可逆队列才会替换，改动前快照保存在 `/var/lib/easy_x/qdisc-backups/`）。安装前按该 release 发布的 `.sha256` 校验下载包，安装后复核 `skyline-speederd` 版本与刚安装的标签一致；不一致（例如旧版本遗留的二进制）会中止并报出期望与实际版本。
   - **内核低于 6.12**：先按 `/etc/os-release` 的发行版代号配置 Zabbly 6.12+ LTS 内核源（启用 UEFI Secure Boot 的主机会拒绝安装未签名内核），然后写入 `/var/lib/easy_x/kernel-reboot-required` 与 `easy_x-skyline-setup.service`。重启后执行 `sudo easy_x tcp-resume`（该单元也会在开机时自动执行）完成 Skyline 安装；若重启后内核仍低于 6.12，`tcp-resume` 直接报错而不会再次触发内核升级。
   - **可选模式（仅在首次 `install` 或 `init` 时给出）**：`bbr` 保持 BBR + `fq`；`default` 只做 IPv6 禁用。模式写入标记后不再支持切换。
   - **单一 sysctl 文件**：无论哪种模式，TCP 与 IPv6 设置都只写入 `/etc/sysctl.d/99-easy_x.conf`，避免多个 `99-*` 文件互相覆盖（`99-easy_x-tcp.conf` 会先于 `99-easy_x.conf` 被 `sysctl --system` 读取），Skyline 的调优步骤写的是同一份参数集。

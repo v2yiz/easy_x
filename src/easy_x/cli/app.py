@@ -47,7 +47,7 @@ from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.8.1"
+DEFAULT_VERSION = "0.8.2"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -375,9 +375,10 @@ def _cmd_install(
         raise StateError("已存在 state.json，拒绝覆盖已安装节点")
     # 主机初始化是否可用不依赖交互答案：先校验，避免填完凭据才被拒。
     marker = host_init.assert_init_ready(container)
-    answers = collect_install_answers(io, http=container.http)
-    # 加速模式只在首次初始化时问；SSH 端口不归安装管，改端口用 sudo easy_x init。
+    # 加速模式属于主机基线，且初始化先于部署执行：放在部署字段之前问，
+    # 不让操作者填完域名与密钥才被问到一个主机级选项。
     tcp_acceleration = None if marker is not None else prompt_tcp_acceleration(io)
+    answers = collect_install_answers(io, http=container.http)
     # 凭据收齐后逐步打印进度：每个安装步骤完成即输出一行，而不是装完才一次性汇报。
     result = install.run_install(
         container,

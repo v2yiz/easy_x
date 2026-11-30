@@ -34,7 +34,8 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
     io = _FakeIO(
         tty=True,
         lines=[
-            "2",
+            "2",  # 加速模式 bbr
+            "2",  # 部署模式 reality-cloudflare
             "example.com",
             "direct.example.com",
             "node.example.com",
@@ -43,7 +44,6 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
             "main",
             _OWNER_TOKEN,
             "203.0.113.10",
-            "2",  # 加速模式 bbr
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
@@ -65,6 +65,9 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
     assert "1. reality-cloudfront" in rendered
     assert "2. reality-cloudflare" in rendered
     assert rendered.index("1. reality-cloudfront") < rendered.index("部署模式（1-2，默认 1）")
+    # 加速模式属于主机基线：必须在部署字段与凭据之前问完。
+    assert rendered.index("加速模式（1-3，默认 1）") < rendered.index("部署模式（1-2，默认 1）")
+    assert rendered.index("加速模式（1-3，默认 1）") < rendered.index("订阅访问密码")
     assert rendered.index("直连域名") < rendered.index("CDN 节点域名")
     assert rendered.index("CDN 节点域名") < rendered.index("直连节点名称")
     assert rendered.index("直连节点名称") < rendered.index("CDN 节点名称")
@@ -107,6 +110,7 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
     io = _FakeIO(
         tty=True,
         lines=[
+            "2",  # 加速模式 bbr
             "9",  # 非法编号 -> 重新提问
             "reality-foo",  # 不再接受协议名 -> 再次重新提问
             "1",  # reality-cloudfront
@@ -122,7 +126,6 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
             _OWNER_TOKEN,
             "",  # accept auto-detected IPv4 ("203.0.113.10")
             _AWS_KEY,
-            "2",  # 加速模式 bbr
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN, _AWS_SECRET],
@@ -193,7 +196,8 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
     io = _FakeIO(
         tty=True,
         lines=[
-            "2",
+            "2",  # 加速模式 bbr
+            "2",  # 部署模式 reality-cloudflare
             "example.com",
             "direct.example.com",
             "node.example.com",
@@ -202,7 +206,6 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
             "easy_x",
             _OWNER_TOKEN,
             "203.0.113.10",
-            "2",  # 加速模式 bbr
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
@@ -259,6 +262,7 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
     io = _FakeIO(
         tty=True,
         lines=[
+            "2",  # 加速模式 bbr
             "",  # default mode 1 (reality-cloudfront)
             "example.com",  # cf_zone
             "",  # default direct_domain ("direct.example.com")
@@ -269,7 +273,6 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
             "",  # auto-generate owner_token
             "",  # default detected ipv4 ("203.0.113.10")
             _AWS_KEY,
-            "2",  # 加速模式 bbr
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN, _AWS_SECRET],
@@ -338,7 +341,8 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
     io = _FakeIO(
         tty=True,
         lines=[
-            "2",
+            "2",  # 加速模式 bbr
+            "2",  # 部署模式 reality-cloudflare
             "example.com",
             "",  # default direct_domain ("direct.example.com")
             "",  # default cf_node_domain ("node.example.com")
@@ -347,7 +351,6 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
             "",  # default sub_download_name ("EASY-X")
             "",  # auto-generate owner token
             "203.0.113.10",
-            "2",  # 加速模式 bbr
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
@@ -382,7 +385,8 @@ def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> No
     io = _FakeIO(
         tty=True,
         lines=[
-            "2",
+            "2",  # 加速模式 bbr
+            "2",  # 部署模式 reality-cloudflare
             "example.com",
             "",  # default direct_domain ("direct.example.com")
             "",  # default cf_node_domain ("node.example.com")
@@ -394,7 +398,6 @@ def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> No
             "",  # 空行结束未闭合的粘贴 -> 报错重来
             *json.dumps({"bob": _ALICE_TOKEN, "alice": _OWNER_TOKEN}, indent=2).splitlines(),
             "203.0.113.10",
-            "2",  # 加速模式 bbr
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
@@ -440,7 +443,8 @@ def test_install_interactive_reprompts_when_the_token_table_has_an_invalid_usern
     io = _FakeIO(
         tty=True,
         lines=[
-            "2",
+            "2",  # 加速模式 bbr
+            "2",  # 部署模式 reality-cloudflare
             "example.com",
             "direct.example.com",
             "node.example.com",
@@ -450,8 +454,6 @@ def test_install_interactive_reprompts_when_the_token_table_has_an_invalid_usern
             '{"bad user": "tokentoken123"}',  # 非法用户名 -> 报错重问，不能中止安装
             '{"alice": "' + _ALICE_TOKEN + '"}',
             "203.0.113.10",
-            "2",  # 加速模式 bbr
-            "2",  # 加速模式 bbr
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
@@ -481,7 +483,8 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
     io = _FakeIO(
         tty=True,
         lines=[
-            "2",
+            "2",  # 加速模式 bbr
+            "2",  # 部署模式 reality-cloudflare
             "example.com",
             "",  # default direct_domain ("direct.example.com")
             "",  # default cf_node_domain ("node.example.com")
@@ -491,7 +494,6 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
             '{"alice": "' + _ALICE_TOKEN + '",}',  # 尾逗号：完整但畸形，不得当成未闭合
             _OWNER_TOKEN,
             "203.0.113.10",
-            "2",  # 加速模式 bbr
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
@@ -518,8 +520,10 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
 
 
 def _fresh_install_lines(acceleration_answer: str, *extra: str) -> list[str]:
-    """Fresh-host answers: mode 2 fields, then the acceleration question."""
+    """Fresh-host answers: the acceleration question (and its retries) comes first."""
     return [
+        acceleration_answer,
+        *extra,
         "2",
         "example.com",
         "direct.example.com",
@@ -529,8 +533,6 @@ def _fresh_install_lines(acceleration_answer: str, *extra: str) -> list[str]:
         "main",
         _OWNER_TOKEN,
         "203.0.113.10",
-        acceleration_answer,
-        *extra,
         "",  # 收尾菜单：默认稍后自己重启
     ]
 

@@ -96,17 +96,72 @@ def test_host_init_skips_swap_on_large_or_swapped_hosts(tmp_path: Path) -> None:
 def test_host_init_installs_apt_packages_after_update(tmp_path: Path) -> None:
     runner = _RecordingRunner()
     _host_initializer(tmp_path, runner).install_apt_packages(["ufw", "fail2ban"])
-    lock = ("-o", "DPkg::Lock::Timeout=300")
+    lock = (
+        "-o",
+        "DPkg::Lock::Timeout=300",
+        "-o",
+        "Dpkg::Options::=--force-confdef",
+        "-o",
+        "Dpkg::Options::=--force-confold",
+    )
     assert runner.calls == [
         ("apt-get", *lock, "update"),
         ("apt-get", *lock, "-y", "upgrade"),
         ("apt-get", *lock, "install", "-y", "--no-install-recommends", "ufw", "fail2ban"),
     ]
-    assert runner.envs == [
-        {"DEBIAN_FRONTEND": "noninteractive"},
-        {"DEBIAN_FRONTEND": "noninteractive"},
-        {"DEBIAN_FRONTEND": "noninteractive"},
+    env = {"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_SUSPEND": "1"}
+    assert runner.envs == [env, env, env]
+
+
+def test_host_init_repairs_a_half_configured_dpkg_then_retries(tmp_path: Path) -> None:
+    installs = 0
+    dpkg_output = (
+        "dpkg: error processing package shim-signed (--configure):\n"
+        " installed shim-signed package post-installation script subprocess "
+        "returned error exit status 1\n"
+    )
+
+    def responder(argv: tuple[str, ...]) -> CommandResult:
+        nonlocal installs
+        if argv[:1] == ("apt-get",) and "install" in argv:
+            installs += 1
+            if installs == 1:
+                return CommandResult(
+                    100, dpkg_output, "E: Sub-process /usr/bin/dpkg returned an error code (1)\n"
+                )
+        return CommandResult(0, "", "")
+
+    runner = _RecordingRunner(responder)
+    _host_initializer(tmp_path, runner).install_apt_packages(["ufw"])
+    assert [call[0] for call in runner.calls] == [
+        "apt-get",
+        "apt-get",
+        "apt-get",
+        "dpkg",
+        "apt-get",
     ]
+    assert runner.calls[3] == ("dpkg", "--configure", "-a")
+
+
+def test_host_init_names_the_package_dpkg_could_not_configure(tmp_path: Path) -> None:
+    def responder(argv: tuple[str, ...]) -> CommandResult:
+        if argv[:1] == ("apt-get",) and "upgrade" in argv:
+            return CommandResult(
+                100,
+                "dpkg: error processing package grub-pc (--configure):\n",
+                "E: Sub-process /usr/bin/dpkg returned an error code (1)\n",
+            )
+        return CommandResult(0, "", "")
+
+    runner = _RecordingRunner(responder)
+    with pytest.raises(ExternalCommandError) as excinfo:
+        _host_initializer(tmp_path, runner).install_apt_packages(["ufw"])
+    message = str(excinfo.value)
+    assert "exit code 100" in message
+    assert "grub-pc" in message
+    assert "dpkg --configure -a" in message
+    # 重试仍失败时不得继续往下装，也不得静默当成成功。
+    assert not any(call[:1] == ("apt-get",) and "install" in call for call in runner.calls)
 
 
 def test_host_init_configures_and_restores_sysctl(tmp_path: Path) -> None:

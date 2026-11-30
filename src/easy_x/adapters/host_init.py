@@ -14,7 +14,7 @@ from easy_x.adapters._common import (
 )
 from easy_x.domain.errors import ConfigError, ExternalCommandError
 from easy_x.domain.models import HostInitMarker
-from easy_x.ports.system import CommandRunner, FileStore
+from easy_x.ports.system import CommandResult, CommandRunner, FileStore
 
 _MEMINFO_FILE = Path("/proc/meminfo")
 _SWAPS_FILE = Path("/proc/swaps")
@@ -30,11 +30,30 @@ _TIMESYNC_UNIT = "systemd-timesyncd"
 _TIMEZONE = "Asia/Shanghai"
 # 后台 unattended-upgrades 等进程持有 dpkg 锁时，apt 默认会直接失败。
 _APT_LOCK_WAIT = "DPkg::Lock::Timeout=300"
+# 非交互会话里 dpkg 的 conffile 问答和 needrestart 都会把 apt 卡成失败：改 conffile 保留
+# 本地版本（Debian 自动化推荐值），needrestart 仅可通过环境变量跳过。
+_APT_ENV = {"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_SUSPEND": "1"}
+_APT_CONFFILE_OPTIONS = (
+    "-o",
+    "Dpkg::Options::=--force-confdef",
+    "-o",
+    "Dpkg::Options::=--force-confold",
+)
+_APT_DETAIL_TAIL = 6
+_APT_DETAIL_LIMIT = 500
 _IPV6_SETTINGS = (
     "net.ipv6.conf.all.disable_ipv6 = 1",
     "net.ipv6.conf.default.disable_ipv6 = 1",
     "net.ipv6.conf.lo.disable_ipv6 = 1",
 )
+
+
+def _apt_detail(result: CommandResult) -> str:
+    """The tail of apt output: dpkg names the failing package in its last lines."""
+    lines = [line.strip() for line in f"{result.stdout}\n{result.stderr}".splitlines()]
+    return " | ".join([line for line in lines if line][-_APT_DETAIL_TAIL:])[:_APT_DETAIL_LIMIT]
+
+
 class HostInitializer:
     """Applies the host-level prerequisites easy_x depends on."""
 
@@ -107,15 +126,39 @@ class HostInitializer:
     def install_apt_packages(self, packages: Sequence[str]) -> None:
         if not packages:
             return
-        env = {"DEBIAN_FRONTEND": "noninteractive"}
-        lock = ["-o", _APT_LOCK_WAIT]
-        run_checked(self._runner, ["apt-get", *lock, "update"], env=env, timeout=600.0)
-        run_checked(self._runner, ["apt-get", *lock, "-y", "upgrade"], env=env, timeout=1800.0)
-        run_checked(
-            self._runner,
+        lock = ["-o", _APT_LOCK_WAIT, *_APT_CONFFILE_OPTIONS]
+        self._apt(["apt-get", *lock, "update"], timeout=600.0)
+        self._apt(["apt-get", *lock, "-y", "upgrade"], timeout=1800.0)
+        self._apt(
             ["apt-get", *lock, "install", "-y", "--no-install-recommends", *packages],
-            env=env,
             timeout=600.0,
+        )
+
+    def _apt(self, argv: Sequence[str], *, timeout: float) -> None:
+        """Run one apt command, repairing a half-configured dpkg shipped by the image once.
+
+        ``E: Sub-process /usr/bin/dpkg returned an error code (1)`` 大多来自镜像里没配完
+        的包：``dpkg --configure -a`` 修好后重试同一命令即可收敛，仍失败则把 dpkg 报的
+        包名带回给操作者。
+        """
+        result = self._runner.run(argv, env=_APT_ENV, timeout=timeout)
+        if result.returncode == 0:
+            return
+        detail = _apt_detail(result)
+        repaired = "dpkg" in detail
+        if repaired:
+            self._runner.run(["dpkg", "--configure", "-a"], env=_APT_ENV, timeout=timeout)
+            result = self._runner.run(argv, env=_APT_ENV, timeout=timeout)
+            if result.returncode == 0:
+                return
+            detail = _apt_detail(result)
+        raise ExternalCommandError(
+            f"{argv[0]} failed with exit code {result.returncode}: {detail}；"
+            + (
+                "已尝试 sudo dpkg --configure -a 仍未修复，请按上面的包名手工排障后重跑"
+                if repaired
+                else "请确认网络与 apt 源后重跑"
+            )
         )
 
     def configure_ipv4_and_bbr(self, *, enable_bbr: bool = True) -> None:
