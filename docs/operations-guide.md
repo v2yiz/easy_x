@@ -99,7 +99,7 @@ sudo easy_x apply-cloud
 - **CDN 优选前缀（安装问答）**：订阅字段收集阶段会给出一个现生成的 10 位前缀（首位小写字母，其后小写字母或数字）——回车采用，也可自己输入（非法则重问）；它按拓扑拼上固定后缀（模式 1 `cloudfront.182682.xyz`、模式 2 `cloudflare.182682.xyz`）写入订阅配置的 `cdnEdgeAddress`，只更换客户端连接地址，SNI 与 `Host` 仍是节点域名。想换成别的优选域名用 `sudo easy_x edit-sub` 改 `cdnEdgeAddress`。
 - **定时重启策略**：`install` 在凭据收齐后问三选一——`1` 每天凌晨 4 点重启（回车默认）、`2` 自定义 `0-23` 点、`3` 不配置；`--reboot-hour <0-23>` 可跳过这条提问直接指定。定时器只在 `install` 里创建，`init` / `apply` 不重复提问也不会改动已安装的定时器。
 - **Zone 级预检（模式 2）**：收敛 DNS 之前只读校验 Cloudflare Zone 的 SSL/TLS 为 `Full (strict)`；不为 `strict` 时先在交互终端里提示一次，改完面板按回车重试，仍不合规就以退出码 `4` 中止（工具只读，不会改动 Zone 级设置）。`apply-cloud` 同样会做这一步。
-- **收尾（重启 + 可选收旧端口）**：`install` 成功结束**一定会**提示「安装完成后需要重启一次，加速与内核改动才会生效」，与是否待激活内核无关；`init` 只在有待重启标记或旧端口待收时才提示。存在旧端口时菜单为三选一：`1` 收掉旧端口并立即重启、`2` 只收掉旧端口、`3` 稍后自己重启（默认）；没有旧端口时只有「立即重启 / 稍后自己重启」。选 `1`（及三选一时的 `2`）必须手动输入 `REBOOT` 才执行；收旧端口的做法是**用 `ufw deny <旧端口>/tcp` 把该端口上的放行规则就地改成拒绝**（UFW 对「只差动作」的规则是替换原规则而不是新增，没有可替换规则时追加一条带 `easy_x-managed` 注释的 deny），回滚用 `sudo ufw allow <旧端口>/tcp comment easy_x-managed` 换回放行；不动发行版 `sshd_config`，也不依赖旧端口的放行规则是不是 easy_x 自己建的。执行前会校验：新端口在监听、新端口有 UFW 放行（否则拒绝收旧端口）；执行后复查旧端口已无放行规则且带受管 deny、新端口没被封，异常即中止且不重启。选 `1` 时最后会打印新端口的登录命令与逃生命令（`sudo ufw allow <旧端口>/tcp comment easy_x-managed`），然后才 `systemctl reboot`。这条 deny 属于初始化产物，`uninstall` 不会删除。
+- **收尾（重启 + 可选收旧端口）**：`install` 成功结束**一定会**提示「安装完成后需要重启一次，加速与内核改动才会生效」，与是否待激活内核无关；`init` 只在有旧端口待收时才提示。存在旧端口时菜单为三选一：`1` 收掉旧端口并立即重启、`2` 只收掉旧端口、`3` 稍后自己重启（默认），选 `1` 或 `2` 必须手动输入 `REBOOT` 才执行；没有旧端口时只有「立即重启 / 稍后自己重启」（选 `1` 直接重启，无需输入 `REBOOT`）。收旧端口的做法是**用 `ufw deny <旧端口>/tcp` 把该端口上的放行规则就地改成拒绝**（UFW 对「只差动作」的规则是替换原规则而不是新增，没有可替换规则时追加一条带 `easy_x-managed` 注释的 deny），回滚用 `sudo ufw allow <旧端口>/tcp comment easy_x-managed` 换回放行；不动发行版 `sshd_config`，也不依赖旧端口的放行规则是不是 easy_x 自己建的。执行前会校验：新端口在监听、新端口有 UFW 放行（否则拒绝收旧端口）；执行后复查旧端口已无放行规则且带受管 deny、新端口没被封，异常即中止且不重启。选 `1` 时最后会打印新端口的登录命令与逃生命令（`sudo ufw allow <旧端口>/tcp comment easy_x-managed`），然后才 `systemctl reboot`。这条 deny 属于初始化产物，`uninstall` 不会删除。
 - **端口迁移顺序**：先在 UFW 放行新端口，再写 `/etc/ssh/sshd_config.d/99-easy_x-port.conf`（内容一行 `Port N`）、`sshd -t` 校验、`sshd -T` 确认端口生效，然后 `systemctl reload ssh`；失败会回滚 drop-in 并保留旧端口。切换后再按 `sshd -T` 的全部端口各放行一条 UFW 规则，写 Fail2ban jail，最后才 `ufw --force enable`。这个顺序保证切换过程中新旧端口不会同时不可达。
 - **SSH 防护**：初始化会显式执行 `ufw default deny incoming` / `allow outgoing` / `deny routed` 并 `systemctl enable ufw`（开机自启，不必等安装结束——`enable` 只建自启链接、不启动防火墙），然后才 `ufw --force enable`，只放行 `443` 与 sshd 当前监听的全部端口。Fail2ban 的 `[sshd]` jail（`/etc/fail2ban/jail.d/99-easy_x-sshd.conf`）的配置是：`banaction = ufw`、`port` 取 sshd 端口、**`backend = systemd`**（没有 rsyslog 的镜像没有 `/var/log/auth.log`，不指定就会静默失效）、`usedns = no`、`bantime = 3h`、`findtime = 3m`、`maxretry = 6`、`bantime.increment = true`（最长封到 1 周）。封禁条目落在 UFW 里，卸载不会删除；需要加白名单请自行在该 drop-in 补 `ignoreip`。443 侧没有 fail2ban，只记探测日志（`sudo easy_x hellogfw`）。
   - **套接字激活镜像**：若 `ssh.socket` 处于 active 或 enabled（部分 Ubuntu 24.04+ 镜像默认），端口由 socket 单元决定，`init` 会在**任何变更之前**直接拒绝迁移并给出恢复步骤：`systemctl disable --now ssh.socket && systemctl enable --now ssh.service`，之后再运行 `sudo easy_x init`。
@@ -107,11 +107,11 @@ sudo easy_x apply-cloud
 
 > [!CAUTION]
 > **SSH 端口安全提示**：
-> - 改端口后必须在云厂商安全组（以及面板自带的防火墙）同步放行新 TCP 端口，否则安装完成后会连不上；登录用 `ssh -p <新端口> <用户>@<服务器 IP>`。
+> - 改端口后必须在云厂商安全组（以及面板自带的防火墙）同步放行新 TCP 端口，否则迁移并重启后会连不上；登录用 `ssh -p <新端口> <用户>@<服务器 IP>`。
 > - 镜像自带 `Port 22` 时新旧端口并存；只有隐式默认 22 的镜像会在迁移后立即关闭旧端口。
 > - 端口变更只走 `sudo easy_x init` 的交互提问；`--force` 重放会重建基线，不要用它改端口。
 > - 客户端开着代理去连自己的服务器时，失败尝试同样计入 Fail2ban；若被封的是代理出口 IP，会出现“关代理能连、开代理连不上”，用 `fail2ban-client status sshd` 核对。
-> - 若当前会话来自回环/内网地址（`echo "$SSH_CONNECTION"` 的源 IP 是 `127.0.0.1` 或 `10./172.16-31./192.168.` 段），说明你在经本机代理或跳板回连：`init`、`install`、`apply` 会重启代理核心，可能直接掐断这根线。`init`/`install` 会先打印这条警告，请先进 `tmux`/`screen` 或临时改直连再操作。
+> - 若当前会话来自回环/内网地址（`echo "$SSH_CONNECTION"` 的源 IP 是 `127.0.0.1` 或 `10./172.16-31./192.168.` 段），说明你在经本机代理或跳板回连：`init`、`install`、`apply` 会重启代理核心，可能直接掐断这根线。`init`/`install`/`apply` 会先打印这条警告，请先进 `tmux`/`screen` 或临时改直连再操作。
 
 ---
 
@@ -168,7 +168,7 @@ sudo easy_x edit-sub --config-file /path/to/sub-config.json
 
 ### 6.1 工作机制
 1. **精准计量**：在 iptables `mangle` 表中基于回环 `127.0.0.1:10086` 计数，仅将下行出站流量计入 `used_bytes`；直连入口与订阅流量不经过该端口，不计入 CDN 配额。
-2. **定时监控**：`easy_x-cdn-traffic-guard.timer` 开机 15 秒后首次执行、此后每 15 秒执行一次 `easy_x cdn-traffic-sync`，原子写入 `/var/lib/easy_x/cdn-traffic.json`（按 UTC 自然月 `YYYY-MM` 累计），并更新 `/etc/easy_x/caddy/subscription-userinfo` 供订阅响应头 `Subscription-Userinfo` 下发。该头格式：`upload=0; download=<本月已用>; total=985GiB; expire=<下月 1 日 00:00 UTC 的时间戳>`——到期日不需要任何问答或配置，直接由计费周期推出，客户端因此会显示“到期日 = 下月 1 日”；`download` 按 `10^9 → 2^30` 等比映射，客户端用二进制 GiB 显示时进度比例与 `status` 的十进制字节一致。模式 2 不下载这个头。
+2. **定时监控**：`easy_x-cdn-traffic-guard.timer` 开机 15 秒后首次执行、此后每 15 秒执行一次 `easy_x cdn-traffic-sync`，原子写入 `/var/lib/easy_x/cdn-traffic.json`（按 UTC 自然月 `YYYY-MM` 累计），并更新 `/etc/easy_x/caddy/subscription-userinfo` 供订阅响应头 `Subscription-Userinfo` 下发。该头格式：`upload=0; download=<本月已用>; total=985GiB; expire=<下月 1 日 00:00 UTC 的时间戳>`——到期日不需要任何问答或配置，直接由计费周期推出，客户端因此会显示“到期日 = 下月 1 日”；`download` 按 `10^9 → 2^30` 等比映射，客户端用二进制 GiB 显示时进度比例与 `status` 的十进制字节一致。模式 2 不下发这个头。
 3. **双层阻断**：当月用量达到阈值（默认 `985 GiB`）时，自动进入 `blocked=true`：
    - 重新渲染并重载代理配置（省略 CDN 入站，终止存量长连接）；
    - 发布阻断态订阅产物，拦截 CDN 路径并返回 `503`（直连 Reality 与伪装站不受影响）。
@@ -249,7 +249,7 @@ easy_x hellogfw --help
 | **报 `cloudflare record <fqdn> 不属于 easy_x`** | 该名字已有不带 `easy_x-managed` 注释的 DNS 记录（常见于旧工具或手工建的同名记录），默认拒绝覆盖。交互终端下重跑 `sudo easy_x install` / `sudo easy_x apply-cloud`，碰到该记录时会列出当前内容并询问是否接管，选 `y` 则覆盖并把它改成 `easy_x-managed` 归属记录（后续运行不再询问）；选 `n` 则保持原记录不变，请在 Cloudflare 控制台删除它或修改其注释。提示期间安装/收敛持有运行时写锁，并发的其它写命令会等锁直到超时（读命令不受影响）；模式 1 的流量守卫采样可能随之顺延一次。 |
 | **`uninstall` / `status` / `apply` 报 `invalid state document`** | `state.json` 被新契约拒绝，报错信息带违约字段名，按四类情形修正后重试：<br>① 外部节点 `path` 以 `/` 结尾或含空白/特殊字符：改为 `/xhttp-<随机串>` 这类无尾斜杠路径；<br>② 外部节点 `pbk` 不是合法 Reality 公钥：换成 43 字符 base64url 公钥；<br>③ `cdn_traffic_protection_gb <= 0`：改为正整数（默认 `985`）；<br>④ 节点名与本地节点冲突：重命名外部节点 `name`。`uninstall` 同样会读取 `state.json`，遇到拒绝时须先按提示修正再执行 `apply` / `uninstall`；若确定放弃本机状态文件，可先备份后删除 `/etc/easy_x/state.json`，再用 `sudo easy_x purge-cloud` 清理云端。 |
 | **命令报错 command not found** | 重新执行一次 `bootstrap.sh` 即可重建 `/usr/local/bin/easy_x` 启动脚本。 |
-| **`apply` 报 `systemctl … 未能完成：systemctl timed out after 60 seconds`** | 报错里已带完整命令与单元名（例如 `systemctl reload-or-restart easy_x-caddy.service`）。每条 `systemctl` 命令都有 60 秒硬超时，超时只表示 easy_x 不再等待，unit 的任务可能仍在系统里继续跑完：先 `systemctl status <unit>` 与 `journalctl -u <unit> -n 50` 看卡在哪一步，必要时 `systemctl list-jobs` 确认有没有排队/阻塞的任务；单元能正常 `active` 后重跑 `sudo easy_x apply`（幂等，会重新渲染并发布）。反复超时时按 §1.2 的进度行确认具体是哪一步。 |
+| **`apply` 报 `systemctl … 未能完成：systemctl timed out after 60 seconds`** | 报错里已带完整命令与单元名（例如 `systemctl reload-or-restart easy_x-xray.service`）。每条 `systemctl` 命令都有 60 秒硬超时，超时只表示 easy_x 不再等待，unit 的任务可能仍在系统里继续跑完：先 `systemctl status <unit>` 与 `journalctl -u <unit> -n 50` 看卡在哪一步，必要时 `systemctl list-jobs` 确认有没有排队/阻塞的任务；单元能正常 `active` 后重跑 `sudo easy_x apply`（幂等，会重新渲染并发布）。反复超时时按 §1.2 的进度行确认具体是哪一步。 |
 | **CloudFront 返回 502** | 检查云安全组是否放行回源 `443`；运行 `sudo easy_x renew-cert` 检查源站证书是否有效。 |
 | **CloudFront 返回 503** | 触发了 985 GiB 流量熔断保护。运行 `sudo easy_x status` 确认配额，可手动切到直连节点。 |
 | **Reality 直连失败或静默回落伪装站** | 服务端开启了 2 分钟时间窗校验，客户端与服务端时钟偏差超过 2 分钟会回落伪装站。运行 `timedatectl status` 核对 VPS NTP 同步，并开启客户端设备自动校时。 |
