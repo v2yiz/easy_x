@@ -4,7 +4,7 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
-from easy_x.adapters._common import is_systemd_active, run_checked
+from easy_x.adapters._common import is_systemd_active
 from easy_x.domain.errors import ExternalCommandError, ValidationError
 from easy_x.ports.system import CommandResult, CommandRunner, FileStore
 
@@ -157,8 +157,15 @@ class SystemdManager:
             self._systemctl("daemon-reload")
 
     def _systemctl(self, *args: str) -> CommandResult:
-        """Run one systemctl command: a failure names the exact command and unit."""
-        try:
-            return run_checked(self._runner, ["systemctl", *args])
-        except ExternalCommandError as exc:
-            raise ExternalCommandError(f"systemctl {' '.join(args)} 未能完成：{exc}") from None
+        """Run one systemctl command: a non-zero exit names the exact command and unit.
+
+        超时消息由 runner 自己带上完整命令行，这里不再重复拼接，只在非零退出时补上
+        ``run_checked`` 不带的组件（systemctl 的 stderr 不一定点出 unit）。
+        """
+        result = self._runner.run(["systemctl", *args])
+        if result.returncode != 0:
+            raise ExternalCommandError(
+                f"systemctl {' '.join(args)} failed with exit code "
+                f"{result.returncode}: {result.stderr.strip()}"
+            )
+        return result

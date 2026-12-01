@@ -11,6 +11,9 @@ from easy_x.ports.system import CommandResult
 # 子进程默认不继承 easy_x 自己的凭据环境变量，只透传启动器自己的两个。
 _ENV_PASSTHROUGH: frozenset[str] = frozenset({"EASY_X_INSTALL_DIR", "EASY_X_BIN_PATH"})
 
+# 报错里的命令行上限：超时消息要能定位到具体 unit，但不该整屏铺开长 apt/certbot 命令。
+_COMMAND_DETAIL_LIMIT = 200
+
 
 class SubprocessCommandRunner:
     """Runs external commands without a shell and never echoes secrets."""
@@ -54,8 +57,12 @@ class SubprocessCommandRunner:
                 env=merged_env,
             )
         except subprocess.TimeoutExpired:
+            # 只报 argv[0] 时操作者无从知道是哪条命令、哪个 unit 卡住，这里带上整条命令行。
+            detail = self._redact(" ".join(command))
+            if len(detail) > _COMMAND_DETAIL_LIMIT:
+                detail = f"{detail[:_COMMAND_DETAIL_LIMIT]} …"
             raise ExternalCommandError(
-                f"{command[0]} timed out after {effective_timeout:g} seconds"
+                f"{detail} timed out after {effective_timeout:g} seconds"
             ) from None
         except OSError as exc:
             reason = exc.strerror if exc.strerror is not None else exc.__class__.__name__

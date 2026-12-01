@@ -41,9 +41,15 @@ def test_command_runner_hides_easy_x_credentials_from_children(
 def test_command_runner_times_out_and_rejects_empty_argv() -> None:
     runner = SubprocessCommandRunner()
     started = time.monotonic()
-    with pytest.raises(ExternalCommandError):
-        runner.run([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.3)
+    with pytest.raises(ExternalCommandError) as failure:
+        runner.run(
+            [sys.executable, "-c", "import time; time.sleep(5)", "easy_x-reboot.timer"],
+            timeout=0.3,
+        )
     assert time.monotonic() - started < 5.0
+    message = str(failure.value)
+    assert "timed out after 0.3 seconds" in message
+    assert "easy_x-reboot.timer" in message
     with pytest.raises(ValidationError):
         runner.run([])
 
@@ -57,3 +63,9 @@ def test_command_runner_redacts_secrets_and_hides_argv() -> None:
     with pytest.raises(ExternalCommandError) as failure:
         runner.run(["/nonexistent-easy-x-binary", "s3cr3t-token-value"])
     assert "s3cr3t-token-value" not in str(failure.value)
+    with pytest.raises(ExternalCommandError) as timeout_failure:
+        runner.run(
+            [sys.executable, "-c", "import time; time.sleep(5)", "s3cr3t-token-value"],
+            timeout=0.3,
+        )
+    assert "s3cr3t-token-value" not in str(timeout_failure.value)

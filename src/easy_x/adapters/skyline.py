@@ -313,9 +313,15 @@ class SkylineManager:
         return "active" if self._runtime_healthy() else "degraded"
 
     def stop_services(self) -> None:
-        """Stop and disable both Skyline units, tolerating units that do not exist."""
+        """Stop and disable both Skyline units, tolerating units that do not exist.
+
+        上游的 ``skyline-speeder-enable.service`` 在 ExecStop 里摘 struct_ops，停用实测要
+        60 秒量级（systemd 日志里 Stopping → Deactivated 就是 60 秒）：用默认 60 秒硬超时
+        会正好被这次停用撞上，把整个 init 打断。停不掉就不能继续重装（install.sh 会去动仍在
+        运行的二进制），所以这里只是放宽等待，失败仍然中止。
+        """
         for unit in (ENABLE_UNIT, DAEMON_UNIT):
-            self._runner.run(["systemctl", "disable", "--now", unit])
+            self._runner.run(["systemctl", "disable", "--now", unit], timeout=300.0)
 
     def _runtime_healthy(self) -> bool:
         if not all(is_systemd_active(self._runner, unit) for unit in (DAEMON_UNIT, ENABLE_UNIT)):
