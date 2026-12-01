@@ -8,6 +8,7 @@ import re
 import secrets
 import string
 import sys
+import termios
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol, TypeVar
@@ -52,7 +53,7 @@ def _strip_terminal_input(value: str) -> str:
 class PromptIO(Protocol):
     """Terminal surface the CLI talks to, injectable so tests never block on stdin."""
 
-    def read_line(self, label: str) -> str: ...
+    def read_line(self, label: str, *, flush_pending: bool = True) -> str: ...
 
     def read_secret(self, label: str) -> str: ...
 
@@ -69,7 +70,13 @@ class StdioPromptIO:
     def __init__(self, env: Mapping[str, str] | None = None) -> None:
         self._env = os.environ if env is None else env
 
-    def read_line(self, label: str) -> str:
+    def read_line(self, label: str, *, flush_pending: bool = True) -> str:
+        # 粘贴常会多带换行符，留在 tty 缓冲里会把后面带默认值的提问连环跳过；读前清掉。
+        # 多行粘贴（订阅 JSON、Token 续行）要在后续读取里接着用，由调用方关掉这一步。
+        # 非终端（管道、测试替身）没有输入缓冲，tcflush 报的错直接忽略。
+        if flush_pending:
+            with contextlib.suppress(OSError, ValueError, termios.error):
+                termios.tcflush(sys.stdin, termios.TCIFLUSH)
         self.write(label)
         # 只有终端同时承载 stdout 时才借用 readline：它把回显写到 stdout，
         # stdout 被重定向时按键会混进文件（--json 的输出就会被撕开）。
@@ -347,7 +354,8 @@ def prompt_subscription_document(
     )
     lines: list[str] = []
     while True:
-        line = io.read_line("> ")
+        # 只清掉上一提问留下的换行；开贴后剩下的续行还要接着读，不能清。
+        line = io.read_line("> ", flush_pending=not lines)
         if line.strip():
             lines.append(line)
         if not lines:
@@ -656,7 +664,8 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
                 io.write('输入无效：订阅访问密码解析失败（应为 {"用户": "Token"} 的 JSON 对象）\n')
                 buffered = _read_token_answer(io)
                 continue
-            line = io.read_line(_OWNER_TOKEN_CONTINUE).strip()
+            # 粘贴的后续行留在 tty 缓冲里，这一读必须取到它，不能先清空。
+            line = io.read_line(_OWNER_TOKEN_CONTINUE, flush_pending=False).strip()
             if not line:
                 io.write("输入无效：订阅访问密码的 JSON 未闭合，请重新输入\n")
                 buffered = _read_token_answer(io)

@@ -118,7 +118,7 @@ class _Http:
 class _IO:
     """PromptIO double that fails loudly instead of blocking on stdin."""
 
-    def read_line(self, label: str) -> str:
+    def read_line(self, label: str, *, flush_pending: bool = True) -> str:
         raise AssertionError(f"unexpected prompt: {label}")
 
     def read_secret(self, label: str) -> str:

@@ -99,7 +99,7 @@ class _FakeIO:
         self._secrets = list(secrets)
         self.written: list[str] = []
 
-    def read_line(self, label: str) -> str:
+    def read_line(self, label: str, *, flush_pending: bool = True) -> str:
         self.written.append(label)
         if not self._lines:
             raise AssertionError(f"unexpected text prompt: {label}")

@@ -928,7 +928,7 @@ def test_install_offers_to_retire_the_old_port_and_reboot(tmp_path: Path) -> Non
     host = _Host(tmp_path / "root")
     _init_host(host, mode="bbr", ssh_port=22222)
     _seed_pending_reboot_and_stale_port(host)
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "1", "REBOOT"], secrets=[_CF_TOKEN])
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "1"], secrets=[_CF_TOKEN])
     out = StringIO()
     err = StringIO()
 
@@ -974,34 +974,10 @@ def test_install_keeps_the_old_port_when_the_operator_declines(tmp_path: Path) -
     assert "runner:systemctl reboot" not in host.calls.entries
 
 
-def test_install_cancels_retiring_when_reboot_is_not_typed(tmp_path: Path) -> None:
-    host = _Host(tmp_path / "root")
-    _init_host(host, mode="bbr", ssh_port=22222)
-    _seed_pending_reboot_and_stale_port(host)
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "1", "y"], secrets=[_CF_TOKEN])
-    out = StringIO()
-    err = StringIO()
-
-    code = main(
-        ["install"],
-        container=host.container,
-        is_root=lambda: True,
-        io=io,
-        stdout=out,
-        stderr=err,
-    )
-
-    text = out.getvalue() + "".join(io.written)
-    assert code == 0, err.getvalue() or text
-    assert "已取消：没有收掉旧端口" in text
-    assert "firewall.deny:22" not in host.calls.entries
-    assert "runner:systemctl reboot" not in host.calls.entries
-
-
 def test_install_always_offers_the_closing_reboot(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host, mode="bbr")  # 没有待重启标记，也没有旧端口
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "1", "REBOOT"], secrets=[_CF_TOKEN])
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "1"], secrets=[_CF_TOKEN])
     out = StringIO()
     err = StringIO()
 

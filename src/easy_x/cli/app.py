@@ -54,7 +54,7 @@ from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.10.0"
+DEFAULT_VERSION = "0.10.1"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -254,9 +254,6 @@ def _offer_reboot(container: ServiceContainer, io: PromptIO, *, required: bool) 
         io.write("已结束：稍后请执行 sudo reboot 让改动生效。\n")
         return
     if action in {"reboot-retire", "retire"}:
-        if io.read_line("收旧端口会关掉旧连接通道，输入 REBOOT 确认: ").strip() != "REBOOT":
-            io.write("已取消：没有收掉旧端口。\n")
-            return
         retired = host_init.retire_stale_ssh_ports(container)
         io.write(f"已收掉旧端口：{'、'.join(str(port) for port in retired)}\n")
     if action == "retire":
