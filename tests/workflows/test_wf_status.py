@@ -89,3 +89,20 @@ def test_require_initialized_rejects_a_missing_ufw_default_policy(tmp_path: Path
 
     with pytest.raises(ConfigError, match="DEFAULT_INPUT_POLICY"):
         host_init.require_initialized(host.container)
+
+
+def test_pure_reality_status_and_show_stay_single_link(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    status = lifecycle.get_status(host.container)
+    assert status.protocol is ProtocolId.REALITY
+    assert status.traffic_usage is None
+    assert "cf_node_domain" not in status.masked_state
+    assert "cf_node_prefix" not in status.masked_state
+    show = lifecycle.get_show_info(host.container)
+    assert show.subscription_urls == {
+        "alice": f"https://sub.example.com/subscribe?token={_ALICE_TOKEN}"
+    }
+    assert len(show.node_uris) == 1
+    assert show.node_uris[0].startswith("vless://")
+    assert "direct.example.com" in show.node_uris[0]

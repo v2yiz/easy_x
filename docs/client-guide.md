@@ -28,14 +28,15 @@
 
 1. 复制 `easy_x install` 结束时打印、或 `sudo easy_x show` 输出的订阅链接，在客户端中新建远程订阅 / 远程配置（Remote Profile）并更新。
 2. 日常保持**规则（Rule）模式**即可：大陆及局域网/公共 Wi-Fi 登录页自动直连，境外流量走 `PROXY` 分组。
-3. 两种模式都是双链路（直连 + CDN），`PROXY` 分组内同时包含直连节点与 CDN 节点，日常可按网络情况手动切换（无自动测速切流）。模式 1 的 CDN 节点是 **VLESS WebSocket**，模式 2 是 **VLESS XHTTP**（Mihomo 侧渲染为 `network: ws` 或 `network: xhttp` + `xhttp-opts`）。
+3. 模式 1 是单链路（只有直连节点），模式 2/3 是双链路（直连 + CDN）：`PROXY` 分组内同时包含直连节点与 CDN 节点，日常可按网络情况手动切换（无自动测速切流）。模式 2 的 CDN 节点是 **VLESS WebSocket**，模式 3 是 **VLESS XHTTP**（Mihomo 侧渲染为 `network: ws` 或 `network: xhttp` + `xhttp-opts`）。
 
 ---
 
 ## 3. 各客户端注意事项
 
-- **模式 1（VLESS Reality 直连 + CloudFront）**：订阅同时下发两个本机节点——Reality 直连（`flow=xtls-rprx-vision` + `public-key` / `short-id`）与 CloudFront VLESS-WebSocket 节点。直连不可用时可先切到 CDN 节点。`cdnEdgeAddress` 只替换连接地址，SNI 与 WebSocket `Host` 仍是节点域名。
-- **模式 2（VLESS Reality 直连 + Cloudflare 橙云）**：订阅同时下发 Reality 直连节点与橙云 VLESS XHTTP 节点（`mode: auto`，ALPN `h2`）；服务端用 `easy_x-cdn` 独立证书承载橙云回源，与直连证书隔离。`cdnEdgeAddress` 只替换连接地址，SNI 与 `Host` 仍是节点域名，**不要**把 SNI 改成优选域名。
+- **模式 1（纯 VLESS Reality 直连）**：订阅只下发一个本机节点——Reality 直连（`flow=xtls-rprx-vision` + `public-key` / `short-id`），没有 CDN 备用节点，也没有 `cdnEdgeAddress`；直连不可用时只能换网络环境。
+- **模式 2（VLESS Reality 直连 + CloudFront）**：订阅同时下发两个本机节点——Reality 直连与 CloudFront VLESS-WebSocket 节点。直连不可用时可先切到 CDN 节点。`cdnEdgeAddress` 只替换连接地址，SNI 与 WebSocket `Host` 仍是节点域名。
+- **模式 3（VLESS Reality 直连 + Cloudflare 橙云）**：订阅同时下发 Reality 直连节点与橙云 VLESS XHTTP 节点（`mode: auto`，ALPN `h2`）；服务端用 `easy_x-cdn` 独立证书承载橙云回源，与直连证书隔离。`cdnEdgeAddress` 只替换连接地址，SNI 与 `Host` 仍是节点域名，**不要**把 SNI 改成优选域名。
 - **Reality 通用要求**：服务端使用 Xray Core 生成 Reality 密钥，Mihomo 侧直连节点启用 `support-x25519mlkem768`（与服务端 X25519MLKEM768 混合密钥交换一致）。**时钟同步要求**：服务端已开启 2 分钟抗重放时间窗校验，客户端设备必须开启系统自动校时；若本机与服务端时钟偏差超过 2 分钟，握手会静默回落到伪装站导致直连失败。
 - **iOS 客户端**：
   - 使用 `Shadowrocket（小火箭）` 仅获取节点列表（不包含服务端下发的分流规则），需在客户端内选好分流规则/配置（通常保持默认即可）。

@@ -27,7 +27,7 @@ from easy_x.domain.models import (
     SecretStr,
     SubscriptionConfig,
 )
-from easy_x.domain.topology import ProtocolId, required_listen_ports
+from easy_x.domain.topology import ProtocolId, get_topology, required_listen_ports
 from easy_x.paths import PathLayout
 from easy_x.ports.cloud import (
     AcmCertificateSummary,
@@ -755,12 +755,11 @@ def _external_node_document() -> dict[str, object]:
     }
 
 def _request(protocol: ProtocolId, **overrides: object) -> install.InstallRequest:
+    spec = get_topology(protocol)
     payload: dict[str, object] = {
         "protocol": protocol,
         "vps_public_ipv4": "203.0.113.10",
         "cf_zone": "example.com",
-        "cf_node_domain": "node.example.com",
-        "cf_node_prefix": "edge",
         "cf_token": SecretStr(_CF_TOKEN),
         "sub_download_name": "main",
         "owner_token": SecretStr(_OWNER_TOKEN),
@@ -768,8 +767,12 @@ def _request(protocol: ProtocolId, **overrides: object) -> install.InstallReques
     }
     payload["direct_domain"] = "direct.example.com"
     payload["direct_node_name"] = "direct-node"
-    if protocol is ProtocolId.REALITY_CLOUDFRONT:
+    if spec.cdn_provider != "none":
+        payload["cf_node_domain"] = "node.example.com"
+        payload["cf_node_prefix"] = "edge"
+    if spec.cdn_provider in {"cloudfront", "none"}:
         payload["subscription_domain"] = "sub.example.com"
+    if spec.cdn_provider == "cloudfront":
         payload["cf_origin_domain"] = "origin.example.com"
         payload["aws_access_key_id"] = _AWS_KEY
         payload["aws_secret_access_key"] = SecretStr(_AWS_SECRET)

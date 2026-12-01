@@ -186,11 +186,11 @@ class State:
     subscription_config: SubscriptionConfig
     mihomo_template_snapshot: str
     scheduled_reboot_enabled: bool
-    cf_node_domain: str
-    cf_node_prefix: str
     vless_uuid: str
     vless_path: str
     scheduled_reboot_hour: int | None = None
+    cf_node_domain: str | None = None
+    cf_node_prefix: str | None = None
     direct_domain: str | None = None
     direct_node_name: str | None = None
     reality_private_key: SecretStr | None = None
@@ -233,16 +233,16 @@ class State:
             if name not in required and getattr(self, name) is not None:
                 raise StateError(f"state field is not part of {self.protocol.value}: {name}")
         spec = get_topology(self.protocol)
-        validators.validate_local_node_name(self.cf_node_prefix, field_name="cf_node_prefix")
+        if self.cf_node_prefix is not None:
+            validators.validate_local_node_name(self.cf_node_prefix, field_name="cf_node_prefix")
+            if self.direct_node_name == self.cf_node_prefix:
+                raise StateError("direct_node_name must differ from cf_node_prefix")
         if self.direct_node_name is not None:
             validators.validate_local_node_name(
                 self.direct_node_name, field_name="direct_node_name"
             )
-        if spec.direct_reality:
-            if self.direct_node_name == self.cf_node_prefix:
-                raise StateError("direct_node_name must differ from cf_node_prefix")
-            if self.direct_domain == self.cf_node_domain:
-                raise StateError("direct_domain must differ from cf_node_domain")
+        if self.cf_node_domain is not None and self.direct_domain == self.cf_node_domain:
+            raise StateError("direct_domain must differ from cf_node_domain")
         if self.cdn_traffic_protection_gb is not None and self.cdn_traffic_protection_gb <= 0:
             raise StateError("cdn_traffic_protection_gb must be greater than 0")
         if self.reality_public_key is not None and (
@@ -253,7 +253,7 @@ class State:
             )
         ):
             raise StateError("reality_public_key must be non-empty printable text")
-        if spec.cdn_provider == "cloudfront":
+        if spec.cdn_provider in {"cloudfront", "none"}:
             validators.validate_subscription_domain_conflict(
                 subscription_domain=self.subscription_domain,
                 cf_origin_domain=self.cf_origin_domain,
@@ -289,9 +289,7 @@ class State:
                 for key in ("cf_node_prefix", "direct_node_name")
                 if (name := _as_optional_str(raw, key)) is not None
             ]
-            cf_node_prefix = v.validate_local_node_name(
-                _as_str(raw, "cf_node_prefix"), field_name="cf_node_prefix"
-            )
+            cf_node_prefix = _as_optional_str(raw, "cf_node_prefix")
             raw_direct_node_name = _as_optional_str(raw, "direct_node_name")
             return cls(
                 schema_version=_as_schema_version(raw, STATE_SCHEMA_VERSION),
@@ -311,10 +309,14 @@ class State:
                 scheduled_reboot_enabled=v.parse_bool(
                     raw, "scheduled_reboot_enabled", label="state document"
                 ),
-                cf_node_domain=v.validate_fqdn(
-                    _as_str(raw, "cf_node_domain"), field_name="cf_node_domain"
+                cf_node_domain=_optional_fqdn(raw, "cf_node_domain"),
+                cf_node_prefix=(
+                    None
+                    if cf_node_prefix is None
+                    else v.validate_local_node_name(
+                        cf_node_prefix, field_name="cf_node_prefix"
+                    )
                 ),
-                cf_node_prefix=cf_node_prefix,
                 vless_uuid=v.validate_uuid(_as_str(raw, "vless_uuid")),
                 vless_path=v.validate_vless_path(_as_str(raw, "vless_path")),
                 scheduled_reboot_hour=_as_optional_int(raw, "scheduled_reboot_hour"),
@@ -364,9 +366,9 @@ class InstallIdentity:
 
     protocol: ProtocolId
     cf_zone: str
-    cf_node_domain: str
     vless_uuid: str
     vless_path: str
+    cf_node_domain: str | None = None
     direct_domain: str | None = None
     reality_public_key: str | None = None
     reality_short_id: str | None = None
@@ -383,11 +385,22 @@ class InstallIdentity:
             raise StateError(
                 f"install identity carries reality fields for {self.protocol.value}"
             )
-        if spec.cdn_provider != "cloudfront" and (
-            self.subscription_domain is not None or self.cf_origin_domain is not None
-        ):
+        if self.cf_node_domain is None:
+            if spec.cdn_provider != "none":
+                raise StateError(
+                    f"install identity is missing cf_node_domain for {self.protocol.value}"
+                )
+        elif spec.cdn_provider == "none":
+            raise StateError(
+                f"install identity carries cf_node_domain for {self.protocol.value}"
+            )
+        if spec.cdn_provider != "cloudfront" and self.cf_origin_domain is not None:
             raise StateError(
                 f"install identity carries cloudfront fields for {self.protocol.value}"
+            )
+        if spec.cdn_provider == "cloudflare" and self.subscription_domain is not None:
+            raise StateError(
+                f"install identity carries subscription_domain for {self.protocol.value}"
             )
 
     def to_json_dict(self) -> dict[str, object]:
@@ -409,9 +422,7 @@ class InstallIdentity:
             return cls(
                 protocol=get_topology(_as_str(raw, "protocol")).protocol,
                 cf_zone=v.validate_fqdn(_as_str(raw, "cf_zone"), field_name="cf_zone"),
-                cf_node_domain=v.validate_fqdn(
-                    _as_str(raw, "cf_node_domain"), field_name="cf_node_domain"
-                ),
+                cf_node_domain=_optional_fqdn(raw, "cf_node_domain"),
                 vless_uuid=v.validate_uuid(_as_str(raw, "vless_uuid")),
                 vless_path=v.validate_vless_path(_as_str(raw, "vless_path")),
                 direct_domain=_optional_fqdn(raw, "direct_domain"),

@@ -25,10 +25,10 @@ from tests.cli.support import (
     _run,
 )
 
-# 模式 2：加速模式（仅未初始化主机问）→ 部署模式 → 根域名 → 直连域名 → 节点域名
+# 模式 3：加速模式（仅未初始化主机问）→ 部署模式 → 根域名 → 直连域名 → 节点域名
 # → 两个节点名 → 订阅名 → Owner Token → IPv4 → 定时重启策略；CF Token 走不回显输入。
-_MODE_TWO_ANSWERS = [
-    "2",
+_CLOUDFLARE_ANSWERS = [
+    "3",
     "example.com",
     "direct.example.com",
     "node.example.com",
@@ -41,9 +41,9 @@ _MODE_TWO_ANSWERS = [
     "",  # 定时重启策略：默认每天凌晨 4 点
 ]
 
-# 模式 1 把节点域名换成一个订阅域名，并在 CF Token 之后额外收 AWS 凭据。
-_MODE_ONE_ANSWERS = [
-    "1",
+# 模式 2 把节点域名换成一个订阅域名，并在 CF Token 之后额外收 AWS 凭据。
+_CLOUDFRONT_ANSWERS = [
+    "2",
     "example.com",
     "direct.example.com",
     "sub.example.com",
@@ -54,6 +54,19 @@ _MODE_ONE_ANSWERS = [
     "",  # CDN 优选前缀：随机默认
     "203.0.113.10",
     _AWS_KEY,
+]
+
+# 模式 1 不问 CDN 节点域名/名称、CDN 优选前缀与 AWS 凭据。
+_REALITY_ANSWERS = [
+    "1",
+    "example.com",
+    "direct.example.com",
+    "sub.example.com",
+    "direct-edge",
+    "main",
+    _OWNER_TOKEN,
+    "203.0.113.10",
+    "",  # 定时重启策略：默认每天凌晨 4 点
 ]
 
 
@@ -75,10 +88,10 @@ def _install(
     return code, out.getvalue(), err.getvalue(), io
 
 
-def test_install_mode_two_hides_secrets(tmp_path: Path) -> None:
+def test_install_cloudflare_hides_secrets(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
-    code, out, err, _ = _install(host, _MODE_TWO_ANSWERS, [_CF_TOKEN])
+    code, out, err, _ = _install(host, _CLOUDFLARE_ANSWERS, [_CF_TOKEN])
     assert code == 0, err or out
     assert _CF_TOKEN not in out
     assert _CF_TOKEN not in err
@@ -114,7 +127,7 @@ def test_install_asks_before_taking_over_a_foreign_dns_record(
     host = _Host(tmp_path / "root")
     _init_host(host)
     host.cloudflare.foreign = {"node.example.com"}
-    code, out, err, io = _install(host, [*_MODE_TWO_ANSWERS, answer], [_CF_TOKEN])
+    code, out, err, io = _install(host, [*_CLOUDFLARE_ANSWERS, answer], [_CF_TOKEN])
     assert code == expected_code, err or out
     assert any(
         "node.example.com" in message and "接管并覆盖为 203.0.113.10" in message
@@ -137,7 +150,7 @@ def test_install_requires_a_terminal(tmp_path: Path) -> None:
 
 def test_install_auto_initializes_uninitialized_host(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    code, out, err, _ = _install(host, ["2", *_MODE_TWO_ANSWERS], [_CF_TOKEN])
+    code, out, err, _ = _install(host, ["2", *_CLOUDFLARE_ANSWERS], [_CF_TOKEN])
     assert code == 0, err or out
     marker = host.state_store.load_host_init_marker()
     assert marker is not None
@@ -178,23 +191,23 @@ def test_install_reports_the_ssh_drop_in_port_before_asking_for_credentials(
     assert "sudo easy_x init" in error
 
 
-def test_install_mode_one_derives_cf_domains_from_the_subscription_and_direct_domain(
+def test_install_cloudfront_derives_cf_domains_from_the_subscription_and_direct_domain(
     tmp_path: Path,
 ) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
-    code, out, err, _ = _install(host, [*_MODE_ONE_ANSWERS, ""], [_CF_TOKEN, _AWS_SECRET])
+    code, out, err, _ = _install(host, [*_CLOUDFRONT_ANSWERS, ""], [_CF_TOKEN, _AWS_SECRET])
     assert code == 0, err or out
     state = host.state_store.load_state()
     assert state.cf_origin_domain == "direct.example.com"
     assert state.cf_node_domain == "sub.example.com"
 
 
-def test_install_mode_one_reboot_hour_and_secrecy(tmp_path: Path) -> None:
+def test_install_cloudfront_reboot_hour_and_secrecy(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
     code, out, err, _ = _install(
-        host, _MODE_ONE_ANSWERS, [_CF_TOKEN, _AWS_SECRET], "--reboot-hour", "4"
+        host, _CLOUDFRONT_ANSWERS, [_CF_TOKEN, _AWS_SECRET], "--reboot-hour", "4"
     )
     assert code == 0, err or out
     assert _CF_TOKEN not in out
@@ -215,6 +228,44 @@ def test_install_mode_one_reboot_hour_and_secrecy(tmp_path: Path) -> None:
     assert (host.paths.camouflage_dir / "index.html").exists()
 
 
+def test_install_reality_skips_cdn_and_aws_questions(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    code, out, err, io = _install(host, _REALITY_ANSWERS, [_CF_TOKEN])
+    assert code == 0, err or out
+    asked = "\n".join(io.written)
+    assert "CDN 节点域名" not in asked
+    assert "CDN 节点名称" not in asked
+    assert "CDN 优选前缀" not in asked
+    assert "AWS Access Key ID" not in asked
+    assert "AWS Secret Access Key" not in asked
+    payload = json.loads(out)
+    assert payload["protocol"] == "reality"
+    assert payload["domains"] == {
+        "direct_domain": "direct.example.com",
+        "subscription_domain": "sub.example.com",
+    }
+    assert payload["subscription_urls"] == {
+        "owner": f"https://sub.example.com/subscribe?token={_OWNER_TOKEN}"
+    }
+    assert len(payload["node_uris"]) == 1
+    state = host.state_store.load_state()
+    assert state.cf_node_domain is None
+    assert state.cf_node_prefix is None
+    assert state.origin_header_secret is None
+    assert state.cdn_traffic_protection_gb is None
+    assert state.subscription_config.cdn_edge_address is None
+    assert "cloudflare.upsert:sub.example.com" in host.calls.entries
+    assert "cloudflare.upsert:direct.example.com" in host.calls.entries
+    assert "cloudflare.transform_rule" not in host.calls.entries
+    assert "cloudfront.ensure_distribution" not in host.calls.entries
+    assert "certbot.issue:easy_x" in host.calls.entries
+    assert "certbot.issue:easy_x-cdn" in host.calls.entries
+    assert "mangle.ensure" not in host.calls.entries
+    assert "firewall.allow:443" in host.calls.entries
+    assert (host.paths.camouflage_dir / "index.html").exists()
+
+
 def test_install_text_output_discloses_the_subscription_links(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
@@ -224,7 +275,7 @@ def test_install_text_output_discloses_the_subscription_links(tmp_path: Path) ->
         ["install"],
         container=host.container,
         is_root=lambda: True,
-        io=_FakeIO(tty=True, lines=[*_MODE_TWO_ANSWERS, ""], secrets=[_CF_TOKEN]),
+        io=_FakeIO(tty=True, lines=[*_CLOUDFLARE_ANSWERS, ""], secrets=[_CF_TOKEN]),
         stdout=out,
         stderr=err,
     )

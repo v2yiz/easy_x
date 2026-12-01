@@ -155,14 +155,15 @@ def test_python_310_compatibility() -> None:
 
 def test_topologies_cover_all_protocols() -> None:
     assert set(TOPOLOGIES) == set(ProtocolId)
-    assert len(TOPOLOGIES) == 2
-    assert sorted(spec.mode_number for spec in TOPOLOGIES.values()) == [1, 2]
+    assert len(TOPOLOGIES) == 3
+    assert sorted(spec.mode_number for spec in TOPOLOGIES.values()) == [1, 2, 3]
     for protocol, spec in TOPOLOGIES.items():
         assert spec.protocol is protocol
 
 
 def test_required_listen_ports_per_topology() -> None:
     expected = {
+        ProtocolId.REALITY: (443, 9443),
         ProtocolId.REALITY_CLOUDFRONT: (443, 9443, 10086),
         ProtocolId.REALITY_CLOUDFLARE: (443, 9443, 10086),
     }
@@ -184,6 +185,21 @@ def test_required_state_fields_match_state_model() -> None:
 
 
 def test_required_state_fields_follow_topology_capabilities() -> None:
+    reality = required_state_fields(ProtocolId.REALITY)
+    assert {"direct_domain", "direct_node_name", "subscription_domain"} <= reality
+    assert {
+        "cf_node_domain",
+        "cf_node_prefix",
+        "origin_header_secret",
+        "cf_origin_domain",
+        "aws_acm_certificate_arn",
+        "aws_cloudfront_distribution_id",
+        "aws_cloudfront_domain",
+        "cdn_traffic_protection_gb",
+        "cloudflare_transform_ruleset_id",
+        "cloudflare_transform_rule_id",
+    }.isdisjoint(reality)
+
     reality_cloudfront = required_state_fields(ProtocolId.REALITY_CLOUDFRONT)
     assert {"direct_domain", "direct_node_name", "reality_private_key"} <= reality_cloudfront
     assert {"reality_public_key", "reality_short_id"} <= reality_cloudfront

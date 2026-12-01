@@ -20,6 +20,7 @@ from easy_x.workflows.container import CADDY_UNIT, ServiceContainer
 _SUBSCRIBE_PROBE = "/subscribe?token=invalid"
 _NOT_FOUND_PROBE = "/__easy_x_404_check__"
 _SITE_PORTS: Mapping[ProtocolId, int] = {
+    ProtocolId.REALITY: PORT_LOCAL_REALITY_CAMOUFLAGE,
     ProtocolId.REALITY_CLOUDFRONT: PORT_LOCAL_REALITY_CAMOUFLAGE,
     ProtocolId.REALITY_CLOUDFLARE: PORT_LOCAL_REALITY_CAMOUFLAGE,
 }
@@ -52,9 +53,13 @@ def verify_local_deployment(
     container: ServiceContainer, state: State, *, blocked: bool = False
 ) -> VerificationReport:
     """Assert the local services, ports, TLS material and Caddy guards are live."""
-    site_host = state.direct_domain if state.protocol is ProtocolId.REALITY_CLOUDFRONT else (
-        state.cf_node_domain
-    )
+    spec = get_topology(state.protocol)
+    if spec.cdn_provider == "cloudfront":
+        site_host = state.direct_domain
+    elif spec.cdn_provider == "cloudflare":
+        site_host = state.cf_node_domain
+    else:
+        site_host = state.subscription_domain
     if site_host is None:
         raise ConfigError(f"{state.protocol.value} 缺少本机站点域名")
     origin_headers = _origin_guard_headers(state)
@@ -76,7 +81,7 @@ def verify_local_deployment(
         listening = listening_tcp_ports(container)
     for port in required:
         checks.append((f"listen_{port}", port in listening, f"端口 {port} 未监听"))
-    cert_topology = get_topology(state.protocol).cert_topology
+    cert_topology = spec.cert_topology
     lineage = CERTBOT_LINEAGE_CDN if cert_topology == "split_le" else CERTBOT_LINEAGE_DIRECT
     info = container.certbot.read_cert_info(lineage)
     if info is None:
@@ -148,7 +153,9 @@ def verify_public_deployment(
 ) -> VerificationReport:
     """Assert the public edge rejects an invalid subscription token."""
     spec = get_topology(state.protocol)
-    host = state.subscription_domain if spec.cdn_provider == "cloudfront" else state.cf_node_domain
+    host = (
+        state.cf_node_domain if spec.cdn_provider == "cloudflare" else state.subscription_domain
+    )
     if host is None:
         raise ConfigError(f"{state.protocol.value} 缺少公网订阅域名")
     checks: list[_Check] = []
@@ -162,7 +169,7 @@ def verify_public_deployment(
             checks.append(("public_tls_fingerprint", False, str(exc)))
     url = f"https://{host}{_SUBSCRIBE_PROBE}"
     try:
-        # 模式 1 必须带源站头，否则 403 只能证明回源守卫在拦，而不是 Token 守卫。
+        # 模式 2/3 必须带源站头，否则 403 只能证明回源守卫在拦，而不是 Token 守卫。
         response = container.http.request("GET", url, headers=_origin_guard_headers(state) or None)
         checks.append(("public_token_guard", response.status == 403, f"状态 {response.status}"))
     except EasyXError as exc:

@@ -189,3 +189,17 @@ def test_uninstall_keeps_the_cdn_traffic_checkpoint(tmp_path: Path) -> None:
     )
 
     assert host.paths.traffic_state_file.exists()
+
+
+def test_uninstall_pure_reality_scopes_dns_and_lineages(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    report = uninstall.run_uninstall(host.container)
+    assert report.cloud_errors == ()
+    assert sorted(report.cloud_deleted) == [
+        "cloudflare:dns:direct.example.com",
+        "cloudflare:dns:sub.example.com",
+    ]
+    assert not any(entry.startswith("cloudflare:ruleset") for entry in report.cloud_deleted)
+    assert host.certbot.lineages == {}
+    assert not host.paths.state_file.exists()

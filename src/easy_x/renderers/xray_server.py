@@ -1,4 +1,4 @@
-"""Xray Core server configuration and client node rendering for both modes."""
+"""Xray Core server configuration and client node rendering for every mode."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -80,11 +80,22 @@ def _reality_identity(state: State) -> tuple[str, str, str, str]:
 
 
 def _cdn_public_host(state: State, spec: TopologySpec) -> str:
+    if spec.cdn_provider == "none":
+        raise ConfigError(f"{state.protocol.value} 没有 CDN 节点域名")
     if spec.cdn_provider == "cloudfront":
         if state.subscription_domain is None:
             raise ConfigError("CloudFront 拓扑缺少订阅域名")
         return state.subscription_domain
+    if state.cf_node_domain is None:
+        raise ConfigError(f"{state.protocol.value} 缺少 CDN 节点域名")
     return state.cf_node_domain
+
+
+def _cdn_node_name(state: State) -> str:
+    """The CDN node display name, which only a CDN topology owns."""
+    if state.cf_node_prefix is None:
+        raise ConfigError(f"{state.protocol.value} 缺少 CDN 节点名")
+    return state.cf_node_prefix
 
 
 def _cdn_edge_address(state: State, spec: TopologySpec) -> str:
@@ -95,7 +106,7 @@ def render_xray_server_config(state: State, *, blocked: bool = False) -> dict[st
     """Render the Xray Core server config for the state's topology."""
     spec = _topology(state, core="xray")
     inbounds: list[object] = [_inbound(state, spec, cdn=False)]
-    if not blocked:
+    if spec.cdn_provider != "none" and not blocked:
         inbounds.append(_inbound(state, spec, cdn=True))
     return {
         "log": {"loglevel": _LOG_LEVEL},
@@ -139,7 +150,7 @@ def _inbound(state: State, spec: TopologySpec, *, cdn: bool) -> dict[str, object
             "network": "xhttp",
             "xhttpSettings": {
                 "path": state.vless_path,
-                "host": state.cf_node_domain,
+                "host": _cdn_public_host(state, spec),
                 "mode": "auto",
                 "extra": {"xPaddingBytes": "100-1000", "scStreamUpServerSecs": "20-80"},
             },
@@ -216,11 +227,12 @@ def validate_xray_server_config(
     }
     if (_REALITY_TAG in inbounds) != spec.direct_reality:
         raise ConfigError("xray Reality 入站与拓扑不一致")
-    if (_CDN_TAG in inbounds) is not (not blocked):
-        raise ConfigError("xray CDN 入站与阻断状态不一致")
+    expect_cdn = spec.cdn_provider != "none" and not blocked
+    if (_CDN_TAG in inbounds) is not expect_cdn:
+        raise ConfigError("xray CDN 入站与拓扑或阻断状态不一致")
     if spec.direct_reality:
         _validate_inbound(inbounds[_REALITY_TAG], spec, cdn=False)
-    if not blocked:
+    if expect_cdn:
         _validate_inbound(inbounds[_CDN_TAG], spec, cdn=True)
 
 
@@ -324,7 +336,7 @@ def build_xray_cdn_uri(state: State) -> str:
         uuid=state.vless_uuid,
         host=_cdn_edge_address(state, spec),
         port=PORT_PUBLIC_HTTPS,
-        name=state.cf_node_prefix,
+        name=_cdn_node_name(state),
         query=query,
     )
 
@@ -370,7 +382,7 @@ def build_mihomo_xray_cdn_yaml(state: State) -> str:
             '      mode: "auto"',
         ]
     return render_vless_mihomo_yaml(
-        name=state.cf_node_prefix,
+        name=_cdn_node_name(state),
         host=_cdn_edge_address(state, spec),
         port=PORT_PUBLIC_HTTPS,
         uuid=state.vless_uuid,

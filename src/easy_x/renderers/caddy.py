@@ -1,4 +1,4 @@
-"""Caddyfile rendering for both topologies, plus structural validation."""
+"""Caddyfile rendering for every topology, plus structural validation."""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -10,7 +10,7 @@ from easy_x.domain.constants import (
 )
 from easy_x.domain.errors import ConfigError
 from easy_x.domain.models import State
-from easy_x.domain.topology import ProtocolId, TopologySpec, get_topology
+from easy_x.domain.topology import TopologySpec, get_topology
 
 _SUB_PATHS = "/subscribe /sub"
 _SUB_HEADERS = (
@@ -102,8 +102,6 @@ _REQUIRED_SNIPPETS: tuple[tuple[str, str], ...] = (
     (f"@easy_x_sub path {_SUB_PATHS}", "Caddyfile 缺少 /subscribe 与 /sub"),
     ("@easy_x_sub_bad_method not method GET HEAD", "Caddyfile 缺少方法守卫"),
     ("expression !({query.token} in [", "Caddyfile 缺少 Token 鉴权守卫"),
-    ("handle @easy_x_valid_origin", "Caddyfile 缺少源站头守卫"),
-    (f"http.request.header.{ORIGIN_KEY_HEADER}", "Caddyfile 缺少源站头守卫"),
 )
 
 _ORDERED_AFTER_HEADERS: tuple[tuple[str, str], ...] = (
@@ -177,7 +175,7 @@ def render_caddyfile(
     addresses = _site_addresses(state, spec)
     upstream = f"127.0.0.1:{PORT_LOCAL_CDN_BACKEND}"
     lines = _render_template(_GLOBAL_OPTIONS, {"admin_socket": paths.admin_socket})
-    if spec.protocol == ProtocolId.REALITY_CLOUDFRONT:
+    if spec.cdn_provider == "cloudfront":
         lines += _guarded_site(
             state,
             spec,
@@ -213,7 +211,7 @@ def render_caddyfile(
         address=addresses[1],
         cert_file=cdn_cert,
         key_file=cdn_key,
-        upstream=f"h2c://{upstream}",
+        upstream=f"h2c://{upstream}" if spec.cdn_transport == "xhttp" else upstream,
     )
     return "\n".join(lines)
 
@@ -224,12 +222,18 @@ def _site_addresses(state: State, spec: TopologySpec) -> tuple[str, ...]:
     direct = state.direct_domain
     if direct is None:
         raise ConfigError(f"{state.protocol.value} 缺少直连域名")
-    if spec.protocol == ProtocolId.REALITY_CLOUDFRONT:
+    if spec.cdn_provider == "cloudfront":
         origin = state.cf_origin_domain
         if origin is None:
             raise ConfigError(f"{state.protocol.value} 缺少 CloudFront 源站域名")
         hosts = (direct,) if origin == direct else (direct, origin)
         return (", ".join(f"https://{host}{suffix}" for host in hosts),)
+    if spec.cdn_provider == "none":
+        if state.subscription_domain is None:
+            raise ConfigError(f"{state.protocol.value} 缺少订阅域名")
+        return (f"https://{direct}{suffix}", f"https://{state.subscription_domain}{suffix}")
+    if state.cf_node_domain is None:
+        raise ConfigError(f"{state.protocol.value} 缺少 CDN 节点域名")
     return (
         f"https://{direct}{suffix}",
         f"https://{state.cf_node_domain}{suffix}",
@@ -248,9 +252,11 @@ def _guarded_site(
     key_file: str,
     upstream: str,
 ) -> list[str]:
-    """One loopback site guarded by the origin header, carrying the subscription routes."""
+    """One loopback site: origin-guarded when the topology has a CDN, token-only otherwise."""
+    guarded = spec.edge_guard == "origin_secret"
+    indent = "\t\t\t" if guarded else "\t\t"
     values = {
-        "indent": "\t\t\t",
+        "indent": indent,
         "subscription_dir": paths.subscription_dir,
         "userinfo": paths.userinfo_file,
         "tokens": "["
@@ -269,15 +275,18 @@ def _guarded_site(
         "\theader -Server",
         "",
         "\troute {",
-        f"\t\t@easy_x_valid_origin expression "
-        f"{{http.request.header.{ORIGIN_KEY_HEADER}}} == '{_origin_secret(state)}'",
-        "\t\thandle @easy_x_valid_origin {",
-        f"\t\t\t@easy_x_vless path {state.vless_path} {state.vless_path}/*",
-        "\t\t\thandle @easy_x_vless {",
-        "\t\t\t\trespond 503" if blocked else f"\t\t\t\treverse_proxy {upstream}",
-        "\t\t\t}",
-        "",
     ]
+    if guarded:
+        lines += [
+            f"\t\t@easy_x_valid_origin expression "
+            f"{{http.request.header.{ORIGIN_KEY_HEADER}}} == '{_origin_secret(state)}'",
+            "\t\thandle @easy_x_valid_origin {",
+            f"\t\t\t@easy_x_vless path {state.vless_path} {state.vless_path}/*",
+            "\t\t\thandle @easy_x_vless {",
+            "\t\t\t\trespond 503" if blocked else f"\t\t\t\treverse_proxy {upstream}",
+            "\t\t\t}",
+            "",
+        ]
     lines += _render_template(_SUB_ROUTE_HEAD, values)
     if spec.traffic_guard:
         lines += _render_template(_SUB_ROUTE_USERINFO, values)
@@ -285,12 +294,15 @@ def _guarded_site(
         lines += _render_template(_SUB_ROUTE_UNAVAILABLE, values)
     else:
         lines += _render_template(_SUB_ROUTE_MATCHERS, values)
-        lines += _mihomo_handler("@easy_x_sub_yaml_flag", state, "\t\t\t")
-        lines += _base64_handler("@easy_x_sub_base64_flag", "\t\t\t")
-        lines += _mihomo_handler("@easy_x_sub_yaml_ua", state, "\t\t\t")
-        lines += _base64_handler(None, "\t\t\t")
+        lines += _mihomo_handler("@easy_x_sub_yaml_flag", state, indent)
+        lines += _base64_handler("@easy_x_sub_base64_flag", indent)
+        lines += _mihomo_handler("@easy_x_sub_yaml_ua", state, indent)
+        lines += _base64_handler(None, indent)
         lines += _render_template(_SUB_ROUTE_TAIL, values)
-    lines += ["\t\t\thandle {", "\t\t\t\trespond 404", "\t\t\t}", "\t\t}", "\t\thandle {"]
+    if guarded:
+        lines += ["\t\t\thandle {", "\t\t\t\trespond 404", "\t\t\t}", "\t\t}", "\t\thandle {"]
+    else:
+        lines += ["\t\thandle {"]
     lines += _camouflage_routes(paths, "\t\t\t")
     lines += ["\t\t}", "\t}", "}", ""]
     return lines
@@ -414,7 +426,7 @@ def validate_caddyfile(
     for secret in state.subscription_config.allowed_tokens.values():
         _expect(f"'{secret.reveal()}'" in content, "订阅 Token 未出现在鉴权列表")
     subscription = _block(content, "handle @easy_x_sub {")
-    origin = _block(content, "handle @easy_x_valid_origin {")
+    guarded = spec.edge_guard == "origin_secret"
     if subscription_ok:
         normalized = " ".join(subscription.split())
         for snippet, message in (*_SUB_BLOCK_SNIPPETS, *_NORMALIZED_SUB_SNIPPETS):
@@ -432,22 +444,27 @@ def validate_caddyfile(
         ("Subscription-Userinfo" in content) == spec.traffic_guard,
         "Subscription-Userinfo 与拓扑不一致",
     )
-    _expect(
-        f"'{_origin_secret(state)}'" in content, "源站头守卫缺少精确密钥比较"
-    )
-    _expect(
-        f"@easy_x_vless path {state.vless_path} {state.vless_path}/*" in origin,
-        "Caddyfile 的 CDN 路径必须同时匹配基路径与子路径",
-    )
-    proxy_target = _PROXY_TARGETS[spec.cdn_transport].replace(
-        "@", f"127.0.0.1:{PORT_LOCAL_CDN_BACKEND}"
-    )
-    _expect((proxy_target in origin) != blocked, "阻断状态与反向代理目标不一致")
-    if blocked:
-        _expect("respond 503" in origin, "阻断态缺少 503")
+    if guarded:
+        _expect("handle @easy_x_valid_origin" in content, "Caddyfile 缺少源站头守卫")
+        _expect(f"http.request.header.{ORIGIN_KEY_HEADER}" in content, "Caddyfile 缺少源站头守卫")
+        _expect(f"'{_origin_secret(state)}'" in content, "源站头守卫缺少精确密钥比较")
+        origin = _block(content, "handle @easy_x_valid_origin {")
+        _expect(
+            f"@easy_x_vless path {state.vless_path} {state.vless_path}/*" in origin,
+            "Caddyfile 的 CDN 路径必须同时匹配基路径与子路径",
+        )
+        proxy_target = _PROXY_TARGETS[spec.cdn_transport].replace(
+            "@", f"127.0.0.1:{PORT_LOCAL_CDN_BACKEND}"
+        )
+        _expect((proxy_target in origin) != blocked, "阻断状态与反向代理目标不一致")
+        if blocked:
+            _expect("respond 503" in origin, "阻断态缺少 503")
+    else:
+        _expect(ORIGIN_KEY_HEADER not in content, "无 CDN 的拓扑不得渲染源站头守卫")
+        _expect("reverse_proxy" not in content, "无 CDN 的拓扑不得渲染反向代理")
     for address in _site_addresses(state, spec):
         _expect(f"{address} {{" in content, f"Caddyfile 缺少站点地址：{address}")
-    binds = 1 if spec.protocol == ProtocolId.REALITY_CLOUDFRONT else 2
+    binds = 1 if spec.cert_topology == "single_le" else 2
     _expect(content.count("bind 127.0.0.1") == binds, "回环站点数量与拓扑不一致")
     _expect(
         ("h2c://" in content) == (spec.cdn_transport == "xhttp" and not blocked),

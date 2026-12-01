@@ -43,7 +43,7 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
-            "2",  # 部署模式 reality-cloudflare
+            "3",  # 部署模式 reality-cloudflare
             "example.com",
             "direct.example.com",
             "node.example.com",
@@ -72,11 +72,12 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
 
     assert code == 0, err.getvalue() or out.getvalue()
     rendered = "".join(io.written)
-    assert "1. reality-cloudfront" in rendered
-    assert "2. reality-cloudflare" in rendered
-    assert rendered.index("1. reality-cloudfront") < rendered.index("部署模式（1-2，默认 1）")
+    assert "1. reality" in rendered
+    assert "2. reality-cloudfront" in rendered
+    assert "3. reality-cloudflare" in rendered
+    assert rendered.index("2. reality-cloudfront") < rendered.index("部署模式（1-3，默认 1）")
     # 加速模式属于主机基线：必须在部署字段与凭据之前问完。
-    assert rendered.index("加速模式（1-3，默认 1）") < rendered.index("部署模式（1-2，默认 1）")
+    assert rendered.index("加速模式（1-3，默认 1）") < rendered.index("部署模式（1-3，默认 1）")
     assert rendered.index("加速模式（1-3，默认 1）") < rendered.index("订阅访问密码")
     assert rendered.index("直连域名") < rendered.index("CDN 节点域名")
     assert rendered.index("CDN 节点域名") < rendered.index("直连节点名称")
@@ -87,7 +88,7 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
     assert json.loads(out.getvalue())["protocol"] == "reality-cloudflare"
 
 
-def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_retries(
+def test_install_interactive_cloudfront_skips_cf_node_domain_auto_detects_ip_and_retries(
     tmp_path: Path,
 ) -> None:
     host = _Host(tmp_path / "root")
@@ -123,7 +124,7 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
             "2",  # 加速模式 bbr
             "9",  # 非法编号 -> 重新提问
             "reality-foo",  # 不再接受协议名 -> 再次重新提问
-            "1",  # reality-cloudfront
+            "2",  # reality-cloudfront
             "bad-zone",  # invalid fqdn -> retries
             "example.com",
             "direct.example.com",
@@ -159,7 +160,7 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
     assert "CDN 节点域名" not in rendered
     assert "回源域名" not in rendered
     assert "VPS 公网 IPv4（默认 203.0.113.10）" in rendered
-    assert "输入无效：请输入 1 或 2" in rendered
+    assert "输入无效：请输入 1、2 或 3" in rendered
     assert "unknown protocol" not in rendered
     assert "Cloudflare 根域名格式无效（请填写合法域名，如 example.com）" in rendered
     assert "cf_zone" not in rendered
@@ -209,7 +210,7 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
-            "2",  # 部署模式 reality-cloudflare
+            "3",  # 部署模式 reality-cloudflare
             "example.com",
             "direct.example.com",
             "node.example.com",
@@ -243,7 +244,7 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
     assert host.state_store.load_state().vps_public_ipv4 == "203.0.113.10"
 
 
-def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_owner_token(
+def test_install_interactive_cloudfront_accepts_all_defaults_and_autogenerates_owner_token(
     tmp_path: Path,
 ) -> None:
     host = _Host(tmp_path / "root")
@@ -277,7 +278,7 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
-            "",  # default mode 1 (reality-cloudfront)
+            "2",  # mode 2 (reality-cloudfront)
             "example.com",  # cf_zone
             "",  # default direct_domain ("direct.example.com")
             "",  # default subscription_domain ("sub.example.com")
@@ -307,7 +308,7 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
 
     assert code == 0, err.getvalue() or out.getvalue()
     rendered = "".join(io.written)
-    assert "部署模式（1-2，默认 1）" in rendered
+    assert "部署模式（1-3，默认 1）" in rendered
     assert "直连域名（一级子域名，如 direct.example.com）（默认 direct.example.com）" in rendered
     assert "默认 sub.example.com" in rendered
     assert "直连节点名称（客户端显示名，如 reality）（默认 reality）" in rendered
@@ -328,7 +329,7 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
     assert state.cf_node_prefix == "cdn"
     assert state.sub_download_name == "EASY-X"
     assert state.vps_public_ipv4 == "203.0.113.10"
-    # 模式 1 的优选地址默认随机生成，后缀固定走 CloudFront 泛域名。
+    # 模式 2 的优选地址默认随机生成，后缀固定走 CloudFront 泛域名。
     assert state.subscription_config.cdn_edge_address is not None
     assert re.fullmatch(
         r"[a-z][a-z0-9]{9}\.cloudfront\.182682\.xyz",
@@ -369,6 +370,72 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
     ]
 
 
+def test_install_interactive_reality_accepts_mode_and_field_defaults(
+    tmp_path: Path,
+) -> None:
+    """部署模式直接回车走默认 1（纯 Reality），域名/节点名/Token 也全取默认。"""
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "2",  # 加速模式 bbr
+            "",  # 部署模式：回车走默认 1 (reality)
+            "example.com",  # cf_zone
+            "",  # default direct_domain ("direct.example.com")
+            "",  # default subscription_domain ("sub.example.com")
+            "",  # default direct_node_name ("reality")
+            "",  # default sub_download_name ("EASY-X")
+            "",  # auto-generate owner_token
+            "203.0.113.10",
+            "1",  # 定时重启策略：每天凌晨 4 点（默认）
+            "",  # 收尾菜单：默认稍后自己重启
+        ],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "部署模式（1-3，默认 1）" in rendered
+    assert "直连域名（一级子域名，如 direct.example.com）（默认 direct.example.com）" in rendered
+    assert "默认 sub.example.com" in rendered
+    assert "直连节点名称（客户端显示名，如 reality）（默认 reality）" in rendered
+    assert (
+        "订阅名称（客户端显示的订阅名，不带后缀，仅字母/数字/._-，如 EASY-X）"
+        "（默认 EASY-X）" in rendered
+    )
+    assert "直接回车自动生成" in rendered
+    # 纯 Reality 不问 CDN 节点域名/名称、优选前缀与 AWS 凭据。
+    assert "CDN 节点域名" not in rendered
+    assert "CDN 优选前缀" not in rendered
+    assert "AWS Access Key ID" not in rendered
+    state = host.state_store.load_state()
+    assert state.protocol is ProtocolId.REALITY
+    assert state.direct_domain == "direct.example.com"
+    assert state.subscription_domain == "sub.example.com"
+    assert state.direct_node_name == "reality"
+    assert state.sub_download_name == "EASY-X"
+    assert state.cf_node_domain is None
+    assert state.cf_node_prefix is None
+    assert state.subscription_config.cdn_edge_address is None
+    generated_token = state.owner_token.reveal()
+    assert TOKEN_VALUE_RE.match(generated_token) is not None
+    assert json.loads(out.getvalue())["subscription_urls"] == {
+        "owner": f"https://sub.example.com/subscribe?token={generated_token}"
+    }
+    assert generated_token not in rendered
+
+
 def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
     tmp_path: Path,
 ) -> None:
@@ -377,7 +444,7 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
-            "2",  # 部署模式 reality-cloudflare
+            "3",  # 部署模式 reality-cloudflare
             "example.com",
             "",  # default direct_domain ("direct.example.com")
             "",  # default cf_node_domain ("node.example.com")
@@ -423,7 +490,7 @@ def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> No
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
-            "2",  # 部署模式 reality-cloudflare
+            "3",  # 部署模式 reality-cloudflare
             "example.com",
             "",  # default direct_domain ("direct.example.com")
             "",  # default cf_node_domain ("node.example.com")
@@ -483,7 +550,7 @@ def test_install_interactive_reprompts_when_the_token_table_has_an_invalid_usern
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
-            "2",  # 部署模式 reality-cloudflare
+            "3",  # 部署模式 reality-cloudflare
             "example.com",
             "direct.example.com",
             "node.example.com",
@@ -525,7 +592,7 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
-            "2",  # 部署模式 reality-cloudflare
+            "3",  # 部署模式 reality-cloudflare
             "example.com",
             "",  # default direct_domain ("direct.example.com")
             "",  # default cf_node_domain ("node.example.com")
@@ -567,7 +634,7 @@ def _fresh_install_lines(acceleration_answer: str, *extra: str) -> list[str]:
     return [
         acceleration_answer,
         *extra,
-        "2",
+        "3",
         "example.com",
         "direct.example.com",
         "node.example.com",
@@ -835,7 +902,7 @@ def test_init_requires_a_terminal(tmp_path: Path) -> None:
 
 # 已初始化主机上安装：不再问加速模式，问答只剩部署字段。
 _MODE_TWO_FIELDS = [
-    "2",
+    "3",
     "example.com",
     "direct.example.com",
     "node.example.com",

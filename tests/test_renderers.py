@@ -48,7 +48,7 @@ _TOKEN_BOB = "zbiqp-wmzrt-6"
 _ORIGIN_SECRET = "origin-secret-1234"
 _REALITY_PRIVATE_KEY = "reality-private-key-1"
 
-_TOPOLOGIES = ("reality-cloudfront", "reality-cloudflare")
+_TOPOLOGIES = ("reality", "reality-cloudfront", "reality-cloudflare")
 _FORBIDDEN_IMPORTS = frozenset(
     {"os", "pathlib", "io", "shutil", "tempfile", "subprocess", "urllib", "socket"}
 )
@@ -120,11 +120,14 @@ def _state(protocol: str) -> State:
         "subscription_config": _subscription().to_json_dict(),
         "mihomo_template_snapshot": "snapshot",
         "scheduled_reboot_enabled": False,
-        "cf_node_domain": "node.example.com",
-        "cf_node_prefix": "edge",
         "vless_uuid": _UUID,
         "vless_path": "/edge",
     }
+    if spec.cdn_provider != "none":
+        payload["cf_node_domain"] = "node.example.com"
+        payload["cf_node_prefix"] = "edge"
+    if spec.cdn_provider in {"cloudfront", "none"}:
+        payload["subscription_domain"] = "sub.example.com"
     if spec.direct_reality:
         payload.update(
             {
@@ -138,7 +141,6 @@ def _state(protocol: str) -> State:
     if spec.cdn_provider == "cloudfront":
         payload.update(
             {
-                "subscription_domain": "sub.example.com",
                 "cf_origin_domain": "origin.example.com",
                 "aws_cloudfront_distribution_id": "E1ABCDEF234567",
                 "aws_cloudfront_domain": "d111111abcdef8.cloudfront.net",
@@ -229,7 +231,7 @@ def test_xray_server_config_modes(protocol: str, blocked: bool) -> None:
     reality = by_tag.get("vless-reality-in")
     cdn = by_tag.get("vless-cdn-in")
     assert (reality is not None) is spec.direct_reality
-    assert (cdn is not None) is (not blocked)
+    assert (cdn is not None) is (spec.cdn_provider != "none" and not blocked)
     if reality is not None:
         assert reality["listen"] == "0.0.0.0"
         assert reality["port"] == 443
@@ -389,16 +391,21 @@ def test_caddyfile_full_matrix(
         # 客户端显示的订阅名取自下载名，不带 .yaml 后缀；产物文件名不受影响
         assert f'attachment; filename={state.sub_download_name}"' in content
         assert f"filename={state.sub_download_name}.yaml" not in content
-    assert "@easy_x_vless path /edge /edge/*" in content
-    upstream = (
-        "h2c://127.0.0.1:10086" if spec.cdn_transport == "xhttp" else "127.0.0.1:10086"
-    )
-    assert (f"reverse_proxy {upstream}" in content) is (not blocked)
+    if spec.edge_guard == "origin_secret":
+        upstream = (
+            "h2c://127.0.0.1:10086" if spec.cdn_transport == "xhttp" else "127.0.0.1:10086"
+        )
+        assert "@easy_x_vless path /edge /edge/*" in content
+        assert (f"reverse_proxy {upstream}" in content) is (not blocked)
+        assert "X-Easy-X-Origin-Key" in content
+        assert "handle @easy_x_valid_origin" in content
+    else:
+        assert "reverse_proxy" not in content
+        assert "X-Easy-X-Origin-Key" not in content
+        assert "handle @easy_x_valid_origin" not in content
     assert ("Subscription-Userinfo" in content) is spec.traffic_guard
     assert "/easy_x-health" not in content
     assert "bind 0.0.0.0" not in content
-    assert "X-Easy-X-Origin-Key" in content
-    assert "handle @easy_x_valid_origin" in content
     if spec.protocol == ProtocolId.REALITY_CLOUDFRONT:
         assert ":8443" not in content
         assert "h2c://" not in content
@@ -407,6 +414,12 @@ def test_caddyfile_full_matrix(
         assert "https://direct.example.com:9443 {" in content
         assert "https://node.example.com:9443 {" in content
         assert "/etc/letsencrypt/live/easy_x-cdn/fullchain.pem" in content
+        assert ":8443" not in content
+    if spec.protocol == ProtocolId.REALITY:
+        assert "https://direct.example.com:9443 {" in content
+        assert "https://sub.example.com:9443 {" in content
+        assert "/etc/letsencrypt/live/easy_x-cdn/fullchain.pem" in content
+        assert content.count("bind 127.0.0.1") == 2
         assert ":8443" not in content
 
 
@@ -734,14 +747,31 @@ def test_camouflage_escapes_the_domain_and_rejects_a_bad_one() -> None:
 @pytest.mark.parametrize("protocol", _TOPOLOGIES)
 def test_local_mihomo_nodes_carry_the_full_shared_schema(protocol: str) -> None:
     state = _state(protocol)
-    blocks = [
-        build_mihomo_xray_reality_yaml(state),
-        build_mihomo_xray_cdn_yaml(state),
-    ]
+    spec = get_topology(protocol)
+    blocks = [build_mihomo_xray_reality_yaml(state)]
+    if spec.cdn_provider != "none":
+        blocks.append(build_mihomo_xray_cdn_yaml(state))
     for block in blocks:
         assert "    network: " in block
         assert "    skip-cert-verify: false" in block
         assert "    ip-version: ipv4" in block
+
+
+def test_no_cdn_topology_has_no_cdn_products() -> None:
+    state = _state("reality")
+    with pytest.raises(ConfigError):
+        build_xray_cdn_uri(state)
+    with pytest.raises(ConfigError):
+        build_mihomo_xray_cdn_yaml(state)
+    bundle = _bundle("reality")
+    decoded = base64.b64decode(bundle.files["base64.txt"]).decode("utf-8").splitlines()
+    assert [uri.split("#", 1)[1] for uri in decoded][:2] == ["direct-node", "reality-ext"]
+    mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
+    assert '  - name: "edge"' not in mihomo
+    config = render_xray_server_config(state)
+    inbounds = config["inbounds"]
+    assert isinstance(inbounds, list)
+    assert [inbound["tag"] for inbound in inbounds] == ["vless-reality-in"]
 
 
 def test_xray_server_config_requires_direct_as_the_first_outbound() -> None:

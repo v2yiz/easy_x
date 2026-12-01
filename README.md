@@ -9,7 +9,7 @@
 - [前置准备手册](docs/preparation-guide.md)：域名规划、Cloudflare Token 与 AWS 密钥准备
 - [客户端使用指南](docs/client-guide.md)：客户端推荐、订阅导入与分流排障
 - [运维与排障指南](docs/operations-guide.md)：日常维护、证书续期、流量保护与卸载
-- [系统架构与技术参考](docs/technical-reference.md)：架构设计、双模式拓扑与安全边界
+- [系统架构与技术参考](docs/technical-reference.md)：架构设计、三模式拓扑与安全边界
 
 ---
 
@@ -17,7 +17,7 @@
 
 - **主机环境**：全新 Debian 12/13 或 Ubuntu 22.04/24.04/26.04 LTS，具备公网 IPv4 与 `root` 权限；安全组放行 SSH 与 TCP `443`。
 - **域名**：1 个托管于 Cloudflare 的根域名（仅使用其一级子域名，不可用根域名本身）。
-- **云端凭据**：Cloudflare API Token（全模式）；AWS IAM 密钥（仅模式 1）。权限明细见 [前置准备手册](docs/preparation-guide.md)。
+- **云端凭据**：Cloudflare API Token（全模式）；AWS IAM 密钥（仅模式 2）。权限明细见 [前置准备手册](docs/preparation-guide.md)。
 
 ---
 
@@ -37,30 +37,32 @@ Host *
 
 ## 模式选择
 
-全模式均使用单 `443` 端口，同时提供直连（VLESS Reality）与 CDN 备选链路：
+全模式均使用单 `443` 端口：模式 1 只有 VLESS Reality 直连，模式 2/3 另外提供 CDN 备选链路。
 
 | 模式 | 交互选项 | 链路协议 | 所需凭据 |
 | :--- | :--- | :--- | :--- |
-| **1. Reality + CloudFront** | `1` | VLESS Reality + WebSocket | Cloudflare Token + AWS 密钥 |
-| **2. Reality + CloudFlare** | `2` | VLESS Reality + XHTTP | Cloudflare Token |
+| **1. 纯 Reality** | `1` | VLESS Reality（无 CDN） | Cloudflare Token |
+| **2. Reality + CloudFront** | `2` | VLESS Reality + WebSocket | Cloudflare Token + AWS 密钥 |
+| **3. Reality + CloudFlare** | `3` | VLESS Reality + XHTTP | Cloudflare Token |
 
 > [!WARNING]
-> - **模式 2** 通过 Cloudflare CDN 代理流量，违反其服务条款，存在封号风险。
-> - **模式 1** 使用 AWS CloudFront，注册需绑定信用卡，月流量超过 1 TB 会产生费用（内置 985 GiB 近似熔断保护）。
+> - **模式 3** 通过 Cloudflare CDN 代理流量，违反其服务条款，存在封号风险。
+> - **模式 2** 使用 AWS CloudFront，注册需绑定信用卡，月流量超过 1 TB 会产生费用（内置 985 GiB 近似熔断保护）。
 
 ---
 
 ## 一键安装
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh) install
+sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh) install'
 ```
 
-- **运行前提**：需 `root` 权限（普通用户先执行 `sudo -i`），且必须在**交互终端**中执行（不支持非交互模式）。
+- **运行前提**：命令已内置 `sudo`（非 root 用户直接执行并输入密码即可），且必须在**交互终端**中执行（不支持非交互模式）。
 - **断点恢复**：检测到未完成的安装时，会先提示选择：`1` 继续安装（默认）/ `2` 清理残留重装 / `3` 取消。
 - **交互选项**：所有参数均在问答中输入，核心选项如下：
   - **TCP 加速**：`1` skyline（默认）/ `2` bbr / `3` 不加速
-  - **CDN 优选前缀**：自动生成 10 位随机前缀（回车采用，按模式拼成 `cdnEdgeAddress`）
+  - **部署模式**：`1` 纯 Reality（默认）/ `2` Reality + CloudFront / `3` Reality + CloudFlare
+  - **CDN 优选前缀**：自动生成 10 位随机前缀（回车采用，按模式拼成 `cdnEdgeAddress`；模式 1 不问）
   - **定时重启**：`1` 每天 04:00（默认）/ `2` 自定义小时 / `3` 不配置（也可用 `--reboot-hour <0-23>` 指定）
 - **安装后重启**：安装成功后**必须重启一次**使内核与加速生效，结束时可选立即重启或稍后手动重启。
 - **SSH 端口**：安装过程不修改 SSH 端口；如需迁移请单独执行 `sudo easy_x init`（默认迁至 `22222`），迁移后须在云安全组放行新端口并另开终端验证。
@@ -101,8 +103,8 @@ sudo easy_x show
 
 ## 核心特性
 
-- **双链路防失联**：直连（VLESS Reality）与 CDN 回源共用 `443` 端口，日常可按网络状况切换。
-- **源站隔离与防爆破**：仅校验通过的 CDN 回源请求进入代理，其余流量静默回落伪装站；集成 UFW 与 Fail2ban。
-- **流量与网段保护**：模式 1 内置 985 GiB CloudFront 流量熔断；服务端拦截回环与保留网段以防 SSRF。
+- **防失联**：模式 1 为纯 Reality 单链路；模式 2/3 的直连（VLESS Reality）与 CDN 回源共用 `443` 端口，日常可按网络状况切换。
+- **源站隔离与防爆破**：模式 2/3 仅校验通过的 CDN 回源请求进入代理，其余流量静默回落伪装站；所有模式都集成 UFW 与 Fail2ban。
+- **流量与网段保护**：模式 2 内置 985 GiB CloudFront 流量熔断；服务端拦截回环与保留网段以防 SSRF。
 - **主动探测分析**：记录直连 `443` 异常探测日志，可通过 `sudo easy_x hellogfw` 排查。
 - **SSH 端口可迁移**：`sudo easy_x init` 交互迁移端口（默认 22222），迁移前挡掉占用/常见端口，迁移后轮询确认真实监听、失败自动回滚；迁移结束时可将旧端口的 UFW 放行规则就地替换为 deny 并重启。

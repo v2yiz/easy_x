@@ -294,15 +294,30 @@ def apply_cloud(
                 key_id, aws_secret_access_key, distribution.distribution_id
             )
         else:
-            container.cloudflare.upsert_dns_record(
-                token,
-                zone_id,
-                record_type="A",
-                name=state.cf_node_domain,
-                content=state.vps_public_ipv4,
-                proxied=True,
-                confirm_takeover=confirm_takeover,
-            )
+            if spec.cdn_provider == "cloudflare":
+                if state.cf_node_domain is None:
+                    raise StateError(f"{state.protocol.value} 缺少 CDN 节点域名")
+                container.cloudflare.upsert_dns_record(
+                    token,
+                    zone_id,
+                    record_type="A",
+                    name=state.cf_node_domain,
+                    content=state.vps_public_ipv4,
+                    proxied=True,
+                    confirm_takeover=confirm_takeover,
+                )
+            else:
+                if state.subscription_domain is None:
+                    raise StateError(f"{state.protocol.value} 缺少订阅域名")
+                container.cloudflare.upsert_dns_record(
+                    token,
+                    zone_id,
+                    record_type="A",
+                    name=state.subscription_domain,
+                    content=state.vps_public_ipv4,
+                    proxied=False,
+                    confirm_takeover=confirm_takeover,
+                )
         if (
             spec.direct_reality
             and state.direct_domain is not None
@@ -321,6 +336,8 @@ def apply_cloud(
             secret = state.origin_header_secret
             if secret is None:
                 raise ConfigError(f"{state.protocol.value} 缺少源站头密钥")
+            if state.cf_node_domain is None:
+                raise StateError(f"{state.protocol.value} 缺少 CDN 节点域名")
             ruleset_id, rule_id = container.cloudflare.ensure_transform_rule_header(
                 token, zone_id, state.cf_node_domain, secret
             )
@@ -400,7 +417,14 @@ def renew_certificates(
             if state.direct_domain is None:
                 raise ConfigError(f"{state.protocol.value} 缺少直连域名")
             lineages[CERTBOT_LINEAGE_DIRECT] = (state.direct_domain,)
-            lineages[CERTBOT_LINEAGE_CDN] = (state.cf_node_domain,)
+            second_domain = (
+                state.cf_node_domain
+                if spec.cdn_provider == "cloudflare"
+                else state.subscription_domain
+            )
+            if second_domain is None:
+                raise ConfigError(f"{state.protocol.value} 缺少第二张证书的域名")
+            lineages[CERTBOT_LINEAGE_CDN] = (second_domain,)
         renewed: list[str] = []
         for lineage, domains in lineages.items():
             container.certbot.issue_or_renew_dns_cf(lineage, domains, cf_token=token)
@@ -449,7 +473,9 @@ def get_show_info(container: ServiceContainer) -> ShowSummary:
     """Return the subscription endpoints and local node URIs for this deployment."""
     state = StateStore(container.fs, container.paths).load_state()
     spec = get_topology(state.protocol)
-    host = state.subscription_domain if spec.cdn_provider == "cloudfront" else state.cf_node_domain
+    host = (
+        state.cf_node_domain if spec.cdn_provider == "cloudflare" else state.subscription_domain
+    )
     if host is None:
         raise ConfigError(f"{state.protocol.value} 缺少订阅域名")
     urls = {
@@ -459,5 +485,6 @@ def get_show_info(container: ServiceContainer) -> ShowSummary:
     uris: list[str] = []
     if spec.direct_reality:
         uris.append(build_xray_reality_uri(state))
-    uris.append(build_xray_cdn_uri(state))
+    if spec.cdn_provider != "none":
+        uris.append(build_xray_cdn_uri(state))
     return ShowSummary(protocol=state.protocol, subscription_urls=urls, node_uris=tuple(uris))

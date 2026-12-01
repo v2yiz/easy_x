@@ -54,7 +54,7 @@ from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.9.4"
+DEFAULT_VERSION = "0.10.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -593,12 +593,17 @@ def _cmd_apply_cloud(
             },
         )
         return 0
+    domains = (
+        [f"节点域名：{state.cf_node_domain}"]
+        if state.cf_node_domain is not None
+        else [f"直连域名：{state.direct_domain}", f"订阅域名：{state.subscription_domain}"]
+    )
     _write_lines(
         out,
         [
             f"云端已收敛：{state.protocol.value}",
             f"Cloudflare Zone：{state.cloudflare_zone_id}",
-            f"节点域名：{state.cf_node_domain}",
+            *domains,
         ],
     )
     return 0
@@ -979,7 +984,7 @@ def _add_json(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="easy_x", description="双拓扑代理一键部署工具")
+    parser = argparse.ArgumentParser(prog="easy_x", description="多拓扑代理一键部署工具")
     try:
         version = metadata.version("easy-x")
     except metadata.PackageNotFoundError:

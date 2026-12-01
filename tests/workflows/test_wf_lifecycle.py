@@ -414,3 +414,87 @@ def test_apply_cloud_reports_an_unreadable_cf_token_file(tmp_path: Path) -> None
 
     with pytest.raises(ConfigError, match="Token 文件无法读取"):
         lifecycle.apply_cloud(host.container)
+
+
+def test_apply_cloud_converges_pure_reality_cloud_records(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    host.cloudflare.calls.clear()
+    host.http.calls.clear()
+    state = lifecycle.apply_cloud(host.container)
+
+    assert [call for call in host.cloudflare.calls if call.startswith("upsert:")] == [
+        "upsert:sub.example.com",
+        "upsert:direct.example.com",
+    ]
+    assert not any(call.startswith("settings") for call in host.cloudflare.calls)
+    assert not any(call.startswith("transform_rule") for call in host.cloudflare.calls)
+    assert [record.proxied for record in host.cloudflare.records.values()] == [False, False]
+    assert state.cf_node_domain is None
+    probes = host.http.sub_probe_headers()
+    assert probes
+    assert all(headers is None for headers in probes)
+    assert all("sub.example.com" in url for url, _ in host.http.calls)
+
+
+def test_renew_certificates_renews_both_pure_reality_lineages(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    host.certbot.calls.clear()
+    renewed = lifecycle.renew_certificates(host.container)
+    assert renewed == ("easy_x", "easy_x-cdn")
+    assert host.certbot.lineages["easy_x"].domains == ("direct.example.com",)
+    assert host.certbot.lineages["easy_x-cdn"].domains == ("sub.example.com",)
+
+
+def test_apply_blocked_is_rejected_for_pure_reality(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    before_xray = host.container.proxy_config_path(
+        host.state_store.load_state()
+    ).read_bytes()
+    with pytest.raises(ConfigError, match="不使用 CDN 流量保护"):
+        lifecycle.apply_local(host.container, blocked=True)
+    with pytest.raises(ConfigError, match="不使用 CDN 流量保护"):
+        lifecycle.apply_local(host.container, unblock=True)
+    assert not host.paths.traffic_state_file.exists()
+    assert (
+        host.container.proxy_config_path(host.state_store.load_state()).read_bytes()
+        == before_xray
+    )
+
+
+def test_apply_local_rebuilds_pure_reality_without_cloud_side_effects(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    host.cloudflare.calls.clear()
+    host.cloudfront.calls.clear()
+    host.certbot.calls.clear()
+    published = lifecycle.apply_local(host.container)
+
+    assert sorted(published.written_files) == _subscription_products(host)
+    assert host.cloudflare.calls == []
+    assert host.cloudfront.calls == []
+    assert [call for call in host.certbot.calls if call.startswith(("issue:", "delete:"))] == []
+    assert _xray_tags(host) == ["vless-reality-in"]
+    assert host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service") == 1
+    assert not _caddy_is_blocked(host)
+    assert not host.paths.traffic_state_file.exists()
+
+
+def test_edit_subscription_publishes_pure_reality_document(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    result = lifecycle.edit_subscription(host.container, _external_node_document())
+
+    assert sorted(result.written_files) == _subscription_products(host)
+    state = host.state_store.load_state()
+    assert set(state.subscription_config.allowed_tokens) == {"bob"}
+    # 纯 Reality 没有 CDN 节点名：校验时本地节点名只有直连节点。
+    assert state.cf_node_prefix is None
+    assert f"'{_BOB_TOKEN}'" in host.paths.caddy_config.read_text(encoding="utf-8")
+    assert _xray_tags(host) == ["vless-reality-in"]
+    assert not _caddy_is_blocked(host)
+    assert not host.paths.traffic_state_file.exists()

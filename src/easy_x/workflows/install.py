@@ -80,13 +80,13 @@ class InstallRequest:
     protocol: ProtocolId
     vps_public_ipv4: str
     cf_zone: str
-    cf_node_domain: str
-    cf_node_prefix: str
     cf_token: SecretStr
     sub_download_name: str
     owner_token: SecretStr
     subscription_config: SubscriptionConfig
     arch: str = "amd64"
+    cf_node_domain: str | None = None
+    cf_node_prefix: str | None = None
     direct_domain: str | None = None
     direct_node_name: str | None = None
     subscription_domain: str | None = None
@@ -109,7 +109,7 @@ class InstallRequest:
         answers: Mapping[str, str],
         cf_token: SecretStr,
         allowed_tokens: Mapping[str, SecretStr],
-        cdn_edge_address: str,
+        cdn_edge_address: str | None,
         aws_access_key_id: str | None,
         aws_secret_access_key: SecretStr | None,
         arch: str,
@@ -128,8 +128,8 @@ class InstallRequest:
             protocol=protocol,
             vps_public_ipv4=answers["ipv4"],
             cf_zone=answers["cf_zone"],
-            cf_node_domain=answers["cf_node_domain"],
-            cf_node_prefix=answers["cf_node_prefix"],
+            cf_node_domain=answers.get("cf_node_domain"),
+            cf_node_prefix=answers.get("cf_node_prefix"),
             cf_token=cf_token,
             sub_download_name=answers["sub_download_name"],
             owner_token=owner_token,
@@ -233,8 +233,8 @@ def run_install(
     direct_node_name = request.direct_node_name
     subscription_domain = request.subscription_domain
     cf_origin_domain = request.cf_origin_domain
-    cf_node_domain = validate_fqdn(request.cf_node_domain, field_name="cf_node_domain")
-    cf_node_prefix = validate_local_node_name(request.cf_node_prefix, field_name="cf_node_prefix")
+    cf_node_domain: str | None = None
+    cf_node_prefix: str | None = None
     validate_token_value(request.owner_token.reveal(), field_name="owner_token")
     validate_cf_token(request.cf_token)
     if spec.direct_reality:
@@ -244,10 +244,19 @@ def run_install(
         direct_node_name = validate_local_node_name(
             direct_node_name, field_name="direct_node_name"
         )
+    if spec.cdn_provider != "none":
+        if request.cf_node_domain is None or request.cf_node_prefix is None:
+            raise ValidationError(f"{request.protocol.value} 需要 CDN 节点域名与 CDN 节点名")
+        cf_node_domain = validate_fqdn(request.cf_node_domain, field_name="cf_node_domain")
+        cf_node_prefix = validate_local_node_name(
+            request.cf_node_prefix, field_name="cf_node_prefix"
+        )
         if direct_domain == cf_node_domain:
             raise ValidationError("直连域名与 CDN 节点域名不能相同")
         if direct_node_name == cf_node_prefix:
             raise ValidationError("直连节点名与 CDN 节点名不能相同")
+    elif request.cf_node_domain is not None or request.cf_node_prefix is not None:
+        raise ValidationError(f"{request.protocol.value} 不使用 CDN 节点域名与 CDN 节点名")
     if spec.cdn_provider == "cloudfront":
         if subscription_domain is None or cf_origin_domain is None:
             raise ValidationError(f"{request.protocol.value} 需要订阅域名与回源域名")
@@ -259,6 +268,15 @@ def run_install(
             direct_domain=direct_domain,
         )
         aws_credentials(request)
+    elif spec.cdn_provider == "none":
+        if subscription_domain is None:
+            raise ValidationError(f"{request.protocol.value} 需要订阅域名")
+        subscription_domain = validate_fqdn(subscription_domain, field_name="subscription_domain")
+        validate_subscription_domain_conflict(
+            subscription_domain=subscription_domain,
+            cf_origin_domain=None,
+            direct_domain=direct_domain,
+        )
     request = replace(
         request,
         vps_public_ipv4=validate_ipv4(request.vps_public_ipv4),
@@ -305,7 +323,7 @@ def run_install(
             identity = InstallIdentity(
                 protocol=request.protocol,
                 cf_zone=validate_fqdn(request.cf_zone, field_name="cf_zone"),
-                cf_node_domain=validate_fqdn(request.cf_node_domain, field_name="cf_node_domain"),
+                cf_node_domain=request.cf_node_domain,
                 vless_uuid=str(uuid.uuid4()),
                 vless_path="/" + secrets.token_hex(8),
                 direct_domain=None if not spec.direct_reality else request.direct_domain,
@@ -326,9 +344,7 @@ def run_install(
             ]
             if spec.cdn_provider == "cloudflare":
                 compared.append(("cf_node_domain", identity.cf_node_domain, request.cf_node_domain))
-            if spec.direct_reality:
-                compared.append(("direct_domain", identity.direct_domain, request.direct_domain))
-            if spec.cdn_provider == "cloudfront":
+            if spec.cdn_provider in {"cloudfront", "none"}:
                 compared.append(
                     (
                         "subscription_domain",
@@ -336,6 +352,9 @@ def run_install(
                         request.subscription_domain,
                     )
                 )
+            if spec.direct_reality:
+                compared.append(("direct_domain", identity.direct_domain, request.direct_domain))
+            if spec.cdn_provider == "cloudfront":
                 compared.append(
                     ("cf_origin_domain", identity.cf_origin_domain, request.cf_origin_domain)
                 )
@@ -436,20 +455,36 @@ def run_install(
                     aws_cloudfront_domain=distribution.domain_name,
                 )
                 notify("已完成：CloudFront 分配与回源/订阅 DNS 记录")
-            else:
+            elif spec.cdn_provider == "cloudflare":
+                assert cf_node_domain is not None  # 入口已校验 CDN 拓扑必需
                 container.cloudflare.upsert_dns_record(
                     token,
                     zone_id,
                     record_type="A",
-                    name=request.cf_node_domain,
+                    name=cf_node_domain,
                     content=request.vps_public_ipv4,
                     proxied=True,
                     confirm_takeover=confirm_takeover,
                 )
                 progress = journal.record_cloud_resource(
-                    progress, f"cloudflare:dns:{request.cf_node_domain}"
+                    progress, f"cloudflare:dns:{cf_node_domain}"
                 )
                 notify("已完成：CDN 节点 DNS 记录")
+            else:
+                assert request.subscription_domain is not None  # 入口已校验
+                container.cloudflare.upsert_dns_record(
+                    token,
+                    zone_id,
+                    record_type="A",
+                    name=request.subscription_domain,
+                    content=request.vps_public_ipv4,
+                    proxied=False,
+                    confirm_takeover=confirm_takeover,
+                )
+                progress = journal.record_cloud_resource(
+                    progress, f"cloudflare:dns:{request.subscription_domain}"
+                )
+                notify("已完成：订阅域名 DNS 记录")
             if (
                 spec.direct_reality
                 and request.direct_domain is not None
@@ -481,15 +516,23 @@ def run_install(
                 container.certbot.issue_or_renew_dns_cf(
                     CERTBOT_LINEAGE_DIRECT, (request.direct_domain or "",), cf_token=token
                 )
+                cdn_lineage_domain = (
+                    request.cf_node_domain
+                    if spec.cdn_provider == "cloudflare"
+                    else request.subscription_domain
+                )
+                if cdn_lineage_domain is None:
+                    raise ConfigError(f"{request.protocol.value} 缺少第二张证书的域名")
                 container.certbot.issue_or_renew_dns_cf(
-                    CERTBOT_LINEAGE_CDN, (request.cf_node_domain,), cf_token=token
+                    CERTBOT_LINEAGE_CDN, (cdn_lineage_domain,), cf_token=token
                 )
             notify("已完成：TLS 证书签发")
             if spec.cf_rule_kind == "transform_rule_header":
                 if cloud.origin_header_secret is None:
                     raise ConfigError(f"{request.protocol.value} 缺少源站头密钥")
+                assert cf_node_domain is not None  # 入口已校验 CDN 拓扑必需
                 ruleset_id, rule_id = container.cloudflare.ensure_transform_rule_header(
-                    token, zone_id, request.cf_node_domain, cloud.origin_header_secret
+                    token, zone_id, cf_node_domain, cloud.origin_header_secret
                 )
                 progress = journal.record_cloud_resource(
                     progress, f"cloudflare:ruleset:{ruleset_id}"
@@ -535,15 +578,28 @@ def run_install(
                     container.templates_dir, "mihomo.yaml"
                 ),
                 "scheduled_reboot_enabled": request.scheduled_reboot_enabled,
-                "cf_node_domain": validate_fqdn(
-                    request.cf_node_domain, field_name="cf_node_domain"
-                ),
-                "cf_node_prefix": validate_local_node_name(
-                    request.cf_node_prefix, field_name="cf_node_prefix"
-                ),
                 "vless_uuid": identity.vless_uuid,
                 "vless_path": identity.vless_path,
             }
+            if spec.cdn_provider != "none":
+                if request.cf_node_domain is None or request.cf_node_prefix is None:
+                    raise ConfigError(f"{request.protocol.value} 缺少 CDN 节点字段")
+                payload.update(
+                    {
+                        "cf_node_domain": validate_fqdn(
+                            request.cf_node_domain, field_name="cf_node_domain"
+                        ),
+                        "cf_node_prefix": validate_local_node_name(
+                            request.cf_node_prefix, field_name="cf_node_prefix"
+                        ),
+                    }
+                )
+            if spec.cdn_provider in {"cloudfront", "none"}:
+                if request.subscription_domain is None:
+                    raise ConfigError(f"{request.protocol.value} 缺少订阅域名")
+                payload["subscription_domain"] = validate_fqdn(
+                    request.subscription_domain, field_name="subscription_domain"
+                )
             if request.scheduled_reboot_enabled:
                 payload["scheduled_reboot_hour"] = request.scheduled_reboot_hour
             if spec.direct_reality:
@@ -567,13 +623,10 @@ def run_install(
                     }
                 )
             if spec.cdn_provider == "cloudfront":
-                if request.subscription_domain is None or request.cf_origin_domain is None:
-                    raise ConfigError(f"{request.protocol.value} 缺少 CloudFront 域名字段")
+                if request.cf_origin_domain is None:
+                    raise ConfigError(f"{request.protocol.value} 缺少 CloudFront 回源域名")
                 payload.update(
                     {
-                        "subscription_domain": validate_fqdn(
-                            request.subscription_domain, field_name="subscription_domain"
-                        ),
                         "cf_origin_domain": validate_fqdn(
                             request.cf_origin_domain, field_name="cf_origin_domain"
                         ),

@@ -43,8 +43,13 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
             raise ConfigError(f"{state.protocol.value} 缺少直连节点名")
         direct = (build_xray_reality_uri(state), build_mihomo_xray_reality_yaml(state))
         products.append((False, node_name, *direct))
-    cdn = (build_xray_cdn_uri(state), build_mihomo_xray_cdn_yaml(state))
-    products.append((False, state.cf_node_prefix, *cdn))
+    if spec.cdn_provider != "none":
+        prefix = state.cf_node_prefix
+        if prefix is None:
+            raise ConfigError(f"{state.protocol.value} 缺少 CDN 节点名")
+        products.append(
+            (False, prefix, build_xray_cdn_uri(state), build_mihomo_xray_cdn_yaml(state))
+        )
     for node in state.subscription_config.nodes:
         if isinstance(node, VlessRealityNode):
             uri, block = (

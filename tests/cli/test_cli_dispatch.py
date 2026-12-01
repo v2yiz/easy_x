@@ -992,7 +992,7 @@ def test_edit_sub_rejects_an_invalid_document_without_touching_state(tmp_path: P
     install_io = _FakeIO(
         tty=True,
         lines=[
-            "2",
+            "3",
             "example.com",
             "direct.example.com",
             "node.example.com",

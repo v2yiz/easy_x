@@ -1,4 +1,4 @@
-"""Declarative dual-mode capability matrix: the only place topologies are enumerated."""
+"""Declarative capability matrix for all deploy modes: the only place topologies are enumerated."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -14,16 +14,17 @@ from easy_x.domain.errors import ValidationError
 
 
 class ProtocolId(str, Enum):
-    """Stable identifiers for the two supported deployment topologies."""
+    """Stable identifiers for the supported deployment topologies."""
 
+    REALITY = "reality"
     REALITY_CLOUDFRONT = "reality-cloudfront"
     REALITY_CLOUDFLARE = "reality-cloudflare"
 
 
 ProxyCore = Literal["xray"]
-CdnProvider = Literal["cloudflare", "cloudfront"]
-CdnTransport = Literal["ws", "xhttp"]
-EdgeGuard = Literal["origin_secret"]
+CdnProvider = Literal["cloudflare", "cloudfront", "none"]
+CdnTransport = Literal["ws", "xhttp", "none"]
+EdgeGuard = Literal["origin_secret", "none"]
 CfRuleKind = Literal["none", "transform_rule_header"]
 CertTopology = Literal["single_le", "split_le"]
 
@@ -46,9 +47,22 @@ class TopologySpec:
 
 
 TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
+    ProtocolId.REALITY: TopologySpec(
+        protocol=ProtocolId.REALITY,
+        mode_number=1,
+        proxy_core="xray",
+        cdn_provider="none",
+        direct_reality=True,
+        cdn_transport="none",
+        edge_guard="none",
+        cf_rule_kind="none",
+        cert_topology="split_le",
+        traffic_guard=False,
+        probe_log=True,
+    ),
     ProtocolId.REALITY_CLOUDFRONT: TopologySpec(
         protocol=ProtocolId.REALITY_CLOUDFRONT,
-        mode_number=1,
+        mode_number=2,
         proxy_core="xray",
         cdn_provider="cloudfront",
         direct_reality=True,
@@ -61,7 +75,7 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
     ),
     ProtocolId.REALITY_CLOUDFLARE: TopologySpec(
         protocol=ProtocolId.REALITY_CLOUDFLARE,
-        mode_number=2,
+        mode_number=3,
         proxy_core="xray",
         cdn_provider="cloudflare",
         direct_reality=True,
@@ -87,12 +101,12 @@ _COMMON_STATE_FIELDS: frozenset[str] = frozenset(
         "subscription_config",
         "mihomo_template_snapshot",
         "scheduled_reboot_enabled",
-        "cf_node_domain",
-        "cf_node_prefix",
         "vless_uuid",
         "vless_path",
     }
 )
+
+_CDN_FIELDS: frozenset[str] = frozenset({"cf_node_domain", "cf_node_prefix"})
 
 _DIRECT_REALITY_FIELDS: frozenset[str] = frozenset(
     {
@@ -106,7 +120,6 @@ _DIRECT_REALITY_FIELDS: frozenset[str] = frozenset(
 
 _CLOUDFRONT_FIELDS: frozenset[str] = frozenset(
     {
-        "subscription_domain",
         "cf_origin_domain",
         "aws_cloudfront_distribution_id",
         "aws_cloudfront_domain",
@@ -135,6 +148,10 @@ def required_state_fields(protocol: ProtocolId) -> frozenset[str]:
     fields = set(_COMMON_STATE_FIELDS)
     if spec.direct_reality:
         fields |= _DIRECT_REALITY_FIELDS
+    if spec.cdn_provider != "none":
+        fields |= _CDN_FIELDS
+    if spec.cdn_provider in {"cloudfront", "none"}:
+        fields.add("subscription_domain")
     if spec.cdn_provider == "cloudfront":
         fields |= _CLOUDFRONT_FIELDS
     if spec.edge_guard == "origin_secret":
@@ -147,7 +164,9 @@ def required_state_fields(protocol: ProtocolId) -> frozenset[str]:
 def required_listen_ports(protocol: ProtocolId) -> tuple[int, ...]:
     """Local ports that must be free before installing this topology."""
     spec = TOPOLOGIES[protocol]
-    ports = {PORT_PUBLIC_HTTPS, PORT_LOCAL_CDN_BACKEND}
+    ports = {PORT_PUBLIC_HTTPS}
+    if spec.cdn_provider != "none":
+        ports.add(PORT_LOCAL_CDN_BACKEND)
     if spec.direct_reality:
         ports.add(PORT_LOCAL_REALITY_CAMOUFLAGE)
     return tuple(sorted(ports))

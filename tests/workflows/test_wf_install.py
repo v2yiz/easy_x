@@ -94,11 +94,48 @@ def test_install_every_topology_end_to_end(tmp_path: Path, protocol: ProtocolId)
     written = b"".join(path.read_bytes() for path in host.root.rglob("*") if path.is_file())
     assert _AWS_SECRET.encode() not in written
 
-    assert get_topology(protocol).edge_guard == "origin_secret"
+    if get_topology(protocol).edge_guard == "origin_secret":
+        probes = host.http.sub_probe_headers()
+        assert probes
+        for headers in probes:
+            assert headers is not None and ORIGIN_KEY_HEADER in headers
+
+
+def test_install_pure_reality_writes_only_its_own_surfaces(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "pure-reality")
+    result = _install(host, ProtocolId.REALITY)
+
+    state = result.state
+    assert state.cf_node_domain is None
+    assert state.cf_node_prefix is None
+    assert state.origin_header_secret is None
+    assert state.cf_origin_domain is None
+    assert state.aws_cloudfront_distribution_id is None
+    assert state.cdn_traffic_protection_gb is None
+    assert state.cloudflare_transform_ruleset_id is None
+    assert state.subscription_domain == "sub.example.com"
+    assert state.subscription_config.cdn_edge_address is None
+
+    assert host.cloudflare.calls.count("settings") == 0
+    assert not any(call.startswith("transform_rule") for call in host.cloudflare.calls)
+    assert not any(call.startswith("distribution") for call in host.cloudflare.calls)
+    assert host.certbot.lineages["easy_x"].domains == ("direct.example.com",)
+    assert host.certbot.lineages["easy_x-cdn"].domains == ("sub.example.com",)
+
+    proxy_config = json.loads(
+        host.container.proxy_config_path(state).read_text(encoding="utf-8")
+    )
+    assert [inbound["tag"] for inbound in proxy_config["inbounds"]] == ["vless-reality-in"]
+
+    caddyfile = host.paths.caddy_config.read_text(encoding="utf-8")
+    assert "https://direct.example.com:9443" in caddyfile
+    assert "https://sub.example.com:9443" in caddyfile
+    assert "X-Easy-X-Origin-Key" not in caddyfile
+    assert "reverse_proxy" not in caddyfile
+    assert caddyfile.count("bind 127.0.0.1") == 2
     probes = host.http.sub_probe_headers()
     assert probes
-    for headers in probes:
-        assert headers is not None and ORIGIN_KEY_HEADER in headers
+    assert all(headers is None for headers in probes)
 
 
 def test_install_derives_edge_rules_per_topology(tmp_path: Path) -> None:

@@ -34,6 +34,7 @@ _SECRET_PLAINTEXTS = (
 )
 
 _PROTOCOLS = [
+    "reality",
     "reality-cloudfront",
     "reality-cloudflare",
 ]
@@ -126,11 +127,15 @@ def _base_payload() -> dict[str, object]:
         "vless_uuid": _UUID_REALITY,
         "vless_path": "/edge",
     }
-
 def _topology_payload(protocol: str) -> dict[str, object]:
     payload = _base_payload()
     payload["protocol"] = protocol
-    if protocol == "reality-cloudfront":
+    if protocol == "reality":
+        payload.pop("cf_node_domain")
+        payload.pop("cf_node_prefix")
+        payload.update(_reality_fields())
+        payload["subscription_domain"] = "sub.example.com"
+    elif protocol == "reality-cloudfront":
         payload.update(_cloudfront_fields())
         payload.update(_reality_fields())
         payload["origin_header_secret"] = _ORIGIN_SECRET

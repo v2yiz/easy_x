@@ -46,11 +46,16 @@ def run_uninstall(
         token = cf_token if cf_token is not None else store.load_cf_token()
         deleted: list[str] = []
         errors: list[str] = []
-        names = (
-            (state.cf_origin_domain, state.subscription_domain, state.direct_domain)
-            if spec.cdn_provider == "cloudfront"
-            else (state.cf_node_domain, state.direct_domain)
-        )
+        if spec.cdn_provider == "cloudfront":
+            names: tuple[str | None, ...] = (
+                state.cf_origin_domain,
+                state.subscription_domain,
+                state.direct_domain,
+            )
+        elif spec.cdn_provider == "cloudflare":
+            names = (state.cf_node_domain, state.direct_domain)
+        else:
+            names = (state.subscription_domain, state.direct_domain)
         scope: list[str] = []
         for domain in names:
             if domain is not None and domain not in scope:

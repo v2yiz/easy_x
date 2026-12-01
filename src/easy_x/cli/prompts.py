@@ -438,6 +438,7 @@ AWS_KEY_ID_ENV = "EASY_X_AWS_ACCESS_KEY_ID"
 AWS_SECRET_ENV = "EASY_X_AWS_SECRET_ACCESS_KEY"
 
 _MODE_DESCRIPTIONS: Mapping[ProtocolId, str] = {
+    ProtocolId.REALITY: "VLESS Reality 直连（单 443，无 CDN、无 AWS），仅需 Cloudflare Token",
     ProtocolId.REALITY_CLOUDFRONT: (
         "VLESS Reality 直连 + CloudFront (WebSocket)，需 Cloudflare Token + AWS 密钥"
     ),
@@ -456,8 +457,14 @@ _PROMPTED_FIELDS: tuple[tuple[str, str, str, str | None], ...] = (
         "cloudfront",
         None,
     ),
+    (
+        "subscription_domain",
+        "订阅域名（一级子域名，如 sub.example.com）",
+        "pure",
+        None,
+    ),
     ("direct_node_name", "直连节点名称（客户端显示名，如 reality）", "reality", "reality"),
-    ("cf_node_prefix", "CDN 节点名称（客户端显示名，如 cdn）", "always", "cdn"),
+    ("cf_node_prefix", "CDN 节点名称（客户端显示名，如 cdn）", "cdn", "cdn"),
     (
         "sub_download_name",
         "订阅名称（客户端显示的订阅名，不带后缀，仅字母/数字/._-，如 EASY-X）",
@@ -485,7 +492,7 @@ class InstallAnswers:
 
     protocol: ProtocolId
     fields: Mapping[str, str]
-    cdn_edge_address: str
+    cdn_edge_address: str | None
     cf_token: SecretStr
     allowed_tokens: Mapping[str, SecretStr]
     aws_access_key_id: str | None
@@ -563,11 +570,11 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         )
     modes = {str(spec.mode_number): spec.protocol for spec in TOPOLOGIES.values()}
     while True:
-        answer = io.read_line("部署模式（1-2，默认 1）: ").strip() or "1"
+        answer = io.read_line("部署模式（1-3，默认 1）: ").strip() or "1"
         if answer in modes:
             protocol = modes[answer]
             break
-        io.write("输入无效：请输入 1 或 2\n")
+        io.write("输入无效：请输入 1、2 或 3\n")
     spec = get_topology(protocol)
     detected_ipv4: str | None = None
     if http is not None:
@@ -611,6 +618,8 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
     for name, label, kind, tty_default in _PROMPTED_FIELDS:
         applicable = (
             kind == "always"
+            or (kind == "cdn" and spec.cdn_provider != "none")
+            or (kind == "pure" and spec.cdn_provider == "none")
             or (kind == "cloudflare" and spec.cdn_provider == "cloudflare")
             or (kind == "reality" and spec.direct_reality)
             or (kind == "cloudfront" and spec.cdn_provider == "cloudfront")
@@ -671,16 +680,19 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
             io.write(f"输入无效：{exc}\n")
             buffered = _read_token_answer(io)
     # CDN 优选地址：默认是现生成的 10 位前缀，回车采用；按拓扑拼固定泛域名后缀。
-    default_prefix = secrets.choice(string.ascii_lowercase) + "".join(
-        secrets.choice(_CDN_EDGE_TAIL_ALPHABET) for _ in range(9)
-    )
-    while True:
-        answer = io.read_line(f"CDN 优选前缀 [{default_prefix}]（回车采用）: ").strip()
-        prefix = answer or default_prefix
-        if _CDN_EDGE_PREFIX_RE.fullmatch(prefix) is not None:
-            cdn_edge_address = f"{prefix}.{_CDN_EDGE_SUFFIXES[spec.cdn_provider]}"
-            break
-        io.write("CDN 优选前缀无效：只能输入 10 位前缀（首位小写字母，其后小写字母或数字）\n")
+    # 无 CDN 的拓扑没有边地址，直接跳过提问。
+    cdn_edge_address: str | None = None
+    if spec.cdn_provider != "none":
+        default_prefix = secrets.choice(string.ascii_lowercase) + "".join(
+            secrets.choice(_CDN_EDGE_TAIL_ALPHABET) for _ in range(9)
+        )
+        while True:
+            answer = io.read_line(f"CDN 优选前缀 [{default_prefix}]（回车采用）: ").strip()
+            prefix = answer or default_prefix
+            if _CDN_EDGE_PREFIX_RE.fullmatch(prefix) is not None:
+                cdn_edge_address = f"{prefix}.{_CDN_EDGE_SUFFIXES[spec.cdn_provider]}"
+                break
+            io.write("CDN 优选前缀无效：只能输入 10 位前缀（首位小写字母，其后小写字母或数字）\n")
     fields["ipv4"] = prompt_text(
         io,
         "VPS 公网 IPv4",
@@ -707,7 +719,7 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         aws_secret = prompt_secret(io, "AWS Secret Access Key（输入不回显）")
         if aws_secret is None:
             raise UserInputError("安装需要 AWS Secret Access Key")
-        # 模式 1 只有一个订阅域名与一个回源域名：节点名与回源 SNI 都复用它们。
+        # 模式 2 只有一个订阅域名与一个回源域名：节点名与回源 SNI 都复用它们。
         fields["cf_node_domain"] = fields["subscription_domain"]
         fields["cf_origin_domain"] = fields["direct_domain"]
     return InstallAnswers(

@@ -1,13 +1,14 @@
 # 前置准备手册
 
-本手册介绍使用 `easy_x` 部署各个模式前，需要在域名注册商、Cloudflare 和 AWS 准备的资源与凭据：**域名注册与 Cloudflare 托管**、**Cloudflare API Token**（全模式）与 **AWS 访问密钥**（仅模式 1）。
+本手册介绍使用 `easy_x` 部署各个模式前，需要在域名注册商、Cloudflare 和 AWS 准备的资源与凭据：**域名注册与 Cloudflare 托管**、**Cloudflare API Token**（全模式）与 **AWS 访问密钥**（仅模式 2）。
 
 ## 凭据需求一览
 
 | 部署模式 | Cloudflare API Token 权限要求 | AWS 访问密钥（IAM） |
 | :--- | :--- | :---: |
-| **模式 1 Reality + CloudFront** | Zone Read + DNS Edit | **需要** |
-| **模式 2 Reality + CloudFlare** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | 不需要 |
+| **模式 1 纯 Reality** | Zone Read + DNS Edit | 不需要 |
+| **模式 2 Reality + CloudFront** | Zone Read + DNS Edit | **需要** |
+| **模式 3 Reality + CloudFlare** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | 不需要 |
 
 > [!NOTE]
 > **订阅访问密码（Owner Token）无需提前准备**：`easy_x install` 会提示输入；直接回车自动生成单个 Token。需要多用户时粘贴 `{"user1": "token1", "user2": "token2"}`（单行或多行均可；用户名 1-64 位字母/数字/`._-`，Token 8-128 位字母/数字/`._~-`）。该提示明文回显（便于粘贴与核对）；安装后增删改 Token 用 `easy_x edit-sub`（见[运维手册 §5](operations-guide.md)）。
@@ -59,6 +60,7 @@
 ### 1.4 本项目对域名的规划与要求
 
 - **全模式使用同一 Zone 下的一级子域名**：所有模式都使用同一个 Zone 下的子域名（如 `node.example.com`、`cf.example.com`），根域名（apex）本身仅用于托管 Zone，不作为节点/直连/订阅/回源域名——`easy_x install` 会直接拒绝等于 Zone 顶点的域名（卸载按后缀作用域清理记录，顶点会把整个 Zone 算进作用域）。
+- **各模式需要的子域名**：模式 1 需要两个（直连伪装域名 + 订阅域名，各一张 Let's Encrypt 证书）；模式 2 需要两个（直连域名 + 订阅域名，回源域名默认复用直连域名）；模式 3 需要两个（直连域名 + 橙云回源节点域名）。
 - **切勿提前在控制台手动添加同名子域名 DNS 记录**：`easy_x` 在创建/更新 DNS 记录时会检查记录归属注释（`easy_x-managed`），若存在非 `easy_x` 管理的同名记录则默认拒绝覆盖并报错中止；在交互终端运行 `install` / `apply-cloud` 时，会在该记录处列出内容并询问是否接管（见下一条）；没有终端时直接拒绝覆盖。
 - **旧记录冲突清理**：若域名此前留有同名 A、AAAA 或 CNAME 记录（例如旧部署工具留下的），请在安装前先在 Cloudflare 控制台手动清理；也可以在安装/收敛进行到该记录时按终端提示现场选择是否接管并覆盖（接管后注释即变为 `easy_x-managed`，后续运行不再提示）。
 
@@ -74,14 +76,15 @@
 
 | 权限分类与项目 | 适用模式 | 作用说明 |
 | :--- | :--- | :--- |
-| `Zone / Zone / Read` | 全模式 (1-2) | 读取目标 Zone 状态与 ID |
-| `DNS / Zone / Edit` | 全模式 (1-2) | 自动管理 A、CNAME 及 ACM/Certbot DNS 验证记录 |
-| `Zone Settings / Zone / Read` | 模式 2 | 校验 Zone SSL/TLS 是否为 `Full (strict)` |
-| `Transform Rules / Zone / Edit` | 模式 2 | 写入 `X-Easy-X-Origin-Key` 请求头改写规则（`http_request_late_transform`） |
+| `Zone / Zone / Read` | 全模式 (1-3) | 读取目标 Zone 状态与 ID |
+| `DNS / Zone / Edit` | 全模式 (1-3) | 自动管理 A、CNAME 及 ACM/Certbot DNS 验证记录 |
+| `Zone Settings / Zone / Read` | 模式 3 | 校验 Zone SSL/TLS 是否为 `Full (strict)` |
+| `Transform Rules / Zone / Edit` | 模式 3 | 写入 `X-Easy-X-Origin-Key` 请求头改写规则（`http_request_late_transform`） |
 
 > [!NOTE]
-> - **模式 1** 边缘证书由 AWS ACM 托管，Cloudflare 仅作权威 DNS，**只需 Zone Read 与 DNS Edit**。
-> - **模式 2** 橙云回源仍走公网 `443`：Cloudflare 边缘通过请求头改写规则注入 `X-Easy-X-Origin-Key`，Xray 将非 Reality 握手回落给本机 Caddy 校验，不另开回源端口，也不需要 `WebSockets` 开关。`easy_x` 只读校验 `Full (strict)`，不会自动修改 Zone 级设置。
+> - **模式 1** 只用 Cloudflare 作权威 DNS 与 DNS-01 签发：两条灰云 `A` 记录（直连域名、订阅域名）指向本机，**只需 Zone Read 与 DNS Edit**。
+> - **模式 2** 边缘证书由 AWS ACM 托管，Cloudflare 仅作权威 DNS，**只需 Zone Read 与 DNS Edit**。
+> - **模式 3** 橙云回源仍走公网 `443`：Cloudflare 边缘通过请求头改写规则注入 `X-Easy-X-Origin-Key`，Xray 将非 Reality 握手回落给本机 Caddy 校验，不另开回源端口，也不需要 `WebSockets` 开关。`easy_x` 只读校验 `Full (strict)`，不会自动修改 Zone 级设置。
 > - Token 在安装时通过隐藏交互输入，以 `0600` 权限安全保存于 `/etc/easy_x/cloudflare.token`。
 
 ### 2.2 控制台创建步骤
@@ -96,9 +99,9 @@
 
 ---
 
-## 3. AWS 凭证准备（仅模式 1）
+## 3. AWS 凭证准备（仅模式 2）
 
-模式 1 使用 AWS CloudFront 分发与 AWS Certificate Manager (ACM) viewer 证书。模式 2 无需 AWS 凭据。
+模式 2 使用 AWS CloudFront 分发与 AWS Certificate Manager (ACM) viewer 证书。模式 1 与模式 3 无需 AWS 凭据。
 
 ### 3.1 注册与登录 AWS 账号
 
