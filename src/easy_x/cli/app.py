@@ -54,7 +54,7 @@ from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.9.0"
+DEFAULT_VERSION = "0.9.1"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -889,6 +889,7 @@ def _cmd_purge_cloud(
         target_domains=tuple(domains),
         aws_access_key_id=env_credential(io, AWS_KEY_ID_ENV),
         aws_secret_access_key=_env_secret(io, AWS_SECRET_ENV),
+        on_step=lambda message: io.write(f"{message}\n"),
     )
     if args.json:
         _write_json(
@@ -933,6 +934,7 @@ def _cmd_uninstall(
         cf_token=_env_secret(io, CF_TOKEN_ENV),
         aws_access_key_id=aws_key_id,
         aws_secret_access_key=aws_password,
+        on_step=lambda message: io.write(f"{message}\n"),
     )
     rollback = report.local_rollback
     exit_code = 6 if report.cloud_errors else (8 if rollback.non_critical_errors else 0)

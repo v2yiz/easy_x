@@ -512,6 +512,7 @@ class _CloudFront:
     def __init__(self, calls: _Calls) -> None:
         self._calls = calls
         self.acm_certificates: tuple[AcmCertificateSummary, ...] = ()
+        self.distributions: dict[str, CloudFrontDistribution] = {}
         self.credentials: list[tuple[str, str]] = []
         self.acm_arn = "arn:aws:acm:us-east-1:1:certificate/cert-1"
 
@@ -544,7 +545,7 @@ class _CloudFront:
     ) -> tuple[CloudFrontDistribution, ...]:
         self._calls.add("cloudfront.list")
         self.credentials.append((access_key_id, secret_access_key.reveal()))
-        return ()
+        return tuple(self.distributions.values())
 
     def list_acm_certificates(
         self, access_key_id: str, secret_access_key: SecretStr

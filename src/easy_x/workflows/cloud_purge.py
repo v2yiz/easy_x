@@ -1,6 +1,6 @@
 """Stateless cloud purge for deployments that no longer have a local state file."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from easy_x.domain.constants import CF_MANAGED_COMMENT, CF_MANAGED_TAG_VALUE
@@ -30,8 +30,14 @@ def run_purge_cloud(
     target_domains: Sequence[str] = (),
     aws_access_key_id: str | None = None,
     aws_secret_access_key: SecretStr | None = None,
+    on_step: Callable[[str], None] | None = None,
 ) -> PurgeReport:
-    """Delete easy_x owned DNS records and matching CloudFront resources without local state."""
+    """Delete easy_x owned DNS records and matching CloudFront resources without local state.
+
+    ``on_step`` gets one line before and one after every step: deleting a CloudFront
+    distribution polls for minutes, and a silent terminal looks like a hang.
+    """
+    notify = (lambda _message: None) if on_step is None else on_step
     if all_zones == (zone_name is not None):
         raise ValidationError("必须且只能指定 zone_name 或 all_zones 之一")
     if all_zones and target_domains:
@@ -63,7 +69,9 @@ def run_purge_cloud(
                 f"请先删除 {container.paths.install_progress_file} 再重试"
             )
         if validated_zone is None:
+            notify("开始：列出 Token 可见的所有 Zone")
             zones = container.cloudflare.list_active_zones(cf_token)
+            notify(f"已完成：Zone 列举（{len(zones)} 个）")
         else:
             zones = (
                 (
@@ -74,6 +82,7 @@ def run_purge_cloud(
         for zone_id, zone_name in zones:
             zone = validate_fqdn(zone_name, field_name="zone")
             scope = (zone,) if validated_zone is None else (validated_targets or (zone,))
+            notify(f"开始：清理 Zone {zone} 的 DNS 记录与 Transform Rule")
             delete_scoped_dns_records(
                 container,
                 cf_token,
@@ -95,8 +104,10 @@ def run_purge_cloud(
                     if denied
                     else f"cloudflare:ruleset 清理失败（{zone}）：{exc}"
                 )
+            notify(f"已完成：Zone {zone}")
         if aws_access_key_id is not None and aws_secret_access_key is not None:
             aws_key = aws_access_key_id.strip()
+            notify("开始：列出 CloudFront 分发")
             try:
                 distributions = container.cloudfront.list_distributions(
                     aws_key, aws_secret_access_key
@@ -104,6 +115,7 @@ def run_purge_cloud(
             except CloudApiError as exc:
                 errors.append(f"aws:cloudfront 列举失败：{exc}")
                 distributions = ()
+            notify(f"已完成：CloudFront 分发列举（{len(distributions)} 个）")
             deleted_ids: set[str] = set()
             orphan_arns: list[str] = []
             for distribution in distributions:
@@ -116,6 +128,10 @@ def run_purge_cloud(
                 )
                 if not managed:
                     continue
+                notify(
+                    f"开始：禁用并删除 CloudFront 分发 {distribution.distribution_id}"
+                    "（AWS 侧通常要 5-15 分钟）"
+                )
                 try:
                     container.cloudfront.delete_distribution(
                         aws_key, aws_secret_access_key, distribution.distribution_id
@@ -127,6 +143,7 @@ def run_purge_cloud(
                     continue
                 deleted_ids.add(distribution.distribution_id)
                 deleted.append(f"aws:cloudfront:{distribution.distribution_id}")
+                notify(f"已完成：CloudFront 分发 {distribution.distribution_id} 删除")
                 if distribution.acm_certificate_arn not in orphan_arns:
                     orphan_arns.append(distribution.acm_certificate_arn)
             in_use = {
@@ -135,6 +152,7 @@ def run_purge_cloud(
                 if distribution.distribution_id not in deleted_ids
                 and distribution.acm_certificate_arn
             }
+            notify("开始：列出 ACM 证书")
             try:
                 certificates = container.cloudfront.list_acm_certificates(
                     aws_key, aws_secret_access_key
@@ -142,6 +160,7 @@ def run_purge_cloud(
             except CloudApiError as exc:
                 errors.append(f"aws:acm 列举失败：{exc}")
                 certificates = ()
+            notify(f"已完成：ACM 证书列举（{len(certificates)} 个）")
             for certificate in certificates:
                 tagged = (
                     not certificate.in_use_by
@@ -156,14 +175,17 @@ def run_purge_cloud(
                 if certificate.arn not in orphan_arns and not tagged:
                     continue
                 try:
+                    notify(f"开始：删除 ACM 证书 {certificate.arn}")
                     container.cloudfront.delete_acm_certificate(
                         aws_key, aws_secret_access_key, certificate.arn
                     )
                     deleted.append(f"aws:acm:{certificate.arn}")
+                    notify("已完成：ACM 证书删除")
                 except CloudApiError as exc:
                     errors.append(f"aws:acm:{certificate.arn} 删除失败：{exc}")
         else:
             skipped.append("aws:cloudfront/acm 未清理（缺 AWS 凭据）")
+            notify("已跳过：缺少 AWS 凭据，未清理 CloudFront 与 ACM")
     return PurgeReport(
         deleted=tuple(deleted),
         skipped=tuple(dict.fromkeys(skipped)),

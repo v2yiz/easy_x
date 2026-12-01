@@ -14,7 +14,7 @@
 已由 `bootstrap.sh` 安装的主机可直接用内置命令更新（等价于在安装目录里跑一遍 `bootstrap.sh`）：
 ```bash
 sudo easy_x upgrade              # 默认跟随 main
-sudo easy_x upgrade --ref v0.9.0 # 锁到发版 tag（每个发版都有 tag）
+sudo easy_x upgrade --ref v0.9.1 # 锁到发版 tag（每个发版都有 tag）
 ```
 `upgrade` 只原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，**不改** `/etc/easy_x/state.json`、证书与云端资源；完成后按需执行 `sudo easy_x apply`（仅本机重建）或 `sudo easy_x apply-cloud`（同步云端）。当前进程仍是旧代码，后续 `easy_x` 命令才走新版本。源码目录缺失 `bootstrap.sh`（例如不是经它安装）时会直接报错退出，请改用下面的 curl 入口。
 
@@ -195,6 +195,7 @@ sudo easy_x uninstall
 - `/var/www/easy_x/camouflage` 中用户自行放置的非受管文件会被保留。
 - **本机回滚不中断**：逆序逐条执行，某一步失败只记一条「回滚失败（步骤名）」并继续后面的步骤；云资源删除具有幂等语义（已不存在的分发/证书/规则视为已删）。
 - **云端各步互不牵连**：DNS 记录、Transform Rule、CloudFront 分发、ACM 证书各自尝试、各自记错，前一步失败不会跳过后面几步——分发删除失败也照样尝试删除证书（真正仍被占用时 AWS 会以 `ResourceInUseException` 拒绝，同样记为可重试错误），避免把残留留到下一轮才发现。
+- **逐项进度输出**：卸载是“先云后本机”的一条串行链，每一步都会先向 stderr 打一行 `开始：…`、完成后打 `已完成：…`（跳过时打 `已跳过：…`，例如缺 Cloudflare Token / 缺 AWS 凭据），`--json` 的 stdout 依旧只有结果。删除 CloudFront 分发要先把 `Enabled=false` 推上去、等状态变 `Deployed` 再删，AWS 侧通常要 5–15 分钟；这段等待前会先打印提示，不会再“输完密钥就卡住不动”。
 - **失败处置**：只要有回滚步骤失败就以退出码 `8` 结束，并按步骤名列出未清理项（`443` 规则、mangle、probe-log、Xray/Caddy 单元、伪装站、证书 lineage、定时器一视同仁，都已尝试过）；重跑 `sudo easy_x uninstall` 对已清理的单元/链/规则是幂等的，不会因重复执行报假错。
 - 只有云端清理与本机回滚都无报错时才移除 `state.json` / `cloudflare.token`；任一步失败都会保留状态与错误清单，修复凭据、网络或本机问题后重跑 `sudo easy_x uninstall` 即可（若节点已销毁或确需放弃状态文件使用无状态 `purge-cloud`，须先备份并移除 `/etc/easy_x/state.json`）。
 
@@ -208,6 +209,7 @@ sudo easy_x purge-cloud --zone example.com --domain node.example.com --yes
 sudo easy_x purge-cloud --all --yes
 ```
 - **清理范围与确认时机**：没给 `--zone` 也没给 `--all` 时，交互终端里先选 `1` 指定 Zone（随后问 Zone 根域名，输入会先按域名格式校验；未同时给 `--domain` 时再问可选的目标域名，留空即清理整个 Zone）或 `2` Token 可见的所有 Zone；`--all` 与 `--zone`/`--domain` 不能同时给。**确认提示在范围确定之后才出现**，`--all` 的文案会明示“不按域名收敛”。
+- **逐项进度输出**：与 `uninstall` 一致，每步先打 `开始：…`、成功后打 `已完成：…`、跳过时打 `已跳过：…`（如缺 AWS 凭据），`--json` 的 stdout 仍只有结果。删除 CloudFront 分发同样要禁用 + 等部署，提示语里写明「AWS 侧通常要 5-15 分钟」。
 - **Cloudflare**：删除作用域内注释以 `easy_x` 开头的 DNS 记录（归属判定就是注释前缀 + 作用域名匹配）；同时删除归属 `easy_x`（`ref` 前缀 + 表达式 host 落在作用域）的 Transform Rule。模式 1 的最小令牌没有 Transform Rules 读权限，该步会记为「已跳过」并注明原因，不计为错误也不影响退出码。
 - **CloudFront / ACM**：当传入 AWS 凭据时，清理 `Comment` 精确等于 `easy_x-managed`、别名匹配目标作用域（`--all` 时不限域名，因此同一 AWS 账号下、当前 Token 看不见的 Zone 里的 easy_x 分发/证书也会被清）的 CloudFront 分发，以及带 `easy_x-managed=true` 标签（或随刚删除的分发一起释放）且不再被占用的 ACM 证书，包括 `FAILED` / `VALIDATION_TIMED_OUT` 等终态残留；**未传 AWS 凭据时不会清理这两类资源，报告会把它们列为未清理项**。用户自备的同域名证书不带标签，既不会被复用也不会被删除。
 - **续装锚点保护**：存在 `install-progress.json` 时拒绝执行（保护仍可续装的安装）；如确认放弃续装，按报错提示先删除 `/var/lib/easy_x/install-progress.json` 再重试。

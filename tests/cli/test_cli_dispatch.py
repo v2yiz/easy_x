@@ -9,6 +9,7 @@ import pytest
 
 from easy_x.cli.app import main
 from easy_x.domain.constants import (
+    CF_MANAGED_COMMENT,
     INSTALL_PROGRESS_SCHEMA_VERSION,
     PORT_LOCAL_CDN_BACKEND,
 )
@@ -20,6 +21,7 @@ from easy_x.domain.models import (
 from easy_x.domain.topology import ProtocolId
 from easy_x.ports.cloud import (
     AcmCertificateSummary,
+    CloudFrontDistribution,
     DnsRecord,
 )
 from tests.cli.support import (
@@ -465,6 +467,76 @@ def test_apply_blocked_refuses_mode_two_without_side_effects(tmp_path: Path) -> 
     )
 
 
+def test_purge_cloud_prints_each_cloud_step_as_it_starts_and_finishes(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    host.cloudfront.distributions["EOWNED"] = CloudFrontDistribution(
+        distribution_id="EOWNED",
+        domain_name="downed.cloudfront.net",
+        status="Deployed",
+        enabled=True,
+        aliases=("sub.example.com",),
+        origin_domain="origin.example.com",
+        acm_certificate_arn="arn:aws:acm:us-east-1:1:certificate/shared",
+        comment=CF_MANAGED_COMMENT,
+    )
+    io = _FakeIO(
+        tty=False,
+        env={
+            "EASY_X_CF_TOKEN": _CF_TOKEN,
+            "EASY_X_AWS_ACCESS_KEY_ID": _AWS_KEY,
+            "EASY_X_AWS_SECRET_ACCESS_KEY": _AWS_SECRET,
+        },
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["purge-cloud", "--zone", "example.com", "--yes", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    steps = [
+        message for message in io.written if message.startswith(("开始：", "已完成："))
+    ]
+    zone_start = steps.index("开始：清理 Zone example.com 的 DNS 记录与 Transform Rule\n")
+    assert steps[zone_start + 1] == "已完成：Zone example.com\n"
+    # 删除分发要禁用 + 等部署，必须先说明等待时间再阻塞。
+    wait_index = next(
+        index
+        for index, message in enumerate(steps)
+        if message.startswith("开始：禁用并删除 CloudFront 分发 EOWNED")
+    )
+    assert "5-15 分钟" in steps[wait_index]
+    assert steps[wait_index + 1] == "已完成：CloudFront 分发 EOWNED 删除\n"
+    assert "已完成：CloudFront 分发列举（1 个）\n" in steps
+
+
+def test_purge_cloud_reports_that_aws_resources_were_skipped(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(tty=False, env={"EASY_X_CF_TOKEN": _CF_TOKEN})
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["purge-cloud", "--zone", "example.com", "--yes", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert "已跳过：缺少 AWS 凭据，未清理 CloudFront 与 ACM\n" in io.written
+
+
 def test_purge_cloud_passes_aws_credentials_to_both_listings(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     orphan_arn = "arn:aws:acm:us-east-1:1:certificate/orphan"
@@ -655,6 +727,62 @@ def test_uninstall_cleans_cloud_then_local_state(tmp_path: Path) -> None:
     assert "cloudflare:ruleset:rs-1" in payload["cloud_deleted"]
     assert payload["reverted_steps"]
     assert not host.paths.state_file.exists()
+
+
+def test_uninstall_prints_each_cloud_step_as_it_starts_and_finishes(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    io = _FakeIO(
+        tty=False,
+        env={
+            "EASY_X_CF_TOKEN": _CF_TOKEN,
+            "EASY_X_AWS_ACCESS_KEY_ID": _AWS_KEY,
+            "EASY_X_AWS_SECRET_ACCESS_KEY": _AWS_SECRET,
+        },
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["uninstall", "--yes", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    steps = [
+        message
+        for message in io.written
+        if message.startswith(("开始：", "已完成：", "已跳过："))
+    ]
+    dns_start = next(
+        index
+        for index, message in enumerate(steps)
+        if message.startswith("开始：清理 Cloudflare DNS 记录")
+    )
+    assert steps[dns_start + 1] == "已完成：Cloudflare DNS 清理\n"
+    # 删除 CloudFront 要禁用 + 等部署，必须先把等待说明打出来再阻塞。
+    wait_index = next(
+        index
+        for index, message in enumerate(steps)
+        if message.startswith("开始：禁用并删除 CloudFront 分发 dist-1")
+    )
+    assert "5-15 分钟" in steps[wait_index]
+    assert steps[wait_index + 1].startswith("已完成：CloudFront 分发 dist-1 删除")
+    acm_index = next(
+        index
+        for index, message in enumerate(steps)
+        if message.startswith("开始：删除 ACM 证书")
+    )
+    assert "arn:aws:acm:us-east-1:1:certificate/cert-1" in steps[acm_index]
+    assert steps[acm_index + 1] == "已完成：ACM 证书删除\n"
+    assert steps[acm_index + 2] == "开始：回滚本机配置、单元与证书\n"
+    assert steps[-1].startswith("已完成：本机回滚（")
 
 
 def test_apply_rejects_blocked_and_unblock_together_before_root_check(
