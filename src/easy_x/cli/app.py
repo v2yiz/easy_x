@@ -54,7 +54,7 @@ from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.9.1"
+DEFAULT_VERSION = "0.9.2"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -416,7 +416,7 @@ def _cmd_install(
     # 不让操作者填完域名与密钥才被问到一个主机级选项。
     tcp_acceleration = None if marker is not None else prompt_tcp_acceleration(io)
     answers = collect_install_answers(io, http=container.http)
-    # 定时重启策略在凭据收齐后问（与 easy_all 的收尾顺序一致）：命令行已给小时就不再问。
+    # 定时重启策略在凭据全部收齐后问：命令行已给小时就不再问。
     reboot_hour = (
         args.reboot_hour if args.reboot_hour is not None else prompt_scheduled_reboot(io)
     )

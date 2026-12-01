@@ -33,7 +33,7 @@ from easy_x.domain.validators import (
 from easy_x.ports.system import HttpClient
 
 # 导入即启用行编辑：没有 readline 时 input() 走 stdio 整行读，方向键、Ctrl-U
-# 与粘贴标记会作为字面转义文本混进输入值（easy_all 的 read -e 同理）。
+# 与粘贴标记会作为字面转义文本混进输入值。
 with contextlib.suppress(ImportError):  # pragma: no cover - 精简镜像可能不带 readline
     import readline  # noqa: F401
 
@@ -244,7 +244,7 @@ def prompt_tcp_acceleration(io: PromptIO) -> TcpAcceleration:
 
 _REBOOT_HOUR_DEFAULT = 4
 
-# easy_all 的规则：10 位前缀（首位字母，其后字母或数字）+ 按模式拼接的泛域名后缀。
+# CDN 优选地址：10 位前缀（首位字母，其后字母或数字）+ 按模式拼接的泛域名后缀。
 _CDN_EDGE_SUFFIXES: Mapping[str, str] = {
     "cloudfront": "cloudfront.182682.xyz",
     "cloudflare": "cloudflare.182682.xyz",

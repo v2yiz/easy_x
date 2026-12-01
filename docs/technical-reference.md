@@ -111,7 +111,7 @@
 ## 4. CDN 流量计量与双层阻断（模式 1）
 
 1. **计量来源**：`adapters/mangle.py` 读取 iptables `mangle` 链上针对 `127.0.0.1:10086` 的字节计数器，仅累计下行出站字节。
-2. **状态文件**：`/var/lib/easy_x/cdn-traffic.json` 记录 `schema_version`、`period`（UTC `YYYY-MM`）、`used_bytes`、`last_uplink`、`last_downlink`、`blocked`、`enforced`。
+2. **状态文件**：`/var/lib/easy_x/cdn-traffic.json` 记录 `schema_version`、`period`（UTC `YYYY-MM`）、`used_bytes`、`last_uplink`、`last_downlink`、`blocked`、`enforced`。同日还写 `/etc/easy_x/caddy/subscription-userinfo`（0600，无结尾换行，内容未变则不重写）：`upload=0; download=<按 10^9→2^30 映射后的已用>; total=<GiB 上限>; expire=<下月 1 日 00:00 UTC 时间戳>`——`expire` 由 `period` 推出（`workflows/traffic_guard.py::period_end_epoch`），不需要任何安装问答或配置项；首次安装时 `install.py` 也会先写入同一格式的种子值。
 3. **双层阻断**：达到 `cdn_traffic_protection_gb`（默认 `985` GiB）时，同步重写并重载 Xray 配置（移除 CDN 入站）且发布 `503` 阻断态订阅。首次或后续读取计数器失败均立即 fail-closed 阻断（瞬时故障可用 `easy_x apply --unblock` 恢复）；首次采样即失败时以当前 UTC 月份 `used_bytes=0` 建立基准后照样阻断，不留计数盲区。
 4. **检查点先行**：`apply --blocked` / `--unblock` 都先写 `cdn-traffic.json`（`blocked=<目标>, enforced=false`）再改写运行态；`enforced` 是**目标完成标志**——订阅头、Xray、Caddy/订阅全部成功后才置 `enforced=true`（**两个方向都是如此**，成功解封同样落为 `false,true`）。`cdn-traffic-sync` 依据上一检查点的 `enforced=false` 决定是否重放，实际目标恒取本期已计算出的 `blocked`，因此同月 `true,false` 重放阻断、跨月 `true,false` 随新期解封、跨月/同月 `false,false` 重放解封；首次采样、无需切换的普通采样都在成功保存前规范化为 `enforced=true`，收敛完成后的下一次同步不再重载 Xray/Caddy。任意一步崩溃由下一次 `cdn-traffic-sync`、无参 `apply` 或 `edit-sub` 收敛。`status --json` 的 `traffic_usage.enforced` 与 `cdn-traffic-sync --json` 的 `enforced` 使用同一语义：`false` 表示待收敛，与 `blocked` 组合可看出方向。
 5. **模式 2 无流量保护**：`reality-cloudflare` 没有流量检查点概念，也不读取游离的 `cdn-traffic.json`（`status` 同样不读，`traffic_usage` 恒为 `null`）；`apply --blocked` 与 `apply --unblock` 均以 `ConfigError` 拒绝（CLI 退出码 4，不创建检查点、不调用云端、不改写 Xray）。

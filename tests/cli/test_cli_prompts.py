@@ -250,7 +250,7 @@ def test_prompt_grub_pc_defaults_to_skipping_and_accepts_an_explicit_disk() -> N
 def test_terminal_input_drops_escape_sequences_from_typed_lines(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """方向键与粘贴标记不能跟着答案一起进校验与状态（参见 easy_all 的同名处理）。"""
+    """方向键与粘贴标记不能跟着答案一起进校验与状态。"""
     stdin = StdioPromptIO()
     # stdout 不是终端（管道/重定向）：走整行读，终端直接把转义序列交上来。
     monkeypatch.setattr(sys, "stdin", StringIO("node\x1b[D.example.com\r\n"))

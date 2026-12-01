@@ -61,6 +61,7 @@ from easy_x.workflows.subscription_txn import (
     SubscriptionPublishResult,
     publish_subscription_transaction,
 )
+from easy_x.workflows.traffic_guard import period_end_epoch
 from easy_x.workflows.verification import verify_local_deployment, verify_public_deployment
 
 TRAFFIC_GUARD_SERVICE = "easy_x-cdn-traffic-guard.service"
@@ -647,9 +648,13 @@ def run_install(
             notify("已完成：代理服务启动")
             if spec.traffic_guard and not container.fs.exists(container.userinfo_file()):
                 limit_bytes = DEFAULT_CDN_TRAFFIC_PROTECTION_GB * (1024**3)
+                period = container.clock.now_utc().strftime("%Y-%m")
                 container.fs.write_atomic(
                     container.userinfo_file(),
-                    f"upload=0; download=0; total={limit_bytes}; expire=0\n".encode(),
+                    (
+                        f"upload=0; download=0; total={limit_bytes}; "
+                        f"expire={period_end_epoch(period)}"
+                    ).encode(),
                     mode=0o600,
                 )
             subscription = publish_subscription_transaction(

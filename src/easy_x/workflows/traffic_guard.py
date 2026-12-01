@@ -4,6 +4,7 @@ import json
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import Literal
 
 from easy_x.adapters.mangle import TrafficCounters
@@ -134,13 +135,36 @@ def apply_cdn_traffic_state(
     return enforced, published
 
 
+def period_end_epoch(period: str) -> int:
+    """Epoch of the next UTC month start, i.e. when this billing period ends.
+
+    ``period`` 只来自本机时钟或已归一到当月的检查点（``TRAFFIC_USAGE_SCHEMA_VERSION``
+    校验过的 ``YYYY-MM``），因此这里不再重复做格式防御。
+    """
+    year, month = (int(part) for part in period.split("-", 1))
+    if month == 12:
+        year, month = year + 1, 1
+    else:
+        month += 1
+    return int(datetime(year, month, 1, tzinfo=timezone.utc).timestamp())
+
+
 def write_userinfo(container: ServiceContainer, usage: TrafficUsage, limit_bytes: int) -> None:
-    """Publish the subscription-userinfo header: download-only usage, no uplink."""
-    container.fs.write_atomic(
-        container.userinfo_file(),
-        f"upload=0; download={usage.used_bytes}; total={limit_bytes}; expire=0\n".encode(),
-        mode=0o600,
+    """Publish the subscription-userinfo header: GiB-scaled usage with month-end expiry.
+
+    客户端按二进制 GiB 换算显示，所以把十进制字节按 10^9 → 2^30 等比映射，进度比例不变；
+    末尾不带换行，避免把 Caddy 的响应头撑断。
+    """
+    used = usage.used_bytes
+    display_used = used // 10**9 * 2**30 + (used % 10**9) * 2**30 // 10**9
+    payload = (
+        f"upload=0; download={display_used}; total={limit_bytes}; "
+        f"expire={period_end_epoch(usage.period)}"
     )
+    path = container.userinfo_file()
+    if container.fs.exists(path) and container.fs.read_text(path) == payload:
+        return
+    container.fs.write_atomic(path, payload.encode(), mode=0o600)
 
 
 def sync_cdn_traffic(container: ServiceContainer, state: State) -> TrafficGuardOutcome:

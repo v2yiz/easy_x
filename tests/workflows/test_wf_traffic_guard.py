@@ -69,8 +69,10 @@ def test_traffic_guard_state_machine(tmp_path: Path) -> None:
     assert blocked.usage.enforced is True
     assert blocked.limit_bytes == limit
     userinfo = host.container.userinfo_file().read_text(encoding="utf-8")
-    assert f"download={blocked.usage.used_bytes}" in userinfo
+    # 客户端按二进制 GiB 显示：十进制字节按 10^9 → 2^30 映射，进度比例不变。
+    assert f"download={1152924736}" in userinfo
     assert f"total={limit}" in userinfo
+    assert userinfo.endswith("expire=1780272000")
     assert len(_subscription_products(host)) == 4
     proxy_config = json.loads(host.container.proxy_config_path(state).read_text(encoding="utf-8"))
     assert [inbound["tag"] for inbound in proxy_config["inbounds"]] == ["vless-reality-in"]
@@ -183,7 +185,7 @@ def test_apply_local_unblock_rolls_over_a_finished_billing_period(tmp_path: Path
         host.state_store.load_state().cdn_traffic_protection_gb or 985
     ) * (1024**3)
     assert host.container.userinfo_file().read_text(encoding="utf-8") == (
-        f"upload=0; download=0; total={limit_bytes}; expire=0\n"
+        f"upload=0; download=0; total={limit_bytes}; expire=1780272000"
     )
 
 
@@ -476,3 +478,13 @@ def test_apply_local_without_flags_fails_closed_on_a_corrupt_checkpoint(
     assert usage is not None and usage.blocked
     xray = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
     assert [inbound["tag"] for inbound in xray["inbounds"]] == ["vless-reality-in"]
+
+
+def test_install_seeds_the_userinfo_header_with_a_month_end_expiry(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    # 到期日不需要安装问答：由计费周期推出「下月 1 日 UTC 零点」（假时钟是 2026-05）。
+    assert host.container.userinfo_file().read_text(encoding="utf-8") == (
+        f"upload=0; download=0; total={985 * (1024**3)}; expire=1780272000"
+    )
+
