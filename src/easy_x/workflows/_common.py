@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from easy_x.adapters._common import failure_message
-from easy_x.domain.errors import CloudApiError, ExternalCommandError, StateError
+from easy_x.domain.errors import CloudApiError, ConfigError, ExternalCommandError, StateError
 from easy_x.domain.models import SecretStr
 from easy_x.domain.validators import matches_domain_scope
 from easy_x.ports.cloud import CloudFrontDistribution, DnsRecord
@@ -32,7 +32,7 @@ def delete_scoped_dns_records(
     try:
         records = container.cloudflare.list_dns_records(token, zone_id)
     except CloudApiError as exc:
-        errors.append(f"cloudflare:dns 列举失败：{exc}")
+        errors.append(f"cloudflare:dns 列举失败（{zone_id}）：{exc}")
         return
     for record in records:
         if not matches_domain_scope(record.name, scope):
@@ -51,6 +51,30 @@ def delete_scoped_dns_records(
             deleted.append(label)
         elif skipped is not None:
             skipped.append(label)
+
+
+def _ssl_strict_message(value: str) -> str:
+    """One message for both the retry prompt and the abort, so they never diverge."""
+    return (
+        f"Cloudflare 区域 SSL 模式必须是 strict（Full (strict)），当前为 {value}："
+        "请在 Cloudflare 控制台把 SSL/TLS 加密模式改为 Full (strict)"
+    )
+
+
+def require_ssl_strict(
+    container: ServiceContainer,
+    token: SecretStr,
+    zone_id: str,
+    retry_zone_setting: Callable[[str], None] | None,
+) -> None:
+    """Require Cloudflare SSL/TLS ``Full (strict)``, with one interactive retry."""
+    settings = container.cloudflare.get_zone_settings(token, zone_id)
+    if settings.ssl_mode != "strict" and retry_zone_setting is not None:
+        # 交互终端里给一次补救机会：改完面板再回来按回车，重读一次设置。
+        retry_zone_setting(_ssl_strict_message(settings.ssl_mode))
+        settings = container.cloudflare.get_zone_settings(token, zone_id)
+    if settings.ssl_mode != "strict":
+        raise ConfigError(_ssl_strict_message(settings.ssl_mode))
 
 
 def converge_cloudfront_distribution(

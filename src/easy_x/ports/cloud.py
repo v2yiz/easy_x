@@ -75,6 +75,8 @@ class CloudflareGateway(Protocol):
 
     def get_zone_settings(self, token: SecretStr, zone_id: str) -> ZoneSettingsSnapshot: ...
 
+    def list_active_zones(self, token: SecretStr) -> tuple[tuple[str, str], ...]: ...
+
     def list_dns_records(
         self,
         token: SecretStr,

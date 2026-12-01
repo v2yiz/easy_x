@@ -26,7 +26,7 @@ from tests.cli.support import (
 )
 
 # 模式 2：加速模式（仅未初始化主机问）→ 部署模式 → 根域名 → 直连域名 → 节点域名
-# → 两个节点名 → 订阅名 → Owner Token → IPv4；CF Token 走不回显输入。
+# → 两个节点名 → 订阅名 → Owner Token → IPv4 → 定时重启策略；CF Token 走不回显输入。
 _MODE_TWO_ANSWERS = [
     "2",
     "example.com",
@@ -36,7 +36,9 @@ _MODE_TWO_ANSWERS = [
     "edge",
     "main",
     _OWNER_TOKEN,
+    "",  # CDN 优选前缀：随机默认
     "203.0.113.10",
+    "",  # 定时重启策略：默认每天凌晨 4 点
 ]
 
 # 模式 1 把节点域名换成一个订阅域名，并在 CF Token 之后额外收 AWS 凭据。
@@ -49,6 +51,7 @@ _MODE_ONE_ANSWERS = [
     "edge",
     "main",
     _OWNER_TOKEN,
+    "",  # CDN 优选前缀：随机默认
     "203.0.113.10",
     _AWS_KEY,
 ]
@@ -180,7 +183,7 @@ def test_install_mode_one_derives_cf_domains_from_the_subscription_and_direct_do
 ) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
-    code, out, err, _ = _install(host, _MODE_ONE_ANSWERS, [_CF_TOKEN, _AWS_SECRET])
+    code, out, err, _ = _install(host, [*_MODE_ONE_ANSWERS, ""], [_CF_TOKEN, _AWS_SECRET])
     assert code == 0, err or out
     state = host.state_store.load_state()
     assert state.cf_origin_domain == "direct.example.com"

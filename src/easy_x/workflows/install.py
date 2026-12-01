@@ -48,6 +48,7 @@ from easy_x.workflows._common import (
     converge_cloudfront_distribution,
     ensure_probe_log_ready,
     read_camouflage_manifest,
+    require_ssl_strict,
 )
 from easy_x.workflows.container import (
     CADDY_UNIT,
@@ -107,6 +108,7 @@ class InstallRequest:
         answers: Mapping[str, str],
         cf_token: SecretStr,
         allowed_tokens: Mapping[str, SecretStr],
+        cdn_edge_address: str,
         aws_access_key_id: str | None,
         aws_secret_access_key: SecretStr | None,
         arch: str,
@@ -130,7 +132,9 @@ class InstallRequest:
             cf_token=cf_token,
             sub_download_name=answers["sub_download_name"],
             owner_token=owner_token,
-            subscription_config=SubscriptionConfig(allowed_tokens=allowed_tokens, nodes=()),
+            subscription_config=SubscriptionConfig(
+                allowed_tokens=allowed_tokens, nodes=(), cdn_edge_address=cdn_edge_address
+            ),
             arch=arch,
             direct_domain=answers.get("direct_domain"),
             direct_node_name=answers.get("direct_node_name"),
@@ -201,6 +205,7 @@ def run_install(
     confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
     on_step: Callable[[str], None] | None = None,
     choose_grub_pc: Callable[[], str | None] | None = None,
+    retry_zone_setting: Callable[[str], None] | None = None,
 ) -> InstallResult:
     """Install one topology, resuming an interrupted install or rolling local steps back.
 
@@ -368,11 +373,7 @@ def run_install(
             token = request.cf_token
             zone_id = container.cloudflare.verify_token_and_zone(token, request.cf_zone)
             if spec.cdn_provider == "cloudflare":
-                settings = container.cloudflare.get_zone_settings(token, zone_id)
-                if settings.ssl_mode != "strict":
-                    raise ConfigError(
-                        f"Cloudflare 区域 SSL 模式必须是 strict，当前为 {settings.ssl_mode}"
-                    )
+                require_ssl_strict(container, token, zone_id, retry_zone_setting)
             notify("已完成：Cloudflare 区域校验")
             origin_secret = (
                 SecretStr(secrets.token_urlsafe(32))

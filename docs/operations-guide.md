@@ -14,7 +14,7 @@
 已由 `bootstrap.sh` 安装的主机可直接用内置命令更新（等价于在安装目录里跑一遍 `bootstrap.sh`）：
 ```bash
 sudo easy_x upgrade              # 默认跟随 main
-sudo easy_x upgrade --ref v0.8.7 # 锁到发版 tag（每个发版都有 tag）
+sudo easy_x upgrade --ref v0.9.0 # 锁到发版 tag（每个发版都有 tag）
 ```
 `upgrade` 只原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，**不改** `/etc/easy_x/state.json`、证书与云端资源；完成后按需执行 `sudo easy_x apply`（仅本机重建）或 `sudo easy_x apply-cloud`（同步云端）。当前进程仍是旧代码，后续 `easy_x` 命令才走新版本。源码目录缺失 `bootstrap.sh`（例如不是经它安装）时会直接报错退出，请改用下面的 curl 入口。
 
@@ -65,7 +65,7 @@ sudo easy_x apply-cloud
 | `sudo easy_x show`（别名 `subscription`） | 查看订阅链接与节点 URI |
 | `sudo easy_x apply` | **纯本机重建**：刷新核心配置、重载服务并发布订阅产物（不请求云端 API） |
 | `sudo easy_x apply-cloud` | **同步云端资源**：收敛 DNS 记录、CloudFront 分发与 Cloudflare Transform Rule |
-| `sudo easy_x edit-sub --config-file <path>` | 从 JSON 文件校验并发布用户 Token、外部聚合节点与 `cdnEdgeAddress`（安装期多用户 Token 在安装问答里粘贴录入，见 §5） |
+| `sudo easy_x edit-sub [--config-file <path>]` | 校验并发布用户 Token、外部聚合节点与 `cdnEdgeAddress`；省略 `--config-file` 时在交互终端里先问「订阅名称」，再粘贴 JSON（直接回车保留当前值，粘贴完成后单独空行结束）（安装期多用户 Token 在安装问答里粘贴录入，见 §5） |
 | `sudo easy_x renew-cert` | 通过 Certbot DNS-01 续期证书并重载 Caddy |
 | `sudo easy_x hellogfw` | 分析直连 TCP 443 主动探测日志；`--log-file <path>` 与 `-h` 免 root |
 | `sudo easy_x cdn-traffic-sync` | （仅模式 1）采样 mangle 流量计数器并落实熔断状态 |
@@ -73,7 +73,7 @@ sudo easy_x apply-cloud
 | `sudo easy_x update-core` | 重新安装最新版 Xray 与锁定版 Caddy `2.11.9` 并重启 |
 | `sudo easy_x tcp-resume` | 重启进入 6.12+ 内核后完成 Skyline Speeder 安装并清理 `easy_x-skyline-setup.service` |
 | `sudo easy_x cleanup-partial` | 清理未完成安装留下的本机残留（存在 `state.json` 时拒绝执行）；会列出需另行用 `purge-cloud` 清理的云端残留，回滚失败时给出可执行出口 |
-| `sudo easy_x purge-cloud --zone <fqdn>` | 无本地状态时清理 `easy_x` 归属的 Cloudflare 与 CloudFront/ACM 资源 |
+| `sudo easy_x purge-cloud [--zone <fqdn> | --all] [--domain <fqdn>]` | 无本地状态时清理 `easy_x` 归属的 Cloudflare 与 CloudFront/ACM 资源；三者都不给时在交互终端里先选清理范围（`1` 指定 Zone / `2` Token 可见的所有 Zone） |
 | `sudo easy_x uninstall` | 清理关联云端资源并安全回滚本机服务、配置与防火墙 |
 
 ---
@@ -95,6 +95,10 @@ sudo easy_x apply-cloud
 - **时区与时间同步**：初始化会 `timedatectl set-timezone Asia/Shanghai`、`timedatectl set-ntp true` 并 `systemctl enable --now systemd-timesyncd`。Reality 有 2 分钟抗重放窗口，服务端时钟漂移会直接让直连握手静默回落到伪装站，所以这是基线的一部分（`set-ntp` 失败不中止，时区与单元启用失败会报错）。
 - **低配服务器**：内存小于标准阈值时自动按需在 `/etc/fstab` 配置 Swap，降低升级或证书操作时的内存压力。
 - **SSH 端口迁移（运维命令 `easy_x init`）**：`install` 不碰 SSH 端口，首次初始化沿用当前端口；需要迁端口时运行 `sudo easy_x init`，它会问三选一——`1` 迁到 `22222`（回车默认，减少 22 端口的扫描噪音）、`2` 保持现状（按 `sshd -T` 检测到的当前端口原样保留，不写 drop-in）、`3` 手工输入。手工输入要求 `1024-65535`，并拒绝 `1-1023` 特权端口、easy_x 自己要绑的端口（`443`/`9443`/`10086`）、常见服务端口（`3306`/`6379`/`5432`/`8080`/`8443`/`9200`/`27017` 等）以及本机已被其它服务监听的端口（sshd 自己已在听的端口除外，选它监听上等价于保持现状，但仍会写 drop-in 并把端口固定进标记；`run_init` 与 `change_ssh_port` 也会在放行前再挡一次已被占用的端口）。迁移完成后会**轮询确认新端口真的在监听**（15 × 0.2s）：`sshd` reload 后如果没绑上，会自动回滚 drop-in、再 reload 恢复旧端口并报错，不会留下"配置写了但没人监听"的状态。端口一确认生效就先写进 `host-init.json` 再做一次完整复核，所以即使后续某项不变量（例如 UFW 被关掉）报错，标记与 `/etc/ssh/sshd_config.d/99-easy_x-port.conf` 仍然一致，下一次 `install`/`apply` 不会被端口不一致挡住；中断留下的"drop-in 已换、标记没换"也可以用 `sudo easy_x init` 选"保持现状"按实际监听端口修好。已初始化主机上 `init` 平时只做端口迁移，加 `--force` 则按当前版本常量重放整条基线（apt/时区/sysctl 文件/UFW 默认策略/Fail2ban jail），加速模式沿用标记、端口“保持现状”时按标记端口重放；基线校验不通过时 `install`/`apply` 会拒绝并提示用它修复，但它也会把手改过的 sysctl 值改回常量。`install` 与 `init` 都没有非交互模式：没有终端就直接拒绝运行。迁移成功后按提示**保持当前会话、另开一个终端** `ssh -p <新端口> <用户>@<IP>` 验证，确认可达再关旧会话——改端口不需要再执行 `apply`（UFW 与 Fail2ban 已同步）。
+- **中断残留的处理**：`install` 发现 `/var/lib/easy_x/install-progress.json` 时，在收集任何部署信息之前先问三选一——`1` 继续上次安装（回车默认，保留已完成的步骤、证书与云端资源，域名必须与上次一致）、`2` 清理本机残留后重新安装（只回滚本机步骤，云端资源保留）、`3` 取消（不改动机器）。选 `2` 但回滚本身失败时会中止，并列出失败步骤：此时受管状态（`install-progress.json` / `install-identity.json`）已被移除，`cleanup-partial` 不再适用，按列出的步骤手工处理后重跑 `sudo easy_x install`（按全新安装收敛）。非交互入口仍只有 `cleanup-partial --yes`。
+- **CDN 优选前缀（安装问答）**：订阅字段收集阶段会给出一个现生成的 10 位前缀（首位小写字母，其后小写字母或数字）——回车采用，也可自己输入（非法则重问）；它按拓扑拼上固定后缀（模式 1 `cloudfront.182682.xyz`、模式 2 `cloudflare.182682.xyz`）写入订阅配置的 `cdnEdgeAddress`，只更换客户端连接地址，SNI 与 `Host` 仍是节点域名。想换成别的优选域名用 `sudo easy_x edit-sub` 改 `cdnEdgeAddress`。
+- **定时重启策略**：`install` 在凭据收齐后问三选一——`1` 每天凌晨 4 点重启（回车默认）、`2` 自定义 `0-23` 点、`3` 不配置；`--reboot-hour <0-23>` 可跳过这条提问直接指定。定时器只在 `install` 里创建，`init` / `apply` 不重复提问也不会改动已安装的定时器。
+- **Zone 级预检（模式 2）**：收敛 DNS 之前只读校验 Cloudflare Zone 的 SSL/TLS 为 `Full (strict)`；不为 `strict` 时先在交互终端里提示一次，改完面板按回车重试，仍不合规就以退出码 `4` 中止（工具只读，不会改动 Zone 级设置）。`apply-cloud` 同样会做这一步。
 - **收尾（重启 + 可选收旧端口）**：`install` 成功结束**一定会**提示「安装完成后需要重启一次，加速与内核改动才会生效」，与是否待激活内核无关；`init` 只在有待重启标记或旧端口待收时才提示。存在旧端口时菜单为三选一：`1` 收掉旧端口并立即重启、`2` 只收掉旧端口、`3` 稍后自己重启（默认）；没有旧端口时只有「立即重启 / 稍后自己重启」。选 `1`（及三选一时的 `2`）必须手动输入 `REBOOT` 才执行；收旧端口的做法是**用 `ufw deny <旧端口>/tcp` 把该端口上的放行规则就地改成拒绝**（UFW 对「只差动作」的规则是替换原规则而不是新增，没有可替换规则时追加一条带 `easy_x-managed` 注释的 deny），回滚用 `sudo ufw allow <旧端口>/tcp comment easy_x-managed` 换回放行；不动发行版 `sshd_config`，也不依赖旧端口的放行规则是不是 easy_x 自己建的。执行前会校验：新端口在监听、新端口有 UFW 放行（否则拒绝收旧端口）；执行后复查旧端口已无放行规则且带受管 deny、新端口没被封，异常即中止且不重启。选 `1` 时最后会打印新端口的登录命令与逃生命令（`sudo ufw allow <旧端口>/tcp comment easy_x-managed`），然后才 `systemctl reboot`。这条 deny 属于初始化产物，`uninstall` 不会删除。
 - **端口迁移顺序**：先在 UFW 放行新端口，再写 `/etc/ssh/sshd_config.d/99-easy_x-port.conf`（内容一行 `Port N`）、`sshd -t` 校验、`sshd -T` 确认端口生效，然后 `systemctl reload ssh`；失败会回滚 drop-in 并保留旧端口。切换后再按 `sshd -T` 的全部端口各放行一条 UFW 规则，写 Fail2ban jail，最后才 `ufw --force enable`。这个顺序保证切换过程中新旧端口不会同时不可达。
 - **SSH 防护**：初始化会显式执行 `ufw default deny incoming` / `allow outgoing` / `deny routed` 并 `systemctl enable ufw`（开机自启，不必等安装结束——`enable` 只建自启链接、不启动防火墙），然后才 `ufw --force enable`，只放行 `443` 与 sshd 当前监听的全部端口。Fail2ban 的 `[sshd]` jail（`/etc/fail2ban/jail.d/99-easy_x-sshd.conf`）的配置是：`banaction = ufw`、`port` 取 sshd 端口、**`backend = systemd`**（没有 rsyslog 的镜像没有 `/var/log/auth.log`，不指定就会静默失效）、`usedns = no`、`bantime = 3h`、`findtime = 3m`、`maxretry = 6`、`bantime.increment = true`（最长封到 1 周）。封禁条目落在 UFW 里，卸载不会删除；需要加白名单请自行在该 drop-in 补 `ignoreip`。443 侧没有 fail2ban，只记探测日志（`sudo easy_x hellogfw`）。
@@ -119,7 +123,7 @@ sudo easy_x apply-cloud
 | `easy_x-xray.service` | Xray Core 代理核心，配置位于 `/etc/easy_x/xray/config.json` |
 | `easy_x-caddy.service` | Caddy 订阅与回源/伪装站服务，配置位于 `/etc/easy_x/caddy/Caddyfile` |
 | `easy_x-cdn-traffic-guard.timer` | （仅模式 1）开机 15 秒后首次触发，之后每 15 秒触发 `easy_x-cdn-traffic-guard.service` 执行 `cdn-traffic-sync` |
-| `easy_x-reboot.timer` | （可选）按 `--reboot-hour` 配置的每日定时重启任务 |
+| `easy_x-reboot.timer` | （可选）每日定时重启任务：`install` 收尾问答默认每天凌晨 4 点，也可 `--reboot-hour <0-23>` 指定或选「不配置」 |
 
 - **查看日志**：`sudo journalctl -u easy_x-xray -u easy_x-caddy -u easy_x-cdn-traffic-guard -f`。
 - **重启服务**：建议通过 `sudo easy_x apply` 刷新并重载服务，确保渲染、校验与订阅发布在锁保护下原子完成。
@@ -148,12 +152,13 @@ sudo easy_x renew-cert
 ```bash
 sudo easy_x edit-sub --config-file /path/to/sub-config.json
 ```
+- **交互修改**：省略 `--config-file` 时 `edit-sub` 会先问「订阅名称」（默认沿用当前值），再显示当前订阅配置并等待粘贴新的 JSON——直接回车保留原配置，粘贴完成后单独空行结束；解析失败或不是 JSON 对象会要求重新粘贴。显示的当前配置里用户 Token 已打码（不会进终端回滚缓冲）。没有终端时必须给 `--config-file`。
 - **安装期多用户入口**：`easy_x install` 的「订阅访问密码」可输入单个 8-128 位 Token（回车自动生成），也可粘贴多用户 JSON `{"user1": "token1", "user2": "token2"}`——单行或多行均可，粘贴完整后自动识别（多行未闭合时空行结束并报错重来）。这是唯一的安装期 Token 入口；安装后增删改用户 Token 一律走 `edit-sub`。
 - **订阅访问密码的输入方式**：安装时明文回显，会留在终端回滚缓冲中；安装期没有环境变量或参数入口，介意的话装完后用 `easy_x edit-sub` 轮换 Token。
 - **交互提示的行编辑与转义序列**：提示行支持行编辑（方向键、Ctrl-U 等由 readline 处理），光标键与括号粘贴标记不会被当成答案内容（终端回传的 CSI/SS3 与残留控制字符在读取时就剔除）；stdout 被重定向（如 `sudo easy_x install | tee install.log`）时退回普通整行读取，行编辑不可用但读取结果一致。
 - **配置结构**：`allowedTokens` 为用户名到 Token 的映射，`nodes` 为外部聚合节点数组（仅支持 `vless`：`reality`/`tcp` 与 `tls`/`xhttp`；模板示例见 `src/easy_x/templates/aggregation.example.json`），CLI 会先加载 `state.json` 中的本地节点名并通过 `validate_subscription_config` 校验（阻止重名冲突；IPv4 字面量的 host 还会拦私网与保留网段，域名形式不做解析校验）。发布成功后才持久化到 `state.json`。
 - **熔断态与检查点**（仅模式 1）：`edit-sub` 会先读取 `/var/lib/easy_x/cdn-traffic.json`。检查点已完整落实（`enforced=true`）时，发布沿用其 `blocked` 目标——熔断期间编辑订阅**不会解除 CDN 阻断**，Caddy 仍返回 `503`，且不会额外重载 Xray；检查点未落实（`enforced=false`）时，会先完成订阅头、Xray、Caddy/订阅的双侧收敛并置 `enforced=true`，再保存新 `state.json`。任意一步失败都不会写入新 `state.json`，修复后重试同一份配置即可。模式 2 不读取也不服从该文件。若 `/var/lib/easy_x/cdn-traffic.json` 损坏导致读取失败，`edit-sub` 会拒绝执行，可按 §6.2 排查。
-- **CDN 优选地址配置**（全模式）：顶层添加 `"cdnEdgeAddress": "优选域名"`，发布后订阅产物即刻生效；移除该字段则恢复默认节点域名。
+- **CDN 优选地址配置**（全模式）：安装时按上面的前缀问答自动写入 `cdnEdgeAddress`；也可在订阅 JSON 顶层添加 `"cdnEdgeAddress": "优选域名"`（如 `sudo easy_x edit-sub` 交互粘贴或 `--config-file`），发布后订阅产物即刻生效；移除该字段则恢复默认节点域名。
 - **可选节点与字段缺省**：节点加 `"optional": true` 时只出现在 `&node=all` 的 `*-all` 产物中，默认产物不含该节点；未写时缺省为 `port=443`、`udp=true`、`fp=chrome`。
 - **路径与鉴权**：Caddy 仅精确匹配 `/subscribe` 与 `/sub`，其余路径一律 `404`；非法 Token 返回 `403`。
 
@@ -196,10 +201,15 @@ sudo easy_x uninstall
 ### 7.2 独立云端清理（`purge-cloud`）
 若 VPS 已销毁或状态文件丢失，可使用无状态清理命令清除指定 Zone 或域名下归属 `easy_x` 的云资源（通过 `EASY_X_CF_TOKEN` 与可选 `EASY_X_AWS_*` 传入凭据）：
 ```bash
+# 指定 Zone（可选再收窄到某个域名）
 sudo easy_x purge-cloud --zone example.com --domain node.example.com --yes
+
+# Token 可见的所有 Zone（交互选择，或直接 --all）
+sudo easy_x purge-cloud --all --yes
 ```
+- **清理范围与确认时机**：没给 `--zone` 也没给 `--all` 时，交互终端里先选 `1` 指定 Zone（随后问 Zone 根域名，输入会先按域名格式校验；未同时给 `--domain` 时再问可选的目标域名，留空即清理整个 Zone）或 `2` Token 可见的所有 Zone；`--all` 与 `--zone`/`--domain` 不能同时给。**确认提示在范围确定之后才出现**，`--all` 的文案会明示“不按域名收敛”。
 - **Cloudflare**：删除作用域内注释以 `easy_x` 开头的 DNS 记录（归属判定就是注释前缀 + 作用域名匹配）；同时删除归属 `easy_x`（`ref` 前缀 + 表达式 host 落在作用域）的 Transform Rule。模式 1 的最小令牌没有 Transform Rules 读权限，该步会记为「已跳过」并注明原因，不计为错误也不影响退出码。
-- **CloudFront / ACM**：当传入 AWS 凭据时，清理 `Comment` 精确等于 `easy_x-managed`、别名匹配目标作用域的 CloudFront 分发，以及带 `easy_x-managed=true` 标签（或随刚删除的分发一起释放）且不再被占用的 ACM 证书，包括 `FAILED` / `VALIDATION_TIMED_OUT` 等终态残留；**未传 AWS 凭据时不会清理这两类资源，报告会把它们列为未清理项**。用户自备的同域名证书不带标签，既不会被复用也不会被删除。
+- **CloudFront / ACM**：当传入 AWS 凭据时，清理 `Comment` 精确等于 `easy_x-managed`、别名匹配目标作用域（`--all` 时不限域名，因此同一 AWS 账号下、当前 Token 看不见的 Zone 里的 easy_x 分发/证书也会被清）的 CloudFront 分发，以及带 `easy_x-managed=true` 标签（或随刚删除的分发一起释放）且不再被占用的 ACM 证书，包括 `FAILED` / `VALIDATION_TIMED_OUT` 等终态残留；**未传 AWS 凭据时不会清理这两类资源，报告会把它们列为未清理项**。用户自备的同域名证书不带标签，既不会被复用也不会被删除。
 - **续装锚点保护**：存在 `install-progress.json` 时拒绝执行（保护仍可续装的安装）；如确认放弃续装，按报错提示先删除 `/var/lib/easy_x/install-progress.json` 再重试。
 
 ---

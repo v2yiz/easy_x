@@ -1,10 +1,13 @@
 """Tests split from orig_cli.py."""
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
+
+import pytest
 
 from easy_x.cli.app import main
 from easy_x.domain.constants import (
@@ -14,6 +17,7 @@ from easy_x.domain.models import (
     SecretStr,
 )
 from easy_x.domain.topology import ProtocolId
+from easy_x.ports.cloud import DnsRecord
 from easy_x.ports.system import HttpResponse
 from tests.cli.support import (
     _ALICE_TOKEN,
@@ -25,7 +29,11 @@ from tests.cli.support import (
     _Host,
     _Http,
     _init_host,
+    _mode2_state,
+    _progress,
     _run,
+    _seed_camouflage,
+    _subscription_document,
 )
 
 
@@ -43,7 +51,9 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
             "edge",
             "main",
             _OWNER_TOKEN,
+            "",  # CDN 优选前缀：随机默认
             "203.0.113.10",
+            "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
@@ -124,8 +134,10 @@ def test_install_interactive_mode_one_skips_cf_node_domain_auto_detects_ip_and_r
             "",  # accept default sub download name ("easy_x")
             "short",  # invalid owner token -> retries
             _OWNER_TOKEN,
+            "",  # CDN 优选前缀：随机默认
             "",  # accept auto-detected IPv4 ("203.0.113.10")
             _AWS_KEY,
+            "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN, _AWS_SECRET],
@@ -205,7 +217,9 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
             "cdn",
             "easy_x",
             _OWNER_TOKEN,
+            "",  # CDN 优选前缀：随机默认
             "203.0.113.10",
+            "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
@@ -271,8 +285,10 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
             "",  # default cf_node_prefix ("cdn")
             "",  # default sub_download_name ("EASY-X")
             "",  # auto-generate owner_token
+            "",  # CDN 优选前缀：随机默认
             "",  # default detected ipv4 ("203.0.113.10")
             _AWS_KEY,
+            "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN, _AWS_SECRET],
@@ -312,6 +328,12 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
     assert state.cf_node_prefix == "cdn"
     assert state.sub_download_name == "EASY-X"
     assert state.vps_public_ipv4 == "203.0.113.10"
+    # 模式 1 的优选地址默认随机生成，后缀固定走 CloudFront 泛域名。
+    assert state.subscription_config.cdn_edge_address is not None
+    assert re.fullmatch(
+        r"[a-z][a-z0-9]{9}\.cloudfront\.182682\.xyz",
+        state.subscription_config.cdn_edge_address,
+    ) is not None
     generated_token = state.owner_token.reveal()
     assert TOKEN_VALUE_RE.match(generated_token) is not None
     payload = json.loads(out.getvalue())
@@ -350,7 +372,9 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
             "",  # default cf_node_prefix ("cdn")
             "",  # default sub_download_name ("EASY-X")
             "",  # auto-generate owner token
+            "",  # CDN 优选前缀：随机默认
             "203.0.113.10",
+            "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
@@ -397,7 +421,9 @@ def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> No
             "{",
             "",  # 空行结束未闭合的粘贴 -> 报错重来
             *json.dumps({"bob": _ALICE_TOKEN, "alice": _OWNER_TOKEN}, indent=2).splitlines(),
+            "",  # CDN 优选前缀：随机默认
             "203.0.113.10",
+            "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
@@ -453,7 +479,9 @@ def test_install_interactive_reprompts_when_the_token_table_has_an_invalid_usern
             "main",
             '{"bad user": "tokentoken123"}',  # 非法用户名 -> 报错重问，不能中止安装
             '{"alice": "' + _ALICE_TOKEN + '"}',
+            "",  # CDN 优选前缀：随机默认
             "203.0.113.10",
+            "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
@@ -493,7 +521,9 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
             "",  # default sub_download_name ("EASY-X")
             '{"alice": "' + _ALICE_TOKEN + '",}',  # 尾逗号：完整但畸形，不得当成未闭合
             _OWNER_TOKEN,
+            "",  # CDN 优选前缀：随机默认
             "203.0.113.10",
+            "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],
@@ -532,7 +562,9 @@ def _fresh_install_lines(acceleration_answer: str, *extra: str) -> list[str]:
         "edge",
         "main",
         _OWNER_TOKEN,
+        "",  # CDN 优选前缀：随机默认
         "203.0.113.10",
+        "1",  # 定时重启策略：每天凌晨 4 点（默认）
         "",  # 收尾菜单：默认稍后自己重启
     ]
 
@@ -798,7 +830,9 @@ _MODE_TWO_FIELDS = [
     "edge",
     "main",
     _OWNER_TOKEN,
+    "",  # CDN 优选前缀：随机默认
     "203.0.113.10",
+    "",  # 定时重启策略：默认每天凌晨 4 点
 ]
 
 
@@ -906,3 +940,422 @@ def test_install_always_offers_the_closing_reboot(tmp_path: Path) -> None:
     assert "安装完成后需要重启一次" in text
     assert "runner:systemctl reboot" in host.calls.entries
     assert not any(entry.startswith("firewall.deny") for entry in host.calls.entries)
+
+
+def test_install_resumes_an_interrupted_install_by_default(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    host.state_store.save_progress(
+        replace(_progress(("ufw_rules",)), protocol=ProtocolId.REALITY_CLOUDFLARE)
+    )
+    io = _FakeIO(tty=True, lines=["", *_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "检测到上次未完成的 reality-cloudflare 安装" in rendered
+    assert "处理方式（1-3，默认 1）" in rendered
+    assert "已回滚" not in rendered
+    assert host.state_store.load_state().protocol is ProtocolId.REALITY_CLOUDFLARE
+    assert not host.paths.install_progress_file.exists()
+    io.assert_all_lines_consumed()
+
+
+def test_install_can_clean_the_residue_before_reinstalling(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    host.state_store.save_progress(
+        replace(_progress(("ufw_rules",)), protocol=ProtocolId.REALITY_CLOUDFLARE)
+    )
+    io = _FakeIO(tty=True, lines=["2", *_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "已回滚：ufw_rules" in rendered
+    assert "本机残留已清理，继续本次安装" in rendered
+    assert "firewall.delete:443" in host.calls.entries
+    assert host.paths.state_file.exists()
+    io.assert_all_lines_consumed()
+
+
+def test_install_residue_prompt_can_cancel_without_touching_anything(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    host.state_store.save_progress(
+        replace(_progress(("ufw_rules",)), protocol=ProtocolId.REALITY_CLOUDFLARE)
+    )
+    io = _FakeIO(tty=True, lines=["3"], secrets=[_CF_TOKEN])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 2
+    assert "已取消安装（未做任何改动）" in json.loads(out.getvalue())["error"]
+    assert not host.paths.state_file.exists()
+    assert host.paths.install_progress_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("answers", "expected_hour"),
+    [(("2", "22"), 22), (("3",), None)],
+    ids=["custom-hour", "no-timer"],
+)
+def test_install_asks_for_the_daily_reboot_schedule(
+    tmp_path: Path, answers: tuple[str, ...], expected_hour: int | None
+) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    io = _FakeIO(
+        tty=True,
+        lines=[*_MODE_TWO_FIELDS[:-1], *answers, ""],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert "重启策略（1-3，默认 1）" in "".join(io.written)
+    state = host.state_store.load_state()
+    assert state.scheduled_reboot_enabled is (expected_hour is not None)
+    assert state.scheduled_reboot_hour == expected_hour
+    if expected_hour is not None:
+        assert any(entry.endswith("easy_x-reboot.timer") for entry in host.systemd.units)
+    io.assert_all_lines_consumed()
+
+
+def test_install_rejects_an_out_of_range_reboot_hour_and_reprompts(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    io = _FakeIO(
+        tty=True,
+        lines=[*_MODE_TWO_FIELDS[:-1], "2", "24", "7", ""],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert "小时必须是 0-23 之间的整数" in "".join(io.written)
+    assert host.state_store.load_state().scheduled_reboot_hour == 7
+    io.assert_all_lines_consumed()
+
+
+def test_install_retries_the_zone_ssl_check_after_the_operator_fixes_it(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    host.cloudflare.ssl_mode_sequence = ["flexible", "strict"]
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "", ""], secrets=[_CF_TOKEN])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "SSL 模式必须是 strict" in rendered
+    assert "改好后按回车重试" in rendered
+    assert host.calls.entries.count("cloudflare.zone_settings") == 2
+    io.assert_all_lines_consumed()
+
+
+def test_install_aborts_when_the_zone_stays_off_strict(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    host.cloudflare.ssl_mode_sequence = ["flexible", "flexible"]
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 4
+    assert "SSL 模式必须是 strict" in json.loads(out.getvalue())["error"]
+    assert not host.paths.state_file.exists()
+
+
+def test_edit_sub_prompts_for_the_name_and_a_pasted_document(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    _seed_camouflage(host)
+    io = _FakeIO(tty=True, lines=["rotated", _subscription_document("extra")])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["edit-sub", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "订阅名称" in rendered
+    assert "订阅配置 JSON" in rendered
+    # 当前值只做参考：终端里不能回显任何用户 Token。
+    assert _OWNER_TOKEN not in rendered
+    assert _ALICE_TOKEN not in rendered
+    state = host.state_store.load_state()
+    assert state.sub_download_name == "rotated"
+    assert set(state.subscription_config.allowed_tokens) == {"alice"}
+    assert [node.name for node in state.subscription_config.nodes] == ["extra"]
+    assert json.loads(out.getvalue())["external_nodes"] == ["extra"]
+    io.assert_all_lines_consumed()
+
+
+def test_edit_sub_requires_a_config_file_without_a_terminal(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    code, out, _ = _run(["edit-sub", "--json"], host=host)
+    assert code == 2
+    assert "--config-file" in json.loads(out)["error"]
+
+
+def test_purge_cloud_asks_for_the_scope_then_the_zone(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.cloudflare.records = (
+        DnsRecord(
+            id="rec-1",
+            record_type="A",
+            name="node.example.com",
+            content="203.0.113.10",
+            proxied=True,
+            ttl=1,
+            comment="easy_x-managed",
+        ),
+    )
+    io = _FakeIO(
+        tty=True,
+        lines=["", "example.com", ""],
+        env={"EASY_X_CF_TOKEN": _CF_TOKEN},
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["purge-cloud", "--yes", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "清理范围：" in rendered
+    assert "Zone 根域名（如 example.com）" in rendered
+    assert "cloudflare.verify" in host.calls.entries
+    assert json.loads(out.getvalue())["deleted"] == ["cloudflare:dns:node.example.com"]
+    io.assert_all_lines_consumed()
+
+
+def test_purge_cloud_can_cover_every_zone_the_token_sees(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.cloudflare.records = (
+        DnsRecord(
+            id="rec-1",
+            record_type="A",
+            name="node.example.com",
+            content="203.0.113.10",
+            proxied=True,
+            ttl=1,
+            comment="easy_x-managed",
+        ),
+    )
+    io = _FakeIO(tty=True, lines=["2"], env={"EASY_X_CF_TOKEN": _CF_TOKEN})
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["purge-cloud", "--yes", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert "cloudflare.list_zones" in host.calls.entries
+    assert "cloudflare.verify" not in host.calls.entries
+    assert json.loads(out.getvalue())["deleted"] == ["cloudflare:dns:node.example.com"]
+    io.assert_all_lines_consumed()
+
+
+def test_purge_cloud_rejects_all_together_with_a_zone(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(tty=True, lines=[], env={"EASY_X_CF_TOKEN": _CF_TOKEN})
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["purge-cloud", "--all", "--zone", "example.com", "--yes", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 2
+    assert "--all" in json.loads(out.getvalue())["error"]
+
+
+def test_install_generates_a_random_cdn_edge_prefix_used_by_the_subscription(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert "CDN 优选前缀" in "".join(io.written)
+    address = host.state_store.load_state().subscription_config.cdn_edge_address
+    assert address is not None
+    assert re.fullmatch(r"[a-z][a-z0-9]{9}\.cloudflare\.182682\.xyz", address) is not None
+    # 订阅产物的连接地址必须换成优选域名（SNI/Host 仍是节点域名）。
+    shown, shown_err = StringIO(), StringIO()
+    code = main(
+        ["show", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=_FakeIO(tty=False),
+        stdout=shown,
+        stderr=shown_err,
+    )
+    assert code == 0, shown_err.getvalue()
+    assert any(address in uri for uri in json.loads(shown.getvalue())["node_uris"])
+    io.assert_all_lines_consumed()
+
+
+def test_install_rejects_a_malformed_cdn_edge_prefix_and_keeps_the_typed_one(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    fields = _MODE_TWO_FIELDS
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            *fields[:8],
+            "ABC1234567",  # 大写 + 非 10 位 -> 报错重问
+            "kz9z8y7x6w",
+            *fields[9:],
+            "",
+        ],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert "CDN 优选前缀无效" in "".join(io.written)
+    address = host.state_store.load_state().subscription_config.cdn_edge_address
+    assert address == "kz9z8y7x6w.cloudflare.182682.xyz"
+    io.assert_all_lines_consumed()
+
+
+def test_purge_cloud_needs_a_scope_without_a_terminal_or_flags(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    io = _FakeIO(tty=False, env={"EASY_X_CF_TOKEN": _CF_TOKEN})
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["purge-cloud", "--yes", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 2
+    assert "purge-cloud 需要 --zone 或 --all" in json.loads(out.getvalue())["error"]
+    assert host.calls.entries == []

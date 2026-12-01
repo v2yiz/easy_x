@@ -120,6 +120,10 @@ class _FakeIO:
     def get_env(self, name: str) -> str | None:
         return self._env.get(name)
 
+    def assert_all_lines_consumed(self) -> None:
+        """Fail when a prompt was removed or reordered and answers went unused."""
+        assert not self._lines, f"unused scripted answers: {self._lines}"
+
 class _Store:
     """FileStore over the real filesystem that virtualises kernel pseudo files."""
 
@@ -407,6 +411,9 @@ class _Cloudflare:
         self.records: tuple[DnsRecord, ...] = ()
         self.fail_verify: BaseException | None = None
         self.foreign: set[str] = set()
+        self.zones: tuple[tuple[str, str], ...] = (("zone-1", "example.com"),)
+        # 依次读出：模拟操作者在重试提示期间把 SSL 模式改回 strict。
+        self.ssl_mode_sequence: list[str] = []
 
     def verify_token_and_zone(self, token: SecretStr, zone_name: str) -> str:
         self._calls.add("cloudflare.verify")
@@ -414,8 +421,14 @@ class _Cloudflare:
             raise self.fail_verify
         return "zone-1"
 
+    def list_active_zones(self, token: SecretStr) -> tuple[tuple[str, str], ...]:
+        self._calls.add("cloudflare.list_zones")
+        return self.zones
+
     def get_zone_settings(self, token: SecretStr, zone_id: str) -> ZoneSettingsSnapshot:
         self._calls.add("cloudflare.zone_settings")
+        if self.ssl_mode_sequence:
+            self.ssl_mode = self.ssl_mode_sequence.pop(0)
         return ZoneSettingsSnapshot(ssl_mode=self.ssl_mode)
 
     def list_dns_records(

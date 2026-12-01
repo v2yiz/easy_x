@@ -398,10 +398,15 @@ class _Cloudflare:
         self.deleted: list[str] = []
         self.failures: set[str] = set()
         self.ssl_mode = "strict"
+        self.zones: tuple[tuple[str, str], ...] = (("zone-1", "example.com"),)
 
     def verify_token_and_zone(self, token: SecretStr, zone_name: str) -> str:
         self.calls.append(f"verify:{zone_name}")
         return "zone-1"
+
+    def list_active_zones(self, token: SecretStr) -> tuple[tuple[str, str], ...]:
+        self.calls.append("list_zones")
+        return self.zones
 
     def get_zone_settings(self, token: SecretStr, zone_id: str) -> ZoneSettingsSnapshot:
         self.calls.append("settings")

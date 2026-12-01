@@ -244,3 +244,43 @@ def test_purge_cloud_skips_transform_rules_when_the_token_lacks_permission(
 
     assert report.errors == ()
     assert any("Transform Rules" in entry for entry in report.skipped)
+
+
+def test_purge_cloud_all_zones_lists_zones_instead_of_looking_one_up(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.state_store.remove_state()
+    host.cloudflare.calls.clear()
+
+    report = cloud_purge.run_purge_cloud(
+        host.container,
+        cf_token=SecretStr(_CF_TOKEN),
+        all_zones=True,
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+
+    assert report.errors == ()
+    assert host.cloudflare.calls[0] == "list_zones"
+    assert "cloudflare:dns:sub.example.com" in report.deleted
+    assert any(entry.startswith("aws:cloudfront:") for entry in report.deleted)
+
+
+def test_purge_cloud_requires_exactly_one_scope(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    with pytest.raises(ValidationError):
+        cloud_purge.run_purge_cloud(host.container, cf_token=SecretStr(_CF_TOKEN))
+    with pytest.raises(ValidationError):
+        cloud_purge.run_purge_cloud(
+            host.container,
+            cf_token=SecretStr(_CF_TOKEN),
+            zone_name="example.com",
+            all_zones=True,
+        )
+    with pytest.raises(ValidationError):
+        cloud_purge.run_purge_cloud(
+            host.container,
+            cf_token=SecretStr(_CF_TOKEN),
+            all_zones=True,
+            target_domains=("sub.example.com",),
+        )

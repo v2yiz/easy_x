@@ -20,6 +20,7 @@ from easy_x.domain.errors import (
 from easy_x.domain.models import SecretStr, State
 from easy_x.domain.topology import ProtocolId, get_topology
 from easy_x.domain.validators import (
+    validate_sub_download_name,
     validate_subscription_config,
     validate_subscription_domain_conflict,
 )
@@ -29,6 +30,7 @@ from easy_x.workflows._common import (
     converge_cloudfront_distribution,
     ensure_probe_log_ready,
     reload_caddy,
+    require_ssl_strict,
 )
 from easy_x.workflows.container import (
     CADDY_UNIT,
@@ -223,6 +225,7 @@ def apply_cloud(
     aws_access_key_id: str | None = None,
     aws_secret_access_key: SecretStr | None = None,
     confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
+    retry_zone_setting: Callable[[str], None] | None = None,
 ) -> State:
     """Converge the cloud DNS, ruleset and distribution records onto the current host."""
     with container.lock.acquire(container.paths.runtime_write_lock):
@@ -231,6 +234,8 @@ def apply_cloud(
         spec = get_topology(state.protocol)
         token = _cloudflare_token(store, cf_token)
         zone_id = container.cloudflare.verify_token_and_zone(token, state.cf_zone)
+        if spec.cdn_provider == "cloudflare":
+            require_ssl_strict(container, token, zone_id, retry_zone_setting)
         key_id = aws_access_key_id.strip() if aws_access_key_id else None
         if spec.cdn_provider == "cloudfront":
             origin_domain = state.cf_origin_domain
@@ -334,7 +339,10 @@ def apply_cloud(
 
 
 def edit_subscription(
-    container: ServiceContainer, raw: Mapping[str, object]
+    container: ServiceContainer,
+    raw: Mapping[str, object],
+    *,
+    sub_download_name: str | None = None,
 ) -> SubscriptionPublishResult:
     """Validate a new subscription document and publish it under the write lock."""
     with container.lock.acquire(container.paths.runtime_write_lock):
@@ -344,7 +352,15 @@ def edit_subscription(
             name for name in (state.cf_node_prefix, state.direct_node_name) if name is not None
         )
         config = validate_subscription_config(raw, local_node_names=local_names)
-        updated = replace(state, subscription_config=config)
+        updated = replace(
+            state,
+            subscription_config=config,
+            sub_download_name=(
+                state.sub_download_name
+                if sub_download_name is None
+                else validate_sub_download_name(sub_download_name)
+            ),
+        )
         usage = (
             read_traffic_usage(container)
             if get_topology(state.protocol).traffic_guard

@@ -206,6 +206,20 @@ class CloudflareAdapter:
             raise CloudApiError("cloudflare returned a malformed zone setting")
         return ZoneSettingsSnapshot(ssl_mode=value)
 
+    def list_active_zones(self, token: SecretStr) -> tuple[tuple[str, str], ...]:
+        """Every active zone the token can see, as ``(zone_id, zone_name)`` pairs."""
+        zones: list[tuple[str, str]] = []
+        for entry in self._paged_results(
+            token, "/zones", label="zone", extra=("status=active",)
+        ):
+            zones.append(
+                (
+                    json_string_field(entry, "id", "cloudflare zone"),
+                    json_string_field(entry, "name", "cloudflare zone"),
+                )
+            )
+        return tuple(zones)
+
     def _transform_rulesets(self, token: SecretStr, zone_id: str) -> list[Mapping[str, object]]:
         """Every zone ruleset in the transform phase, as mappings."""
         rulesets: list[Mapping[str, object]] = []

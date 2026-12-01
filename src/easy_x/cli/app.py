@@ -25,10 +25,16 @@ from easy_x.cli.prompts import (
     env_credential,
     prompt_confirm,
     prompt_grub_pc,
+    prompt_purge_scope,
+    prompt_residue_action,
+    prompt_scheduled_reboot,
     prompt_secret,
     prompt_ssh_port,
+    prompt_sub_download_name,
+    prompt_subscription_document,
     prompt_tcp_acceleration,
     prompt_text,
+    prompt_zone_setting_retry,
 )
 from easy_x.domain.errors import (
     CloudApiError,
@@ -41,14 +47,14 @@ from easy_x.domain.errors import (
 )
 from easy_x.domain.models import SecretStr
 from easy_x.domain.topology import get_topology
-from easy_x.domain.validators import is_ssrf_private_ipv4
+from easy_x.domain.validators import is_ssrf_private_ipv4, validate_fqdn
 from easy_x.ports.cloud import DnsRecord
 from easy_x.workflows import cloud_purge, host_init, install, lifecycle, traffic_guard, uninstall
 from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.8.7"
+DEFAULT_VERSION = "0.9.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -381,14 +387,39 @@ def _cmd_install(
     if not io.is_tty():
         raise UserInputError("install 只支持交互安装：请在终端中运行")
     _warn_on_proxied_session(io)
-    if StateStore(container.fs, container.paths).state_exists():
+    store = StateStore(container.fs, container.paths)
+    if store.state_exists():
         raise StateError("已存在 state.json，拒绝覆盖已安装节点")
+    progress = store.load_progress()
+    if progress is not None:
+        # 有未完成的安装在先：先问怎么处理，免得填完问答才被"拒绝覆盖"挡回。
+        action = prompt_residue_action(
+            io, protocol=progress.protocol.value, stage=progress.stage
+        )
+        if action == "cancel":
+            raise UserInputError("已取消安装（未做任何改动）")
+        if action == "cleanup":
+            report = uninstall.run_cleanup_partial(container)
+            for step in report.reverted_steps:
+                io.write(f"已回滚：{step}\n")
+            for step, message in report.non_critical_errors:
+                io.write(f"回滚失败（{step}）：{message}\n")
+            if report.non_critical_errors:
+                raise StateError(
+                    "清理本机残留未完全成功（受管状态已移除，cleanup-partial 不再适用）："
+                    "请按上面的失败步骤手工处理后重跑 sudo easy_x install"
+                )
+            io.write("本机残留已清理，继续本次安装\n")
     # 主机初始化是否可用不依赖交互答案：先校验，避免填完凭据才被拒。
     marker = host_init.assert_init_ready(container)
     # 加速模式属于主机基线，且初始化先于部署执行：放在部署字段之前问，
     # 不让操作者填完域名与密钥才被问到一个主机级选项。
     tcp_acceleration = None if marker is not None else prompt_tcp_acceleration(io)
     answers = collect_install_answers(io, http=container.http)
+    # 定时重启策略在凭据收齐后问（与 easy_all 的收尾顺序一致）：命令行已给小时就不再问。
+    reboot_hour = (
+        args.reboot_hour if args.reboot_hour is not None else prompt_scheduled_reboot(io)
+    )
     # 凭据收齐后逐步打印进度：每个安装步骤完成即输出一行，而不是装完才一次性汇报。
     result = install.run_install(
         container,
@@ -397,17 +428,19 @@ def _cmd_install(
             answers=answers.fields,
             cf_token=answers.cf_token,
             allowed_tokens=answers.allowed_tokens,
+            cdn_edge_address=answers.cdn_edge_address,
             aws_access_key_id=answers.aws_access_key_id,
             aws_secret_access_key=answers.aws_secret_access_key,
             arch=_resolve_arch(args.arch),
             tcp_acceleration=tcp_acceleration,
-            scheduled_reboot_hour=args.reboot_hour,
+            scheduled_reboot_hour=reboot_hour,
             camouflage=args.camouflage,
             camouflage_seed=args.camouflage_seed,
             verify_public=bool(args.verify_public),
         ),
         confirm_takeover=partial(_confirm_dns_takeover, io),
         choose_grub_pc=partial(_choose_grub_pc, io, container),
+        retry_zone_setting=partial(prompt_zone_setting_retry, io),
         on_step=lambda message: io.write(f"{message}\n"),
     )
     state = result.state
@@ -545,6 +578,7 @@ def _cmd_apply_cloud(
         aws_access_key_id=aws_key_id,
         aws_secret_access_key=aws_secret,
         confirm_takeover=partial(_confirm_dns_takeover, io),
+        retry_zone_setting=partial(prompt_zone_setting_retry, io) if io.is_tty() else None,
     )
     if args.json:
         _write_json(
@@ -571,24 +605,40 @@ def _cmd_apply_cloud(
 def _cmd_edit_sub(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
-    path = Path(args.config_file)
-    try:
-        loaded: object = json.loads(_read_bytes(container, path).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise UserInputError(f"{path} 不是合法 JSON") from exc
-    if not isinstance(loaded, Mapping):
-        raise UserInputError(f"{path} 必须是 JSON 对象")
-    result = lifecycle.edit_subscription(container, loaded)
+    if args.config_file is None:
+        if not io.is_tty():
+            raise UserInputError("edit-sub 需要 --config-file，或在交互终端中直接运行")
+        state = StateStore(container.fs, container.paths).load_state()
+        name: str | None = prompt_sub_download_name(io, state.sub_download_name)
+        document = prompt_subscription_document(
+            io,
+            state.subscription_config.to_json_dict(include_secrets=True),
+            shown=state.subscription_config.to_json_dict(include_secrets=False),
+        )
+    else:
+        path = Path(args.config_file)
+        try:
+            loaded: object = json.loads(_read_bytes(container, path).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise UserInputError(f"{path} 不是合法 JSON") from exc
+        if not isinstance(loaded, Mapping):
+            raise UserInputError(f"{path} 必须是 JSON 对象")
+        document, name = loaded, None
+    tokens = document.get("allowedTokens")
+    if not isinstance(tokens, Mapping):
+        raise UserInputError("订阅配置必须包含 allowedTokens 对象")
+    nodes = document.get("nodes")
+    result = lifecycle.edit_subscription(container, document, sub_download_name=name)
     if args.json:
         _write_json(
             out,
             {
                 "written_files": list(result.written_files),
-                "allowed_tokens": sorted(loaded["allowedTokens"]),
+                "allowed_tokens": sorted(tokens),
                 "external_nodes": [
-                    node["name"] for node in loaded.get("nodes", []) if isinstance(node, Mapping)
+                    node["name"] for node in nodes if isinstance(node, Mapping)
                 ]
-                if isinstance(loaded.get("nodes"), list)
+                if isinstance(nodes, list)
                 else [],
             },
         )
@@ -597,7 +647,7 @@ def _cmd_edit_sub(
         out,
         [
             f"订阅已更新，产物 {len(result.written_files)} 个",
-            f"授权用户名：{', '.join(sorted(loaded['allowedTokens']))}",
+            f"授权用户名：{', '.join(sorted(tokens))}",
         ],
     )
     return 0
@@ -788,16 +838,55 @@ def _cmd_probe_log_apply(
 def _cmd_purge_cloud(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
-    _require_confirmation(io, args, "将删除 easy_x 拥有的云资源，确认继续")
-    zone = prompt_text(io, "Cloudflare 区域", default=args.zone)
+    all_zones = bool(args.all)
+    domains = list(args.domain)
+    zone: str | None = args.zone
+    if not all_zones and zone is None:
+        if not io.is_tty():
+            raise UserInputError(
+                "purge-cloud 需要 --zone 或 --all（也可在交互终端中选择清理范围）"
+            )
+        if prompt_purge_scope(io) == "all":
+            all_zones = True
+        else:
+            zone = prompt_text(
+                io,
+                "Zone 根域名（如 example.com）",
+                validator=lambda value: validate_fqdn(value, field_name="zone"),
+            )
+            if not domains:
+                target = prompt_text(
+                    io,
+                    "只清理该域名（留空=清理整个 Zone）",
+                    default="",
+                    validator=lambda value: (
+                        value
+                        if not value
+                        else validate_fqdn(value, field_name="target_domain")
+                    ),
+                )
+                if target:
+                    domains = [target]
+    if all_zones and (zone is not None or domains):
+        raise UserInputError("--all 不能与 --zone/--domain 同时使用")
+    # 作用域定下来再确认：--all 不按域名收敛，破坏面比单 Zone 大，必须说清楚。
+    _require_confirmation(
+        io,
+        args,
+        "将删除 Token 可见的所有 Zone 与 AWS 账号下归属 easy_x 的 CloudFront/ACM 资源"
+        "（不按域名收敛），确认继续"
+        if all_zones
+        else "将删除 easy_x 拥有的云资源，确认继续",
+    )
     cf_token = prompt_secret(io, "Cloudflare API Token", env_var=CF_TOKEN_ENV)
     if cf_token is None:
         raise UserInputError("purge-cloud 需要 Cloudflare API Token")
     report = cloud_purge.run_purge_cloud(
         container,
         zone_name=zone,
+        all_zones=all_zones,
         cf_token=cf_token,
-        target_domains=tuple(args.domain),
+        target_domains=tuple(domains),
         aws_access_key_id=env_credential(io, AWS_KEY_ID_ENV),
         aws_secret_access_key=_env_secret(io, AWS_SECRET_ENV),
     )
@@ -923,7 +1012,9 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_json(sub.add_parser("apply-cloud", help="收敛云端资源"))
 
     edit_parser = _add_json(sub.add_parser("edit-sub", help="发布新的订阅配置"))
-    edit_parser.add_argument("--config-file", required=True)
+    edit_parser.add_argument(
+        "--config-file", help="订阅配置 JSON 文件；省略时在交互终端里粘贴录入"
+    )
 
     _add_json(sub.add_parser("renew-cert", help="续期证书"))
     _add_json(sub.add_parser("tcp-resume", help="内核重启后续装 Skyline Speeder"))
@@ -952,6 +1043,7 @@ def _build_parser() -> argparse.ArgumentParser:
     purge_parser = _add_json(sub.add_parser("purge-cloud", help="无本地状态清理云资源"))
     purge_parser.add_argument("--yes", action="store_true")
     purge_parser.add_argument("--zone", help="Cloudflare 区域")
+    purge_parser.add_argument("--all", action="store_true", help="清理 Token 可见的所有 Zone")
     purge_parser.add_argument("--domain", action="append", default=[], metavar="FQDN")
 
     uninstall_parser = _add_json(sub.add_parser("uninstall", help="卸载并清理云资源"))

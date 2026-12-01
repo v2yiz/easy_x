@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from easy_x.domain.constants import CF_MANAGED_COMMENT, CF_MANAGED_TAG_VALUE
-from easy_x.domain.errors import CloudApiError, StateError
+from easy_x.domain.errors import CloudApiError, StateError, ValidationError
 from easy_x.domain.models import SecretStr
 from easy_x.domain.validators import matches_domain_scope, validate_fqdn
 from easy_x.workflows._common import delete_scoped_dns_records
@@ -24,16 +24,29 @@ class PurgeReport:
 def run_purge_cloud(
     container: ServiceContainer,
     *,
-    zone_name: str,
     cf_token: SecretStr,
+    zone_name: str | None = None,
+    all_zones: bool = False,
     target_domains: Sequence[str] = (),
     aws_access_key_id: str | None = None,
     aws_secret_access_key: SecretStr | None = None,
 ) -> PurgeReport:
     """Delete easy_x owned DNS records and matching CloudFront resources without local state."""
-    validated_zone = validate_fqdn(zone_name, field_name="zone_name")
+    if all_zones == (zone_name is not None):
+        raise ValidationError("必须且只能指定 zone_name 或 all_zones 之一")
+    if all_zones and target_domains:
+        raise ValidationError("清理 Token 可见的所有 Zone 时不能再指定目标域名")
+    validated_zone = (
+        None if zone_name is None else validate_fqdn(zone_name, field_name="zone_name")
+    )
     validated_targets = tuple(
         validate_fqdn(domain, field_name="target_domain") for domain in target_domains
+    )
+    # None 表示“Token 可见的所有 Zone”：此时不再按域名收敛 CloudFront/ACM。
+    aws_scope: tuple[str, ...] | None = (
+        None
+        if validated_zone is None
+        else (validated_targets or (validated_zone,))
     )
     deleted: list[str] = []
     skipped: list[str] = []
@@ -49,27 +62,39 @@ def run_purge_cloud(
                 f"存在未完成的 {container.paths.install_progress_file}；如确认放弃续装，"
                 f"请先删除 {container.paths.install_progress_file} 再重试"
             )
-        zone_id = container.cloudflare.verify_token_and_zone(cf_token, validated_zone)
-        scope = validated_targets or (validated_zone,)
-        delete_scoped_dns_records(
-            container,
-            cf_token,
-            zone_id,
-            scope,
-            deleted=deleted,
-            errors=errors,
-            skipped=skipped,
-        )
-        try:
-            deleted.extend(
-                container.cloudflare.delete_own_transform_rules(cf_token, zone_id, scope)
+        if validated_zone is None:
+            zones = container.cloudflare.list_active_zones(cf_token)
+        else:
+            zones = (
+                (
+                    container.cloudflare.verify_token_and_zone(cf_token, validated_zone),
+                    validated_zone,
+                ),
             )
-        except CloudApiError as exc:
-            if "returned http 403" in str(exc):
+        for zone_id, zone_name in zones:
+            zone = validate_fqdn(zone_name, field_name="zone")
+            scope = (zone,) if validated_zone is None else (validated_targets or (zone,))
+            delete_scoped_dns_records(
+                container,
+                cf_token,
+                zone_id,
+                scope,
+                deleted=deleted,
+                errors=errors,
+                skipped=skipped,
+            )
+            try:
+                deleted.extend(
+                    container.cloudflare.delete_own_transform_rules(cf_token, zone_id, scope)
+                )
+            except CloudApiError as exc:
                 # 模式 1 的最小令牌没有 Transform Rules 读权限，没有可清的规则。
-                skipped.append("cloudflare:ruleset 未清理（令牌无 Transform Rules 权限）")
-            else:
-                errors.append(f"cloudflare:ruleset 清理失败：{exc}")
+                denied = "returned http 403" in str(exc)
+                (skipped if denied else errors).append(
+                    "cloudflare:ruleset 未清理（令牌无 Transform Rules 权限）"
+                    if denied
+                    else f"cloudflare:ruleset 清理失败（{zone}）：{exc}"
+                )
         if aws_access_key_id is not None and aws_secret_access_key is not None:
             aws_key = aws_access_key_id.strip()
             try:
@@ -82,8 +107,12 @@ def run_purge_cloud(
             deleted_ids: set[str] = set()
             orphan_arns: list[str] = []
             for distribution in distributions:
-                managed = distribution.comment == CF_MANAGED_COMMENT and any(
-                    matches_domain_scope(alias, scope) for alias in distribution.aliases
+                managed = distribution.comment == CF_MANAGED_COMMENT and (
+                    aws_scope is None
+                    or any(
+                        matches_domain_scope(alias, aws_scope)
+                        for alias in distribution.aliases
+                    )
                 )
                 if not managed:
                     continue
@@ -117,7 +146,10 @@ def run_purge_cloud(
                 tagged = (
                     not certificate.in_use_by
                     and certificate.tags.get(CF_MANAGED_COMMENT) == CF_MANAGED_TAG_VALUE
-                    and matches_domain_scope(certificate.domain_name, scope)
+                    and (
+                        aws_scope is None
+                        or matches_domain_scope(certificate.domain_name, aws_scope)
+                    )
                 )
                 if certificate.arn in in_use:
                     continue
@@ -132,4 +164,8 @@ def run_purge_cloud(
                     errors.append(f"aws:acm:{certificate.arn} 删除失败：{exc}")
         else:
             skipped.append("aws:cloudfront/acm 未清理（缺 AWS 凭据）")
-    return PurgeReport(deleted=tuple(deleted), skipped=tuple(skipped), errors=tuple(errors))
+    return PurgeReport(
+        deleted=tuple(deleted),
+        skipped=tuple(dict.fromkeys(skipped)),
+        errors=tuple(errors),
+    )

@@ -130,6 +130,43 @@ def test_apply_cloud_asks_before_taking_over_a_foreign_dns_record(tmp_path: Path
     )
 
 
+def test_apply_cloud_refuses_a_zone_that_is_not_strict(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    host.cloudflare.ssl_mode = "flexible"
+    code, out, err = _run(
+        ["apply-cloud", "--json"], host=host, env={"EASY_X_CF_TOKEN": _CF_TOKEN}
+    )
+    assert code == 4, err or out
+    assert "SSL 模式必须是 strict" in json.loads(out)["error"]
+    # 非 strict 时一个云端写入都不能发生。
+    assert not any(entry.startswith("cloudflare.upsert") for entry in host.calls.entries)
+
+
+def test_apply_cloud_retries_the_zone_ssl_check_after_the_operator_fixes_it(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    host.cloudflare.ssl_mode_sequence = ["flexible", "strict"]
+    io = _FakeIO(tty=True, env={"EASY_X_CF_TOKEN": _CF_TOKEN}, lines=[""])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["apply-cloud", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert "改好后按回车重试" in "".join(io.written)
+    assert host.calls.entries.count("cloudflare.zone_settings") == 2
+
+
 def test_apply_cloud_refuses_a_takeover_without_a_terminal(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_mode2_state())
@@ -835,7 +872,9 @@ def test_edit_sub_rejects_an_invalid_document_without_touching_state(tmp_path: P
             "edge",
             "main",
             _OWNER_TOKEN,
+            "",  # CDN 优选前缀：随机默认
             "203.0.113.10",
+            "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
         secrets=[_CF_TOKEN],

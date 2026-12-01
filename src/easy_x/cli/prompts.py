@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import string
 import sys
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -241,6 +242,131 @@ def prompt_tcp_acceleration(io: PromptIO) -> TcpAcceleration:
         io.write("输入无效：请输入 1、2 或 3\n")
 
 
+_REBOOT_HOUR_DEFAULT = 4
+
+# easy_all 的规则：10 位前缀（首位字母，其后字母或数字）+ 按模式拼接的泛域名后缀。
+_CDN_EDGE_SUFFIXES: Mapping[str, str] = {
+    "cloudfront": "cloudfront.182682.xyz",
+    "cloudflare": "cloudflare.182682.xyz",
+}
+_CDN_EDGE_PREFIX_RE = re.compile(r"[a-z][a-z0-9]{9}")
+_CDN_EDGE_TAIL_ALPHABET = string.digits + string.ascii_lowercase
+
+
+def prompt_scheduled_reboot(io: PromptIO) -> int | None:
+    """Ask which daily reboot schedule to install; ``None`` installs no timer."""
+    io.write(
+        "定时重启策略（每天重启一次，让内核与加速组件回到干净状态）：\n"
+        f"  1. 每天凌晨 {_REBOOT_HOUR_DEFAULT} 点重启（默认）\n"
+        "  2. 自定义每天几点重启（0-23）\n"
+        "  3. 不配置定时重启\n"
+    )
+    while True:
+        choice = io.read_line("重启策略（1-3，默认 1）: ").strip() or "1"
+        if choice == "1":
+            return _REBOOT_HOUR_DEFAULT
+        if choice == "3":
+            return None
+        if choice != "2":
+            io.write("输入无效：请输入 1、2 或 3\n")
+            continue
+        while True:
+            raw = io.read_line(
+                f"每天重启的小时（0-23，默认 {_REBOOT_HOUR_DEFAULT}）: "
+            ).strip() or str(_REBOOT_HOUR_DEFAULT)
+            if raw.isascii() and raw.isdigit() and int(raw) <= 23:
+                return int(raw)
+            io.write("输入无效：小时必须是 0-23 之间的整数\n")
+
+
+def prompt_residue_action(io: PromptIO, *, protocol: str, stage: str) -> str:
+    """Ask what to do with an interrupted install: resume, cleanup or cancel."""
+    io.write(
+        f"检测到上次未完成的 {protocol} 安装（中断于 {stage} 阶段）：\n"
+        "  1. 继续上次安装（保留已完成的配置、证书与云端资源，默认）\n"
+        "  2. 清理本机残留后重新安装（云端资源保留，需要时另用 purge-cloud 清理）\n"
+        "  3. 取消（不改动机器）\n"
+    )
+    while True:
+        choice = io.read_line("处理方式（1-3，默认 1）: ").strip() or "1"
+        if choice == "1":
+            return "resume"
+        if choice == "2":
+            return "cleanup"
+        if choice == "3":
+            return "cancel"
+        io.write("输入无效：请输入 1、2 或 3\n")
+
+
+def prompt_zone_setting_retry(io: PromptIO, message: str) -> None:
+    """Hold the run until the operator fixed one zone setting in the dashboard."""
+    io.read_line(f"{message}；改好后按回车重试（Ctrl+C 退出，本工具不修改 Zone 级设置）: ")
+
+
+def prompt_purge_scope(io: PromptIO) -> str:
+    """Ask whether purge-cloud targets one zone or every zone the token can see."""
+    io.write(
+        "清理范围：\n"
+        "  1. 指定域名所在 Zone 的 easy_x 资源（默认）\n"
+        "  2. Token 可见的所有 Zone\n"
+    )
+    while True:
+        choice = io.read_line("请选择（1-2，默认 1）: ").strip() or "1"
+        if choice == "1":
+            return "zone"
+        if choice == "2":
+            return "all"
+        io.write("输入无效：请输入 1 或 2\n")
+
+
+def prompt_sub_download_name(io: PromptIO, default: str) -> str:
+    """Ask the subscription name the client shows, keeping ``default`` on Enter."""
+    return prompt_text(
+        io,
+        "订阅名称（客户端显示的订阅名，不带后缀，仅字母/数字/._-，如 EASY-X）",
+        default=default,
+        validator=lambda value: _zh_validate(
+            lambda: validate_sub_download_name(value),
+            "订阅名称格式无效（仅支持 1-64 位字母、数字、._-）",
+        ),
+    )
+
+
+def prompt_subscription_document(
+    io: PromptIO, default: Mapping[str, object], *, shown: Mapping[str, object]
+) -> Mapping[str, object]:
+    """Read one pasted subscription document; Enter keeps ``default`` untouched.
+
+    ``shown`` is the same document with secrets masked: the current value goes to the
+    terminal for reference, but pasted tokens never end up in the scrollback.
+    """
+    io.write(
+        "订阅配置 JSON（allowedTokens=用户 Token，nodes=聚合节点，可选 cdnEdgeAddress；"
+        "直接回车保留当前值，粘贴完成后单独回车结束）:\n"
+        f"{json.dumps(shown, ensure_ascii=False)}\n"
+    )
+    lines: list[str] = []
+    while True:
+        line = io.read_line("> ")
+        if line.strip():
+            lines.append(line)
+        if not lines:
+            return default
+        try:
+            loaded: object = json.loads("\n".join(lines))
+        except json.JSONDecodeError:
+            if line.strip():
+                continue  # 粘贴还没结束
+            io.write("输入无效：订阅配置 JSON 无法解析，请重新粘贴\n")
+            lines.clear()
+            continue
+        if not isinstance(loaded, Mapping):
+            io.write("输入无效：订阅配置必须是 JSON 对象\n")
+            lines.clear()
+            continue
+        return loaded
+
+
 def prompt_grub_pc(io: PromptIO, *, disks: Sequence[str]) -> str | None:
     """Choose what grub-pc should do when it cannot ask for a boot device itself.
 
@@ -359,6 +485,7 @@ class InstallAnswers:
 
     protocol: ProtocolId
     fields: Mapping[str, str]
+    cdn_edge_address: str
     cf_token: SecretStr
     allowed_tokens: Mapping[str, SecretStr]
     aws_access_key_id: str | None
@@ -543,6 +670,17 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         except ValidationError as exc:
             io.write(f"输入无效：{exc}\n")
             buffered = _read_token_answer(io)
+    # CDN 优选地址：默认是现生成的 10 位前缀，回车采用；按拓扑拼固定泛域名后缀。
+    default_prefix = secrets.choice(string.ascii_lowercase) + "".join(
+        secrets.choice(_CDN_EDGE_TAIL_ALPHABET) for _ in range(9)
+    )
+    while True:
+        answer = io.read_line(f"CDN 优选前缀 [{default_prefix}]（回车采用）: ").strip()
+        prefix = answer or default_prefix
+        if _CDN_EDGE_PREFIX_RE.fullmatch(prefix) is not None:
+            cdn_edge_address = f"{prefix}.{_CDN_EDGE_SUFFIXES[spec.cdn_provider]}"
+            break
+        io.write("CDN 优选前缀无效：只能输入 10 位前缀（首位小写字母，其后小写字母或数字）\n")
     fields["ipv4"] = prompt_text(
         io,
         "VPS 公网 IPv4",
@@ -575,6 +713,7 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
     return InstallAnswers(
         protocol=protocol,
         fields=fields,
+        cdn_edge_address=cdn_edge_address,
         cf_token=cf_token,
         allowed_tokens=owner_tokens,
         aws_access_key_id=aws_key_id,

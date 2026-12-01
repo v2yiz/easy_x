@@ -742,3 +742,19 @@ def test_cloudflare_does_not_retry_a_rejected_create(monkeypatch: pytest.MonkeyP
 
     assert [method for method, _ in http.calls] == ["GET", "POST"]
     assert sleeps == []
+
+
+def test_cloudflare_list_active_zones_pages_through_every_zone() -> None:
+    http = _FakeHttpClient(
+        {
+            ("GET", _cf_url("/zones?page=1&per_page=100&status=active")): _cf_success(
+                [{"id": "zone-1", "name": "example.com"}], {"total_pages": 2}
+            ),
+            ("GET", _cf_url("/zones?page=2&per_page=100&status=active")): _cf_success(
+                [{"id": "zone-2", "name": "other.test"}], {"total_pages": 2}
+            ),
+        }
+    )
+    zones = CloudflareAdapter(http).list_active_zones(_CF_TOKEN)
+    assert zones == (("zone-1", "example.com"), ("zone-2", "other.test"))
+    assert http.methods() == ["GET", "GET"]
