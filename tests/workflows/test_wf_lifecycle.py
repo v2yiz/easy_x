@@ -355,8 +355,12 @@ def test_apply_local_calls_skyline_ensure_applied_and_drops_the_setup_unit(
 
     skyline = _Skyline("active")
     host.container = replace(host.container, skyline=skyline)  # type: ignore[arg-type]
-    lifecycle.apply_local(host.container)
+    steps: list[str] = []
+    lifecycle.apply_local(host.container, on_step=steps.append)
     assert skyline.applied is True
+    assert skyline.got_on_step is True
+    start = steps.index("开始：Skyline Speeder 调优")
+    assert steps[start + 1] == "已完成：Skyline Speeder 调优"
     assert not unit.exists()
 
 

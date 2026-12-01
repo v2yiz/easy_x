@@ -209,10 +209,16 @@ def run_init(
     arch: str = "amd64",
     force: bool = False,
     choose_grub_pc: Callable[[], str | None] | None = None,
+    on_step: Callable[[str], None] | None = None,
 ) -> HostInitResult:
-    """Initialize the host baseline once, replaying it only with ``force``."""
+    """Initialize the host baseline once, replaying it only with ``force``.
+
+    ``on_step`` 在每步开始前收到 ``开始：…``、完成后收到 ``已完成：…``：apt 与 Skyline
+    都可能跑上几分钟，没有进度行时操作者分不清在装还是在卡。
+    """
     paths = container.paths
     store = StateStore(container.fs, paths)
+    notify = (lambda _message: None) if on_step is None else on_step
     with container.lock.acquire(paths.runtime_write_lock):
         marker: HostInitMarker | None
         marker_broken = False
@@ -263,10 +269,13 @@ def run_init(
             packages.append("gnupg")
         warnings.extend(
             container.host_init.install_apt_packages(
-                tuple(packages), choose_grub_pc=choose_grub_pc
+                tuple(packages), choose_grub_pc=choose_grub_pc, on_step=on_step
             )
         )
+        notify("开始：配置时区与时间同步")
         container.host_init.configure_timezone_and_time_sync()
+        notify("已完成：配置时区与时间同步")
+        notify("开始：保存 UFW 装前快照")
         snapshot = paths.ufw_snapshot_file
         if not container.fs.exists(snapshot):
             container.firewall.save_preinstall_snapshot(snapshot)
@@ -287,12 +296,21 @@ def run_init(
                     f"UFW 装前快照损坏：{snapshot}；请先人工确认后删除该文件再重跑 "
                     "sudo easy_x init，或加 --force 以当前状态重建"
                 ) from None
+        notify("已完成：保存 UFW 装前快照")
+        notify("开始：关闭 IPv6")
         container.firewall.disable_ipv6()
+        notify("已完成：关闭 IPv6")
+        notify("开始：配置 swap")
         container.host_init.ensure_swap()
+        notify("已完成：配置 swap")
+        notify("开始：应用 TCP 调优（sysctl）")
         if mode == "skyline":
             container.host_init.configure_ipv4_and_bbr(enable_bbr=False)
-            if container.skyline.ensure_applied(arch=arch) == "pending_reboot":
+            notify("已完成：应用 TCP 调优（sysctl）")
+            if container.skyline.ensure_applied(arch=arch, on_step=on_step) == "pending_reboot":
+                notify("开始：准备 Skyline 开机续装任务")
                 install_skyline_setup_unit(container)
+                notify("已完成：准备 Skyline 开机续装任务")
                 warnings.append(
                     "已准备 Zabbly 6.12+ 内核与 Skyline 开机续装任务，"
                     "请重启服务器（或手动执行 sudo easy_x tcp-resume）以激活加速"
@@ -301,6 +319,7 @@ def run_init(
                 remove_skyline_setup_unit(container)
         else:
             container.host_init.configure_ipv4_and_bbr(enable_bbr=mode == "bbr")
+            notify("已完成：应用 TCP 调优（sysctl）")
         ssh_ports = current_ssh_ports(container)
         if effective_port is not None:
             # 端口被其它服务占着时 sshd 绑定会失败，reload 不一定报错却能把自己锁在外面。
@@ -308,22 +327,30 @@ def run_init(
                 effective_port not in ssh_ports
             ):
                 raise ConfigError(f"SSH 端口 {effective_port} 已被本机其它服务监听，拒绝迁移")
+            notify(f"开始：把 SSH 端口迁到 {effective_port}")
             container.firewall.allow_tcp_port(effective_port)
             container.host_init.configure_ssh_port(effective_port)
             ssh_ports = current_ssh_ports(container)
+            notify(f"已完成：把 SSH 端口迁到 {effective_port}")
         for port in ssh_ports:
             container.firewall.allow_tcp_port(port)
+        notify("开始：配置 Fail2ban")
         container.host_init.configure_fail2ban(
             ssh_port=effective_port if effective_port is not None else min(ssh_ports)
         )
+        notify("已完成：配置 Fail2ban")
+        notify("开始：启用 UFW")
         container.firewall.enable()
+        notify("已完成：启用 UFW")
         updated = HostInitMarker(
             schema_version=HOST_INIT_SCHEMA_VERSION,
             tcp_acceleration=mode,
             ssh_port=effective_port,
         )
         try:
+            notify("开始：复核主机基线")
             _verify_initialized(container, updated)
+            notify("已完成：复核主机基线")
         except ConfigError as exc:
             raise ConfigError(
                 f"服务器初始化复核失败：{exc}；请修正后重跑 sudo easy_x init"

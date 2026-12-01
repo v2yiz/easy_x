@@ -347,13 +347,26 @@ def test_install_interactive_mode_one_accepts_all_defaults_and_autogenerates_own
         index for index, message in enumerate(prompts) if "AWS Secret Access Key" in message
     )
     steps = [message for message in prompts[aws_index:] if message.startswith("已完成：")]
-    assert steps[:3] == [
-        "已完成：服务器初始化\n",
+    assert steps[-1] == "已完成：安装状态保存\n"
+    assert "已完成：TLS 证书签发\n" in steps
+    # 服务器初始化阶段逐条报开始与完成，不再整段静默；该段最后仍是总结行。
+    progress = [
+        message
+        for message in prompts[aws_index:]
+        if message.startswith(("开始：", "已完成："))
+    ]
+    assert progress[:3] == [
+        "开始：服务器初始化\n",
+        "开始：配置时区与时间同步\n",
+        "已完成：配置时区与时间同步\n",
+    ]
+    init_end = progress.index("已完成：服务器初始化\n")
+    assert progress[init_end - 1] == "已完成：复核主机基线\n"
+    assert progress[init_end + 1 : init_end + 4] == [
+        "开始：系统依赖安装\n",
         "已完成：系统依赖安装\n",
         "已完成：Cloudflare 区域校验\n",
     ]
-    assert steps[-1] == "已完成：安装状态保存\n"
-    assert "已完成：TLS 证书签发\n" in steps
 
 
 def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(

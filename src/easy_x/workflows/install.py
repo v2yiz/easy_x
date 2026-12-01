@@ -286,12 +286,14 @@ def run_install(
         store = StateStore(container.fs, paths)
         if store.state_exists():
             raise StateError("已存在 state.json，拒绝覆盖已安装节点")
+        notify("开始：服务器初始化")
         init_result = run_init(
             container,
             tcp_acceleration=request.tcp_acceleration,
             ssh_port=request.ssh_port,
             arch=request.arch,
             choose_grub_pc=choose_grub_pc,
+            on_step=on_step,
         )
         mode = init_result.marker.tcp_acceleration
         notify("已完成：服务器初始化")
@@ -363,9 +365,10 @@ def run_install(
             packages.append("awscli")
         local_warnings: list[str] = []
         try:
+            notify("开始：系统依赖安装")
             local_warnings.extend(
                 container.host_init.install_apt_packages(
-                    tuple(packages), choose_grub_pc=choose_grub_pc
+                    tuple(packages), choose_grub_pc=choose_grub_pc, on_step=on_step
                 )
             )
             notify("已完成：系统依赖安装")

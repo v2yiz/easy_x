@@ -101,7 +101,18 @@ def test_ensure_applied_falls_back_when_the_units_fail_to_start(tmp_path: Path) 
     _installed_marker(tmp_path)
     (source / ".easy-x-release").write_text(f"{_RELEASE_TAG}\n", encoding="utf-8")
 
+    steps: list[str] = []
     with pytest.raises(ExternalCommandError, match="运行态验收未通过"):
-        skyline.ensure_applied("amd64")
+        skyline.ensure_applied("amd64", on_step=steps.append)
+    assert steps[:2] == [
+        "开始：复核已安装的 Skyline Speeder",
+        "Skyline Speeder 未通过运行态复核，改为重装",
+    ]
+    stop = steps.index("开始：停止已存在的 Skyline Speeder 服务")
+    assert steps[stop + 1] == "已完成：停止已存在的 Skyline Speeder 服务"
+    assert "开始：准备 Skyline Speeder release（下载、校验、解包）" in steps
+    assert "开始：执行 Skyline install.sh（预编译安装）" in steps
+    # 验收失败就停在这里：没有对应的「已完成」行。
+    assert steps[-1] == "开始：启用并验收 Skyline 单元"
     assert any(call[:2] == ("bash", script) for call in runner.calls)
     assert ("systemctl", "disable", "--now", "skyline-speederd.service") in runner.calls

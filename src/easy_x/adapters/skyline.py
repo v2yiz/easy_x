@@ -5,7 +5,7 @@ import io
 import json
 import re
 import tarfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -191,11 +191,13 @@ class SkylineManager:
             raise ExternalCommandError(f"回滚 {interface} 的根队列失败：{result.stderr.strip()}")
         raise ExternalCommandError(f"{interface} 的根队列未能切换为 fq")
 
-    def ensure_applied(self, arch: str) -> str:
+    def ensure_applied(self, arch: str, *, on_step: Callable[[str], None] | None = None) -> str:
         """Re-attach tuning on an installed host; fall back to an idempotent reinstall."""
+        notify = (lambda _message: None) if on_step is None else on_step
         marker = self._paths.skyline_source_dir / _INSTALLED_MARKER
         if not (self._fs.exists(marker) and self.running_kernel_supported()):
-            return self.install_and_enable(arch=arch)
+            return self.install_and_enable(arch=arch, on_step=on_step)
+        notify("开始：复核已安装的 Skyline Speeder")
         self.check_skyline_requirements()
         self.apply_tcp_tuning()
         if not self.physical_fq_active():
@@ -205,8 +207,10 @@ class SkylineManager:
             for unit in (DAEMON_UNIT, ENABLE_UNIT)
         )
         if not started or not self._runtime_healthy():
-            return self.install_and_enable(arch=arch)
+            notify("Skyline Speeder 未通过运行态复核，改为重装")
+            return self.install_and_enable(arch=arch, on_step=on_step)
         self._fs.remove(self._paths.kernel_reboot_marker)
+        notify("已完成：复核已安装的 Skyline Speeder")
         return "active"
 
     def physical_fq_active(self) -> bool:
@@ -214,18 +218,32 @@ class SkylineManager:
         interface = self._default_interface()
         return interface is not None and self._fq_active(interface)
 
-    def install_and_enable(self, arch: str) -> str:
+    def install_and_enable(
+        self, arch: str, *, on_step: Callable[[str], None] | None = None
+    ) -> str:
         """Install Skyline Speeder, or prepare the kernel upgrade and defer to a reboot."""
+        notify = (lambda _message: None) if on_step is None else on_step
         if not self.running_kernel_supported():
+            notify("开始：安装 Zabbly 6.12+ LTS 内核")
             self.ensure_zabbly_kernel()
+            notify("已完成：安装 Zabbly 6.12+ LTS 内核")
+            notify("开始：停止已存在的 Skyline Speeder 服务")
             self.stop_services()
+            notify("已完成：停止已存在的 Skyline Speeder 服务")
             self.apply_tcp_tuning()
             self._fs.write_atomic(self._paths.kernel_reboot_marker, b"pending\n", mode=0o644)
             return "pending_reboot"
+        notify("开始：检查 Skyline Speeder 安装要求")
         self.check_skyline_requirements()
+        notify("已完成：检查 Skyline Speeder 安装要求")
+        notify("开始：停止已存在的 Skyline Speeder 服务")
         self.stop_services()
+        notify("已完成：停止已存在的 Skyline Speeder 服务")
+        notify("开始：应用 Skyline TCP 调优与 fq qdisc")
         self.apply_tcp_tuning()
         self.ensure_physical_fq()
+        notify("已完成：应用 Skyline TCP 调优与 fq qdisc")
+        notify("开始：准备 Skyline Speeder release（下载、校验、解包）")
         # 与 Xray Core 一致：始终跟上游 latest，/releases/latest 会重定向到版本标签。
         latest = self._http.request("GET", SKYLINE_LATEST_RELEASE_URL, timeout=30.0)
         tag = latest.final_url.rstrip("/").rsplit("/", 1)[-1]
@@ -265,19 +283,25 @@ class SkylineManager:
             # 解开同一份字节留档到独立子目录：与交给 install.sh 的包一致，且不覆盖源码树。
             self._extract(prebuilt, source / "prebuilt")
             del prebuilt
+            notify("已完成：准备 Skyline Speeder release（下载、校验、解包）")
+            notify("开始：执行 Skyline install.sh（预编译安装）")
             run_checked(
                 self._runner,
                 ["bash", script, "--prebuilt", "--no-enable"],
                 timeout=900.0,
                 env={"SKYLINE_ARTIFACT_URL": str(artifact)},
             )
+            notify("已完成：执行 Skyline install.sh（预编译安装）")
         else:
+            notify("已完成：准备 Skyline Speeder release（下载、校验、解包）")
+            notify("开始：执行 Skyline install.sh（源码编译安装）")
             run_checked(
                 self._runner,
                 ["bash", script, "--source", "--no-enable"],
                 timeout=7200.0,
                 env={"CARGO_BUILD_JOBS": "2"},
             )
+            notify("已完成：执行 Skyline install.sh（源码编译安装）")
         # 上游版本行、sysctl 向量值都可能用制表符/多空格分隔：归一化后再比。
         version_line = " ".join(self._run(["skyline-speederd", "--version"]).stdout.split())
         expected_version = f"skyline-speederd {tag.removeprefix('v')}"
@@ -288,6 +312,7 @@ class SkylineManager:
             )
         marker = self._paths.skyline_source_dir / _INSTALLED_MARKER
         self._fs.write_atomic(marker, f"{tag}\n".encode(), mode=0o644)
+        notify("开始：启用并验收 Skyline 单元")
         self._run(["systemctl", "enable", "--now", DAEMON_UNIT])
         self._run(["systemctl", "enable", "--now", ENABLE_UNIT])
         if not self._runtime_healthy():
@@ -302,6 +327,7 @@ class SkylineManager:
             self._run(["sysctl", "--system"])
             raise ExternalCommandError("Skyline Speeder 运行态验收未通过，已停用并恢复 sysctl")
         self._fs.remove(self._paths.kernel_reboot_marker)
+        notify("已完成：启用并验收 Skyline 单元")
         return "active"
 
     def status(self) -> str:

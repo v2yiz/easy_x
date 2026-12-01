@@ -54,7 +54,7 @@ from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.9.3"
+DEFAULT_VERSION = "0.9.4"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -301,6 +301,7 @@ def _cmd_init(
             arch=_resolve_arch(args.arch),
             force=bool(args.force),
             choose_grub_pc=partial(_choose_grub_pc, io, container),
+            on_step=lambda message: io.write(f"{message}\n"),
         )
     elif args.force:
         # --force 重放整条主机基线（apt/时区/sysctl/UFW/Fail2ban），加速模式沿用标记；
@@ -313,6 +314,7 @@ def _cmd_init(
             arch=_resolve_arch(args.arch),
             force=True,
             choose_grub_pc=partial(_choose_grub_pc, io, container),
+            on_step=lambda message: io.write(f"{message}\n"),
         )
     else:
         chosen = prompt_ssh_port(

@@ -82,6 +82,46 @@ def test_init_opens_ssh_port_enables_ufw_and_keeps_the_snapshot(tmp_path: Path) 
     assert ("ufw", "allow", "443/tcp", "comment", "easy_x-managed") in host.runner.calls
 
 
+def test_init_reports_every_step_before_and_after_it_runs(tmp_path: Path) -> None:
+    """A long init must say what it is doing now, not stay silent for minutes."""
+    host = _Host(tmp_path)
+    lines: list[str] = []
+
+    host_init.run_init(
+        host.container,
+        tcp_acceleration="bbr",
+        ssh_port=22222,
+        on_step=lines.append,
+    )
+
+    assert lines == [
+        "开始：apt-get update",
+        "已完成：apt-get update",
+        "开始：apt-get upgrade",
+        "已完成：apt-get upgrade",
+        "开始：安装 10 个软件包",
+        "已完成：安装 10 个软件包",
+        "开始：配置时区与时间同步",
+        "已完成：配置时区与时间同步",
+        "开始：保存 UFW 装前快照",
+        "已完成：保存 UFW 装前快照",
+        "开始：关闭 IPv6",
+        "已完成：关闭 IPv6",
+        "开始：配置 swap",
+        "已完成：配置 swap",
+        "开始：应用 TCP 调优（sysctl）",
+        "已完成：应用 TCP 调优（sysctl）",
+        "开始：把 SSH 端口迁到 22222",
+        "已完成：把 SSH 端口迁到 22222",
+        "开始：配置 Fail2ban",
+        "已完成：配置 Fail2ban",
+        "开始：启用 UFW",
+        "已完成：启用 UFW",
+        "开始：复核主机基线",
+        "已完成：复核主机基线",
+    ]
+
+
 def test_init_is_idempotent_and_force_rebuilds_a_missing_drop_in(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     first = host_init.run_init(host.container, tcp_acceleration="bbr", ssh_port=22222)

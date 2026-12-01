@@ -310,7 +310,9 @@ class _Skyline:
         self._calls = calls
         self.status = "active"
 
-    def ensure_applied(self, *, arch: str) -> str:
+    def ensure_applied(
+        self, *, arch: str, on_step: Callable[[str], None] | None = None
+    ) -> str:
         self._calls.add(f"skyline:{arch}")
         return self.status
 
@@ -328,7 +330,11 @@ class _HostInit:
         return False
 
     def install_apt_packages(
-        self, packages: Sequence[str], *, choose_grub_pc: Callable[[], str | None] | None = None
+        self,
+        packages: Sequence[str],
+        *,
+        choose_grub_pc: Callable[[], str | None] | None = None,
+        on_step: Callable[[str], None] | None = None,
     ) -> tuple[str, ...]:
         self._calls.add("host.apt")
         return ()

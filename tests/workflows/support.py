@@ -824,17 +824,23 @@ class _Skyline:
         self.outcome = outcome
         self.archs: list[str] = []
         self.applied = False
+        self.got_on_step = False
         self._sysctl_file = sysctl_file
         self._runner = runner
 
-    def install_and_enable(self, arch: str) -> str:
+    def install_and_enable(
+        self, arch: str, *, on_step: Callable[[str], None] | None = None
+    ) -> str:
         self.archs.append(arch)
         self._write_tuning()
         return self.outcome
 
-    def ensure_applied(self, arch: str) -> str:
+    def ensure_applied(
+        self, arch: str, *, on_step: Callable[[str], None] | None = None
+    ) -> str:
         self.archs.append(arch)
         self.applied = True
+        self.got_on_step = on_step is not None
         self._write_tuning()
         return self.outcome
 

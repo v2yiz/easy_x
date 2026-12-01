@@ -154,8 +154,9 @@ def apply_local(
                     checkpoint = replace(usage, blocked=usage.blocked, enforced=False)
             notify("已完成：读取流量检查点")
         if state.tcp_acceleration == "skyline":
+            notify("开始：Skyline Speeder 调优")
             status = container.skyline.ensure_applied(
-                arch=resolve_local_arch(platform.machine())
+                arch=resolve_local_arch(platform.machine()), on_step=on_step
             )
             if status == "active":
                 remove_skyline_setup_unit(container)

@@ -136,32 +136,42 @@ class HostInitializer:
         packages: Sequence[str],
         *,
         choose_grub_pc: Callable[[], str | None] | None = None,
+        on_step: Callable[[str], None] | None = None,
     ) -> tuple[str, ...]:
-        """Install the base packages, returning the warnings the operator has to see."""
+        """Install the base packages, returning the warnings the operator has to see.
+
+        三条 apt 命令各自报一次开始与完成：装机时最容易长时间没动静的就是这里。
+        """
         if not packages:
             return ()
+        notify = (lambda _message: None) if on_step is None else on_step
         lock = ["-o", _APT_LOCK_WAIT, *_APT_CONFFILE_OPTIONS]
-        return tuple(
-            warning
-            for warning in (
-                self._apt(
-                    ["apt-get", *lock, "update"],
-                    timeout=600.0,
-                    choose_grub_pc=choose_grub_pc,
-                ),
-                self._apt(
-                    ["apt-get", *lock, "-y", "upgrade"],
-                    timeout=1800.0,
-                    choose_grub_pc=choose_grub_pc,
-                ),
-                self._apt(
-                    ["apt-get", *lock, "install", "-y", "--no-install-recommends", *packages],
-                    timeout=600.0,
-                    choose_grub_pc=choose_grub_pc,
-                ),
-            )
-            if warning is not None
+        warnings: list[str] = []
+        notify("开始：apt-get update")
+        update_warning = self._apt(
+            ["apt-get", *lock, "update"], timeout=600.0, choose_grub_pc=choose_grub_pc
         )
+        notify("已完成：apt-get update")
+        if update_warning is not None:
+            warnings.append(update_warning)
+        notify("开始：apt-get upgrade")
+        upgrade_warning = self._apt(
+            ["apt-get", *lock, "-y", "upgrade"], timeout=1800.0, choose_grub_pc=choose_grub_pc
+        )
+        notify("已完成：apt-get upgrade")
+        if upgrade_warning is not None:
+            warnings.append(upgrade_warning)
+        install_label = f"安装 {len(packages)} 个软件包"
+        notify(f"开始：{install_label}")
+        install_warning = self._apt(
+            ["apt-get", *lock, "install", "-y", "--no-install-recommends", *packages],
+            timeout=600.0,
+            choose_grub_pc=choose_grub_pc,
+        )
+        notify(f"已完成：{install_label}")
+        if install_warning is not None:
+            warnings.append(install_warning)
+        return tuple(warnings)
 
     def _apt(
         self,

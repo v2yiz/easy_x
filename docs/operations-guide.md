@@ -14,7 +14,7 @@
 已由 `bootstrap.sh` 安装的主机可直接用内置命令更新（等价于在安装目录里跑一遍 `bootstrap.sh`）：
 ```bash
 sudo easy_x upgrade              # 默认跟随 main
-sudo easy_x upgrade --ref v0.9.3 # 锁到发版 tag（每个发版都有 tag）
+sudo easy_x upgrade --ref v0.9.4 # 锁到发版 tag（每个发版都有 tag）
 ```
 `upgrade` 只原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，**不改** `/etc/easy_x/state.json`、证书与云端资源；完成后按需执行 `sudo easy_x apply`（仅本机重建）或 `sudo easy_x apply-cloud`（同步云端）。当前进程仍是旧代码，后续 `easy_x` 命令才走新版本。源码目录缺失 `bootstrap.sh`（例如不是经它安装）时会直接报错退出，请改用下面的 curl 入口。
 
@@ -31,7 +31,7 @@ sudo easy_x apply
 - **仅本机重建**：根据 `/etc/easy_x/state.json` 重新渲染并原子写入 Xray 代理核心配置、订阅产物，并重载核心与发布订阅事务。**不调用任何云端 API**。
 - **Skyline 加速**：`tcp_acceleration` 为 `skyline` 且加速已安装、运行内核 ≥ 6.12 时，`apply` 只重放 sysctl 与队列设置、重启加速单元，**不会重新下载源码/预编译包或执行 `install.sh`**；若运行态不健康，会先拉起单元，仍不健康则回落一次幂等重装（此时允许下载/编译）。**回落重装或自愈成功才清理待重启标记并移除 `easy_x-skyline-setup.service`；两次健康检查都失败会报错并保留待重启标记**。内核尚待升级时 `apply` 仍会触发内核安装。
 - **开机规则**：`apply` 会补装 `easy_x-probe-log.service`（开机在 UFW 之后重新插入 `GFW_CHK` 探测 LOG 规则），重启后无需手动重建探测规则。
-- **进度输出**：每完成一步打印一行 `已完成：…`，模式 1 的典型序列是：读取流量检查点 → 流量计数规则 → GFW 探针日志规则 → 重建代理配置 → 重启 `easy_x-xray.service` → 发布订阅并验收（`tcp_acceleration=skyline` 时会多一行 Skyline 调优，走检查点重放时末行是「按检查点重建并发布订阅」，模式 2 没有前两行）。进度写 stderr，stdout 仍只有最终结果或 `--json` 文档，因此长时间无新行时，最后一行就是当前正在执行的步骤。
+- **进度输出**：每完成一步打印一行 `已完成：…`，模式 1 的典型序列是：读取流量检查点 → 流量计数规则 → GFW 探针日志规则 → 重建代理配置 → 重启 `easy_x-xray.service` → 发布订阅并验收（`tcp_acceleration=skyline` 时会多一组 Skyline 调优：`开始：Skyline Speeder 调优` + 重装时的子步骤（停用旧实例 / 准备 release / 执行 `install.sh` / 验收）+ `已完成：Skyline Speeder 调优`，走检查点重放时末行是「按检查点重建并发布订阅」，模式 2 没有前两行）。进度写 stderr，stdout 仍只有最终结果或 `--json` 文档，因此长时间无新行时，最后一行就是当前正在执行的步骤。
 - **Caddy 就地换配置**：重载 Caddy 走 admin socket（`caddy reload --force`），只有 Caddy 未运行时才启动它；配置换下来不断开在途连接，也不会因为长连接排空而卡在 `systemctl` 上。Xray 仍是重启，会让当前中转连接断一次，客户端会自动重连。
 - **伪装站保留**：只要 `/var/www/easy_x/camouflage/index.html` 已存在，无论是首次生成的原型页面还是用户自定义的静态站点，后续维护均不会覆盖。
 - **熔断保底**：支持 `--blocked` 参数在保持 CDN 阻断的状态下重建本地配置与降级订阅。两个方向都是「检查点先行」：`--blocked` 先写 `blocked=true, enforced=false` 再改写运行态，`--unblock` 先写 `blocked=false, enforced=false` 再改写运行态；**解封或阻断成功后都会置 `enforced=true`**，因此 `enforced=false` 只表示「当前 `blocked` 目标尚未完整落实」，不再区分方向。未完成的目标（`enforced=false` 的两种组合：`true,false`、`false,false`）会被下一次 `cdn-traffic-sync`、无参 `apply` 或 `edit-sub` 按检查点重放一次（跨月时 `cdn-traffic-sync` 按新期解封，见 §6.2），**一旦收敛完成后的同步不会再重复重载 Xray/Caddy**。未传 `--blocked` 时也会读取 `/var/lib/easy_x/cdn-traffic.json`，按检查点的 `blocked` 目标保持阻断或重放解封，防止意外解封；若仅模式 1 因瞬时计数器读失败在配额未耗尽前被保护性熔断，确认环境正常后可执行 `sudo easy_x apply --unblock` 解除本机阻断（与 `--blocked` 互斥）。`--unblock` 会先比较检查点的 `period` 与当前 UTC 月份：跨月时允许解封并把检查点重置为新月份（`used_bytes=0, blocked=false`，成功解封后置 `enforced=true`），同月已达上限时仍拒绝解除。
@@ -146,7 +146,7 @@ sudo easy_x renew-cert
 
 ## 5. 订阅与多用户管理
 
-- **安装结束即披露**：`install` 在凭据收齐后按步骤逐行打印 `已完成：…` 进度，装完直接输出与 `show` 相同的订阅链接与节点 URI（`--json` 下为 `subscription_urls` / `node_uris`，`next` 给出复查提示），无需再手动执行 `show`；需要重新获取时随时 `sudo easy_x show`。
+- **安装结束即披露**：`install` 在凭据收齐后按步骤逐行打印进度，装完直接输出与 `show` 相同的订阅链接与节点 URI（`--json` 下为 `subscription_urls` / `node_uris`，`next` 给出复查提示），无需再手动执行 `show`；需要重新获取时随时 `sudo easy_x show`。表示服务的几段（服务器初始化 / 系统依赖安装）逐条打 `开始：…` 与 `已完成：…`（初始化里能细到 `apt-get update` / `apt-get upgrade` / 安装基础软件包 / 停止已存在的 Skyline 服务 / 下载校验 release / 执行 `install.sh`），其余步骤只打收尾的 `已完成：…`；进度一律写 stderr，所以长时间没新行时，最后一行就是当前正在执行的步骤。
 
 准备包含 `allowedTokens`、`nodes` 与可选 `cdnEdgeAddress` 的 JSON 文件后执行：
 ```bash
@@ -249,7 +249,7 @@ easy_x hellogfw --help
 | **报 `cloudflare record <fqdn> 不属于 easy_x`** | 该名字已有不带 `easy_x-managed` 注释的 DNS 记录（常见于旧工具或手工建的同名记录），默认拒绝覆盖。交互终端下重跑 `sudo easy_x install` / `sudo easy_x apply-cloud`，碰到该记录时会列出当前内容并询问是否接管，选 `y` 则覆盖并把它改成 `easy_x-managed` 归属记录（后续运行不再询问）；选 `n` 则保持原记录不变，请在 Cloudflare 控制台删除它或修改其注释。提示期间安装/收敛持有运行时写锁，并发的其它写命令会等锁直到超时（读命令不受影响）；模式 1 的流量守卫采样可能随之顺延一次。 |
 | **`uninstall` / `status` / `apply` 报 `invalid state document`** | `state.json` 被新契约拒绝，报错信息带违约字段名，按四类情形修正后重试：<br>① 外部节点 `path` 以 `/` 结尾或含空白/特殊字符：改为 `/xhttp-<随机串>` 这类无尾斜杠路径；<br>② 外部节点 `pbk` 不是合法 Reality 公钥：换成 43 字符 base64url 公钥；<br>③ `cdn_traffic_protection_gb <= 0`：改为正整数（默认 `985`）；<br>④ 节点名与本地节点冲突：重命名外部节点 `name`。`uninstall` 同样会读取 `state.json`，遇到拒绝时须先按提示修正再执行 `apply` / `uninstall`；若确定放弃本机状态文件，可先备份后删除 `/etc/easy_x/state.json`，再用 `sudo easy_x purge-cloud` 清理云端。 |
 | **命令报错 command not found** | 重新执行一次 `bootstrap.sh` 即可重建 `/usr/local/bin/easy_x` 启动脚本。 |
-| **`apply` / `install` 报 `systemctl … timed out after 60 seconds`** | 报错里已带完整命令行与单元名（例如 `systemctl reload-or-restart easy_x-xray.service timed out after 60 seconds`；超过 200 字符的命令行会截断并以 `…` 结尾）。每条 `systemctl` 命令都有 60 秒硬超时（Skyline 两个单元的 `disable --now` 给到 300 秒，因为上游 `-enable` 单元停用本身就要 60 秒量级），超时只表示 easy_x 不再等待，unit 的任务可能仍在系统里继续跑完：先 `systemctl status <unit>` 与 `journalctl -u <unit> -n 50` 看卡在哪一步，必要时 `systemctl list-jobs` 确认有没有排队/阻塞的任务；单元能正常 `active` 后重跑 `sudo easy_x apply` / `sudo easy_x install`（幂等）。`apply` 反复超时时按 §1.2 的进度行确认具体是哪一步；`install` 在服务器初始化完成前不打印进度行，此时报错里的命令行就是定位依据。 |
+| **`apply` / `install` 报 `systemctl … timed out after 60 seconds`** | 报错里已带完整命令行与单元名（例如 `systemctl reload-or-restart easy_x-xray.service timed out after 60 seconds`；超过 200 字符的命令行会截断并以 `…` 结尾）。每条 `systemctl` 命令都有 60 秒硬超时（Skyline 两个单元的 `disable --now` 给到 300 秒，因为上游 `-enable` 单元停用本身就要 60 秒量级），超时只表示 easy_x 不再等待，unit 的任务可能仍在系统里继续跑完：先 `systemctl status <unit>` 与 `journalctl -u <unit> -n 50` 看卡在哪一步，必要时 `systemctl list-jobs` 确认有没有排队/阻塞的任务；单元能正常 `active` 后重跑 `sudo easy_x apply` / `sudo easy_x install`（幂等）。`apply` 反复超时时按 §1.2 的进度行确认具体是哪一步；`install` 的服务器初始化阶段每步都有 `开始：…` / `已完成：…` 两行，卡在哪一步直接看最后一行。 |
 | **CloudFront 返回 502** | 检查云安全组是否放行回源 `443`；运行 `sudo easy_x renew-cert` 检查源站证书是否有效。 |
 | **CloudFront 返回 503** | 触发了 985 GiB 流量熔断保护。运行 `sudo easy_x status` 确认配额，可手动切到直连节点。 |
 | **Reality 直连失败或静默回落伪装站** | 服务端开启了 2 分钟时间窗校验，客户端与服务端时钟偏差超过 2 分钟会回落伪装站。运行 `timedatectl status` 核对 VPS NTP 同步，并开启客户端设备自动校时。 |
