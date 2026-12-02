@@ -367,8 +367,13 @@ def run_install(
                 compared.append(
                     ("cf_origin_domain", identity.cf_origin_domain, request.cf_origin_domain)
                 )
+            # 模式 1 的 identity 从一开始就带全字段：saved 为空只可能是上次选了不部署订阅，
+            # 这时续装改选部署会让订阅域名绕过比对（建出的 DNS 记录无人认领），按不一致处理。
+            strict = spec.cdn_provider == "none"
             mismatched = [
-                name for name, saved, current in compared if saved is not None and saved != current
+                name
+                for name, saved, current in compared
+                if saved != current and (strict or saved is not None)
             ]
             if mismatched:
                 raise StateError(

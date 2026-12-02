@@ -397,6 +397,27 @@ def test_install_resume_allows_a_mode_one_node_domain_change(tmp_path: Path) -> 
     assert result.state.vless_uuid == _RESUME_UUID
 
 
+def test_install_resume_rejects_enabling_the_subscription_halfway(tmp_path: Path) -> None:
+    """首次选「不部署订阅」中断后续装改选部署：域名不在 identity 里，不算一致。"""
+    host = _Host(tmp_path)
+    protocol = ProtocolId.REALITY
+    host.state_store.save_identity(
+        InstallIdentity(
+            protocol=protocol,
+            cf_zone="example.com",
+            vless_uuid=_RESUME_UUID,
+            vless_path="/resumed",
+            direct_domain="direct.example.com",
+            reality_short_id="abcd1234",
+        )
+    )
+    host.state_store.save_progress(_progress(protocol, ()))
+
+    with pytest.raises(StateError, match="cleanup-partial"):
+        _install(host, protocol)
+    assert host.cloudflare.calls == []
+
+
 def test_install_registers_and_uninstall_removes_the_probe_log_unit(
     tmp_path: Path,
 ) -> None:

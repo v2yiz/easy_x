@@ -15,7 +15,7 @@
 已由 `bootstrap.sh` 安装的主机可直接用内置命令更新（等价于在安装目录里跑一遍 `bootstrap.sh`）：
 ```bash
 sudo easy_x upgrade              # 默认跟随 main
-sudo easy_x upgrade --ref v0.10.1 # 锁到发版 tag（每个发版都有 tag）
+sudo easy_x upgrade --ref v0.11.1 # 锁到发版 tag（每个发版都有 tag）
 ```
 `upgrade` 只原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，**不改** `/etc/easy_x/state.json`、证书与云端资源；完成后按需执行 `sudo easy_x apply`（仅本机重建）或 `sudo easy_x apply-cloud`（同步云端）。当前进程仍是旧代码，后续 `easy_x` 命令才走新版本。源码目录缺失 `bootstrap.sh`（例如不是经它安装）时会直接报错退出，请改用下面的 curl 入口。
 
@@ -97,7 +97,7 @@ sudo easy_x apply-cloud
 - **时区与时间同步**：初始化会 `timedatectl set-timezone Asia/Shanghai`、`timedatectl set-ntp true` 并 `systemctl enable --now systemd-timesyncd`。Reality 有 2 分钟抗重放窗口，服务端时钟漂移会直接让直连握手静默回落到伪装站，所以这是基线的一部分（`set-ntp` 失败不中止，时区与单元启用失败会报错）。
 - **低配服务器**：内存小于标准阈值时自动按需在 `/etc/fstab` 配置 Swap，降低升级或证书操作时的内存压力。
 - **SSH 端口迁移（运维命令 `easy_x init`）**：`install` 不碰 SSH 端口，首次初始化沿用当前端口；需要迁端口时运行 `sudo easy_x init`，它会问三选一——`1` 迁到 `22222`（回车默认，减少 22 端口的扫描噪音）、`2` 保持现状（按 `sshd -T` 检测到的当前端口原样保留，不写 drop-in）、`3` 手工输入。手工输入要求 `1024-65535`，并拒绝 `1-1023` 特权端口、easy_x 自己要绑的端口（`443`/`9443`/`10086`）、常见服务端口（`3306`/`6379`/`5432`/`8080`/`8443`/`9200`/`27017` 等）以及本机已被其它服务监听的端口（sshd 自己已在听的端口除外，选它监听上等价于保持现状，但仍会写 drop-in 并把端口固定进标记；`run_init` 与 `change_ssh_port` 也会在放行前再挡一次已被占用的端口）。迁移完成后会**轮询确认新端口真的在监听**（15 × 0.2s）：`sshd` reload 后如果没绑上，会自动回滚 drop-in、再 reload 恢复旧端口并报错，不会留下"配置写了但没人监听"的状态。端口一确认生效就先写进 `host-init.json` 再做一次完整复核，所以即使后续某项不变量（例如 UFW 被关掉）报错，标记与 `/etc/ssh/sshd_config.d/99-easy_x-port.conf` 仍然一致，下一次 `install`/`apply` 不会被端口不一致挡住；中断留下的"drop-in 已换、标记没换"也可以用 `sudo easy_x init` 选"保持现状"按实际监听端口修好。已初始化主机上 `init` 平时只做端口迁移，加 `--force` 则按当前版本常量重放整条基线（apt/时区/sysctl 文件/UFW 默认策略/Fail2ban jail），加速模式沿用标记、端口“保持现状”时按标记端口重放；基线校验不通过时 `install`/`apply` 会拒绝并提示用它修复，但它也会把手改过的 sysctl 值改回常量。`install` 与 `init` 都没有非交互模式：没有终端就直接拒绝运行。迁移成功后按提示**保持当前会话、另开一个终端** `ssh -p <新端口> <用户>@<IP>` 验证，确认可达再关旧会话——改端口不需要再执行 `apply`（UFW 与 Fail2ban 已同步）。
-- **中断残留的处理**：`install` 发现 `/var/lib/easy_x/install-progress.json` 时，在收集任何部署信息之前先问三选一——`1` 继续上次安装（回车默认，保留已完成的步骤、证书与云端资源，域名必须与上次一致）、`2` 清理本机残留后重新安装（只回滚本机步骤，云端资源保留）、`3` 取消（不改动机器）。选 `2` 但回滚本身失败时会中止，并列出失败步骤：此时受管状态（`install-progress.json` / `install-identity.json`）已被移除，`cleanup-partial` 不再适用，按列出的步骤手工处理后重跑 `sudo easy_x install`（按全新安装收敛）。非交互入口仍只有 `cleanup-partial --yes`。
+- **中断残留的处理**：`install` 发现 `/var/lib/easy_x/install-progress.json` 时，在收集任何部署信息之前先问三选一——`1` 继续上次安装（回车默认，保留已完成的步骤、证书与云端资源，域名必须与上次一致，中途改选「部署订阅」也按不一致处理，只能重装）、`2` 清理本机残留后重新安装（只回滚本机步骤，云端资源保留）、`3` 取消（不改动机器）。选 `2` 但回滚本身失败时会中止，并列出失败步骤：此时受管状态（`install-progress.json` / `install-identity.json`）已被移除，`cleanup-partial` 不再适用，按列出的步骤手工处理后重跑 `sudo easy_x install`（按全新安装收敛）。非交互入口仍只有 `cleanup-partial --yes`。
 - **是否部署订阅（安装问答）**：模式选择后立即问二选一——`1` 部署（回车默认，后续照旧问订阅域名/订阅名称/访问密码并发布订阅产物）、`2` 不部署。选 `2` 后不再问订阅名称与访问密码（模式 1 连订阅域名也不问，模式 2 的订阅域名仍要填，因为它兼作 CloudFront 节点域名），Caddyfile 不再渲染 `/subscribe` / `/sub`；模式 1 因此只剩一个站点、一张证书、一条 `A` 记录，安装结束只输出节点 URI；结果写入 `state.json` 的 `deploy_subscription`，后续 `apply` / `renew-cert` / `apply-cloud` / `show` 都按它执行，`edit-sub` 会拒绝。已部署后想换成不部署（或反向）只能重装。
 - **CDN 优选前缀（安装问答）**：订阅字段收集阶段会给出一个现生成的 10 位前缀（首位小写字母，其后小写字母或数字）——回车采用，也可自己输入（非法则重问）；它按拓扑拼上固定后缀（模式 2 `cloudfront.182682.xyz`、模式 3 `cloudflare.182682.xyz`）写入订阅配置的 `cdnEdgeAddress`（只更换客户端连接地址，SNI 与 `Host` 仍是节点域名）；模式 1 不问也不下发 `cdnEdgeAddress`。想换成别的优选域名用 `sudo easy_x edit-sub` 改 `cdnEdgeAddress`。
 - **定时重启策略**：`install` 在凭据收齐后问三选一——`1` 每天凌晨 4 点重启（回车默认）、`2` 自定义 `0-23` 点、`3` 不配置；`--reboot-hour <0-23>` 可跳过这条提问直接指定。定时器只在 `install` 里创建，`init` / `apply` 不重复提问也不会改动已安装的定时器。

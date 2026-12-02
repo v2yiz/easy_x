@@ -36,7 +36,7 @@ def test_module_entrypoint_prints_the_version_banner() -> None:
 
 
 def test_release_version_is_consistent_across_metadata_files() -> None:
-    """A release must bump pyproject, DEFAULT_VERSION and uv.lock together."""
+    """A release must bump pyproject, DEFAULT_VERSION, uv.lock and the upgrade example."""
     root = Path(__file__).resolve().parents[2]
     declared = re.search(
         r'^version = "([^"]+)"',
@@ -49,6 +49,9 @@ def test_release_version_is_consistent_across_metadata_files() -> None:
     lock = (root / "uv.lock").read_text(encoding="utf-8")
     assert f'DEFAULT_VERSION = "{version}"' in app
     assert f'name = "easy-x"\nversion = "{version}"' in lock
+    # 运维手册的 upgrade 示例也要跟着发版走，否则用户按文档会装回上一个 tag。
+    guide = (root / "docs" / "operations-guide.md").read_text(encoding="utf-8")
+    assert f"sudo easy_x upgrade --ref v{version}" in guide
 
 
 def test_bootstrap_script_syntax_and_help_are_rootless() -> None:
