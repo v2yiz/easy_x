@@ -124,7 +124,7 @@ def apply_cdn_traffic_state(
     """
     checkpoint = replace(usage, blocked=blocked, enforced=False)
     save_traffic_usage(container, checkpoint)
-    write_userinfo(container, checkpoint, limit_bytes_for(state))
+    write_userinfo(container, state, checkpoint)
     container.write_proxy_config(state, blocked=blocked)
     container.systemd.reload_or_restart(container.proxy_unit(state))
     published = publish_subscription_transaction(
@@ -149,16 +149,18 @@ def period_end_epoch(period: str) -> int:
     return int(datetime(year, month, 1, tzinfo=timezone.utc).timestamp())
 
 
-def write_userinfo(container: ServiceContainer, usage: TrafficUsage, limit_bytes: int) -> None:
+def write_userinfo(container: ServiceContainer, state: State, usage: TrafficUsage) -> None:
     """Publish the subscription-userinfo header: GiB-scaled usage with month-end expiry.
 
     客户端按二进制 GiB 换算显示，所以把十进制字节按 10^9 → 2^30 等比映射，进度比例不变；
-    末尾不带换行，避免把 Caddy 的响应头撑断。
+    末尾不带换行，避免把 Caddy 的响应头撑断。未部署订阅时 Caddyfile 不引用这个文件，不再维护。
     """
+    if not state.deploy_subscription:
+        return
     used = usage.used_bytes
     display_used = used // 10**9 * 2**30 + (used % 10**9) * 2**30 // 10**9
     payload = (
-        f"upload=0; download={display_used}; total={limit_bytes}; "
+        f"upload=0; download={display_used}; total={limit_bytes_for(state)}; "
         f"expire={period_end_epoch(usage.period)}"
     )
     path = container.userinfo_file()
@@ -235,7 +237,7 @@ def sync_cdn_traffic(container: ServiceContainer, state: State) -> TrafficGuardO
         else:
             # Nothing to switch: this successful sample completes the current target.
             usage = replace(usage, enforced=True)
-            write_userinfo(container, usage, limit_bytes)
+            write_userinfo(container, locked_state, usage)
             save_traffic_usage(container, usage)
         return TrafficGuardOutcome(usage=usage, limit_bytes=limit_bytes, transition=transition)
 

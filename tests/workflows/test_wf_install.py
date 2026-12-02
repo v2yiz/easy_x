@@ -300,6 +300,25 @@ def test_install_mode_one_rejects_subscription_domain_collisions(
     assert not host.paths.install_progress_file.exists()
 
 
+def test_install_rejects_a_subscription_domain_when_nothing_serves_it(
+    tmp_path: Path,
+) -> None:
+    """入口就拒绝：否则会先签第二张证书，到写 state.json 时才回滚。"""
+    host = _Host(tmp_path)
+    _init(host)
+    with pytest.raises(ValidationError, match="未部署订阅"):
+        install.run_install(
+            host.container,
+            _request(
+                ProtocolId.REALITY,
+                deploy_subscription=False,
+                subscription_domain="sub.example.com",
+            ),
+        )
+    assert host.cloudflare.calls == []
+    assert not host.paths.install_progress_file.exists()
+
+
 def test_install_mode_one_allows_direct_equal_to_origin(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     result = _install(

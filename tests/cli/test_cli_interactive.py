@@ -11,6 +11,7 @@ import pytest
 
 from easy_x.cli.app import main
 from easy_x.domain.constants import (
+    CERTBOT_LINEAGE_DIRECT,
     TOKEN_VALUE_RE,
 )
 from easy_x.domain.models import (
@@ -44,6 +45,7 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
         lines=[
             "2",  # 加速模式 bbr
             "3",  # 部署模式 reality-cloudflare
+            "1",  # 订阅部署：部署
             "example.com",
             "direct.example.com",
             "node.example.com",
@@ -125,6 +127,7 @@ def test_install_interactive_cloudfront_skips_cf_node_domain_auto_detects_ip_and
             "9",  # 非法编号 -> 重新提问
             "reality-foo",  # 不再接受协议名 -> 再次重新提问
             "2",  # reality-cloudfront
+            "1",  # 订阅部署：部署
             "bad-zone",  # invalid fqdn -> retries
             "example.com",
             "direct.example.com",
@@ -211,6 +214,7 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
         lines=[
             "2",  # 加速模式 bbr
             "3",  # 部署模式 reality-cloudflare
+            "1",  # 订阅部署：部署
             "example.com",
             "direct.example.com",
             "node.example.com",
@@ -279,6 +283,7 @@ def test_install_interactive_cloudfront_accepts_all_defaults_and_autogenerates_o
         lines=[
             "2",  # 加速模式 bbr
             "2",  # mode 2 (reality-cloudfront)
+            "1",  # 订阅部署：部署
             "example.com",  # cf_zone
             "",  # default direct_domain ("direct.example.com")
             "",  # default subscription_domain ("sub.example.com")
@@ -380,6 +385,7 @@ def test_install_interactive_reality_accepts_mode_and_field_defaults(
         lines=[
             "2",  # 加速模式 bbr
             "",  # 部署模式：回车走默认 1 (reality)
+            "1",  # 订阅部署：部署
             "example.com",  # cf_zone
             "",  # default direct_domain ("direct.example.com")
             "",  # default subscription_domain ("sub.example.com")
@@ -445,6 +451,7 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
         lines=[
             "2",  # 加速模式 bbr
             "3",  # 部署模式 reality-cloudflare
+            "1",  # 订阅部署：部署
             "example.com",
             "",  # default direct_domain ("direct.example.com")
             "",  # default cf_node_domain ("node.example.com")
@@ -491,6 +498,7 @@ def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> No
         lines=[
             "2",  # 加速模式 bbr
             "3",  # 部署模式 reality-cloudflare
+            "1",  # 订阅部署：部署
             "example.com",
             "",  # default direct_domain ("direct.example.com")
             "",  # default cf_node_domain ("node.example.com")
@@ -551,6 +559,7 @@ def test_install_interactive_reprompts_when_the_token_table_has_an_invalid_usern
         lines=[
             "2",  # 加速模式 bbr
             "3",  # 部署模式 reality-cloudflare
+            "1",  # 订阅部署：部署
             "example.com",
             "direct.example.com",
             "node.example.com",
@@ -593,6 +602,7 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
         lines=[
             "2",  # 加速模式 bbr
             "3",  # 部署模式 reality-cloudflare
+            "1",  # 订阅部署：部署
             "example.com",
             "",  # default direct_domain ("direct.example.com")
             "",  # default cf_node_domain ("node.example.com")
@@ -635,6 +645,7 @@ def _fresh_install_lines(acceleration_answer: str, *extra: str) -> list[str]:
         acceleration_answer,
         *extra,
         "3",
+        "1",  # 订阅部署：部署
         "example.com",
         "direct.example.com",
         "node.example.com",
@@ -903,6 +914,7 @@ def test_init_requires_a_terminal(tmp_path: Path) -> None:
 # 已初始化主机上安装：不再问加速模式，问答只剩部署字段。
 _MODE_TWO_FIELDS = [
     "3",
+    "1",  # 订阅部署：部署
     "example.com",
     "direct.example.com",
     "node.example.com",
@@ -1370,10 +1382,10 @@ def test_install_rejects_a_malformed_cdn_edge_prefix_and_keeps_the_typed_one(
     io = _FakeIO(
         tty=True,
         lines=[
-            *fields[:8],
+            *fields[:9],
             "ABC1234567",  # 大写 + 非 10 位 -> 报错重问
             "kz9z8y7x6w",
-            *fields[9:],
+            *fields[10:],
             "",
         ],
         secrets=[_CF_TOKEN],
@@ -1415,3 +1427,130 @@ def test_purge_cloud_needs_a_scope_without_a_terminal_or_flags(tmp_path: Path) -
     assert code == 2
     assert "purge-cloud 需要 --zone 或 --all" in json.loads(out.getvalue())["error"]
     assert host.calls.entries == []
+
+
+# 不部署订阅：确认后跳过订阅名称/访问密码，模式 1 连订阅域名都不问。
+_NO_SUBSCRIPTION_ANSWERS: list[tuple[ProtocolId, list[str], list[str]]] = [
+    # 模式 1：根域名 → 直连域名 → 直连节点名 → IPv4 → 定时重启 → 收尾菜单。
+    (ProtocolId.REALITY, ["1", "2", "example.com", "", "", "203.0.113.10", "1", ""], [_CF_TOKEN]),
+    # 模式 2：订阅域名仍在（兼作 CloudFront 节点域名），但不再问订阅名与密码。
+    (
+        ProtocolId.REALITY_CLOUDFRONT,
+        ["2", "2", "example.com", "", "", "", "", "", "203.0.113.10", _AWS_KEY, "1", ""],
+        [_CF_TOKEN, _AWS_SECRET],
+    ),
+    # 模式 3：订阅域名/名称/密码全部不问。
+    (
+        ProtocolId.REALITY_CLOUDFLARE,
+        ["3", "2", "example.com", "", "", "", "", "", "203.0.113.10", "1", ""],
+        [_CF_TOKEN],
+    ),
+]
+
+
+@pytest.mark.parametrize(("protocol", "answers", "secrets"), _NO_SUBSCRIPTION_ANSWERS)
+def test_install_without_subscription_prints_only_node_links(
+    tmp_path: Path, protocol: ProtocolId, answers: list[str], secrets: list[str]
+) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    host.http.subscribe_closed = True
+    io = _FakeIO(tty=True, lines=answers, secrets=secrets)
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "订阅名称" not in rendered
+    assert "订阅访问密码" not in rendered
+    # 模式 2 的订阅域名兼作 CloudFront 节点域名，只有模式 1 能整个省掉。
+    assert ("订阅域名" in rendered) is (protocol is ProtocolId.REALITY_CLOUDFRONT)
+    state = host.state_store.load_state()
+    assert state.protocol is protocol
+    assert state.deploy_subscription is False
+    assert state.subscription_domain == (
+        "sub.example.com" if protocol is ProtocolId.REALITY_CLOUDFRONT else None
+    )
+    caddyfile = host.paths.caddy_config.read_text(encoding="utf-8")
+    assert "@easy_x_sub" not in caddyfile
+    assert "/subscribe" not in caddyfile
+    payload = json.loads(out.getvalue())
+    assert payload["subscription_urls"] == {}
+    assert len(payload["node_uris"]) == (1 if protocol is ProtocolId.REALITY else 2)
+    io.assert_all_lines_consumed()
+
+
+def test_without_subscription_skips_the_subscription_site_and_certificate(
+    tmp_path: Path,
+) -> None:
+    """模式 1 不部署订阅：不建订阅域名 DNS、不签第二张证书，show 只给节点。"""
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    # 订阅端点从未渲染过：本机验收必须探到 404，而不是 Token 鉴权的 403。
+    host.http.subscribe_closed = True
+    answers = ["1", "2", "example.com", "", "", "203.0.113.10", "1", ""]
+    io = _FakeIO(tty=True, lines=answers, secrets=[_CF_TOKEN])
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=StringIO(),
+        stderr=StringIO(),
+    )
+
+    assert code == 0
+    upserts = [entry for entry in host.calls.entries if entry.startswith("cloudflare.upsert:")]
+    assert upserts == ["cloudflare.upsert:direct.example.com"]
+    issued = [entry for entry in host.calls.entries if entry.startswith("certbot.issue:")]
+    assert issued == [f"certbot.issue:{CERTBOT_LINEAGE_DIRECT}"]
+    show_code, show_out, show_err = _run(["show"], host=host)
+    assert show_code == 0, show_err
+    assert "订阅（" not in show_out
+    assert "订阅：未部署" in show_out
+    assert show_out.count("节点：") == 1
+    apply_code, apply_out, apply_err = _run(["apply"], host=host)
+    assert apply_code == 0, apply_err
+    assert "本地配置已更新（未部署订阅）" in apply_out
+    assert not (host.paths.subscription_dir / "mihomo.yaml").exists()
+
+    cloud_code, cloud_out, cloud_err = _run(
+        ["apply-cloud"], host=host, env={"EASY_X_CF_TOKEN": _CF_TOKEN}
+    )
+    assert cloud_code == 0, cloud_err
+    assert "直连域名：direct.example.com" in cloud_out
+    assert "订阅域名" not in cloud_out
+    assert "None" not in cloud_out
+
+    # 交互式 edit-sub 在提问之前就拒绝：不能先让用户录完再报错。
+    edit_io = _FakeIO(tty=True)
+    interactive_err = StringIO()
+    interactive_code = main(
+        ["edit-sub"],
+        container=host.container,
+        is_root=lambda: True,
+        io=edit_io,
+        stdout=StringIO(),
+        stderr=interactive_err,
+    )
+    assert interactive_code == 4
+    assert "未部署订阅" in interactive_err.getvalue()
+    assert edit_io.written == []
+
+    config = tmp_path / "subscription.json"
+    config.write_text(
+        json.dumps({"allowedTokens": {"bob": "bob-token-12345"}, "nodes": []}), encoding="utf-8"
+    )
+    edit_code, edit_out, _ = _run(["edit-sub", "--config-file", str(config), "--json"], host=host)
+    assert edit_code == 4
+    assert "未部署订阅" in json.loads(edit_out)["error"]

@@ -455,6 +455,8 @@ _MODE_DESCRIPTIONS: Mapping[ProtocolId, str] = {
     ),
 }
 
+_DEFAULT_SUB_DOWNLOAD_NAME = "EASY-X"
+
 _PROMPTED_FIELDS: tuple[tuple[str, str, str, str | None], ...] = (
     ("cf_zone", "Cloudflare 根域名（如 example.com）", "always", None),
     ("direct_domain", "直连域名（一级子域名，如 direct.example.com）", "reality", None),
@@ -477,7 +479,7 @@ _PROMPTED_FIELDS: tuple[tuple[str, str, str, str | None], ...] = (
         "sub_download_name",
         "订阅名称（客户端显示的订阅名，不带后缀，仅字母/数字/._-，如 EASY-X）",
         "always",
-        "EASY-X",
+        _DEFAULT_SUB_DOWNLOAD_NAME,
     ),
 )
 
@@ -499,6 +501,7 @@ class InstallAnswers:
     """Every value the install prompt layer collects before the workflow runs."""
 
     protocol: ProtocolId
+    deploy_subscription: bool
     fields: Mapping[str, str]
     cdn_edge_address: str | None
     cf_token: SecretStr
@@ -584,6 +587,18 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
             break
         io.write("输入无效：请输入 1、2 或 3\n")
     spec = get_topology(protocol)
+    # 订阅部署开关决定后面“订阅域名/订阅名称/访问密码”三问是否出现，所以紧跟模式选择。
+    io.write(
+        "是否部署订阅：\n"
+        "  1. 部署（默认；订阅链接用 Token 鉴权，客户端可一键导入）\n"
+        "  2. 不部署（不建订阅站点与订阅证书，安装结束只输出节点链接）\n"
+    )
+    while True:
+        choice = io.read_line("订阅部署（1-2，默认 1）: ").strip() or "1"
+        if choice in {"1", "2"}:
+            break
+        io.write("输入无效：请输入 1 或 2\n")
+    deploy_subscription = choice == "1"
     detected_ipv4: str | None = None
     if http is not None:
         for url in ("https://api.ipify.org", "https://ipv4.icanhazip.com", "https://v4.ident.me"):
@@ -632,6 +647,12 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
             or (kind == "reality" and spec.direct_reality)
             or (kind == "cloudfront" and spec.cdn_provider == "cloudfront")
         )
+        if not deploy_subscription and (
+            name == "sub_download_name"
+            or (name == "subscription_domain" and spec.cdn_provider == "none")
+        ):
+            # 不部署订阅：订阅名与模式 1 的订阅域名都不再需要。
+            applicable = False
         if not applicable:
             continue
         zone = fields.get("cf_zone")
@@ -641,9 +662,13 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
             else tty_default
         )
         fields[name] = prompt_text(io, label, default=default, validator=field_validators[name])
+    fields.setdefault("sub_download_name", _DEFAULT_SUB_DOWNLOAD_NAME)
     # 订阅访问密码允许粘贴多行 JSON，与 IPv4 一并在字段循环之后按固定顺序处理。
-    owner_tokens: dict[str, SecretStr] | None = None
-    buffered = _read_token_answer(io)
+    # 不部署订阅时不问密码：内部仍生成一个 Token，状态结构与卸载/恢复都需要它。
+    owner_tokens: dict[str, SecretStr] | None = (
+        None if deploy_subscription else {"owner": SecretStr(secrets.token_urlsafe(24))}
+    )
+    buffered = _read_token_answer(io) if deploy_subscription else ""
     while owner_tokens is None:
         candidate = buffered.strip()
         if not candidate:
@@ -733,6 +758,7 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         fields["cf_origin_domain"] = fields["direct_domain"]
     return InstallAnswers(
         protocol=protocol,
+        deploy_subscription=deploy_subscription,
         fields=fields,
         cdn_edge_address=cdn_edge_address,
         cf_token=cf_token,

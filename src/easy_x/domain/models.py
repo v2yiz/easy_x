@@ -188,6 +188,7 @@ class State:
     scheduled_reboot_enabled: bool
     vless_uuid: str
     vless_path: str
+    deploy_subscription: bool = True
     scheduled_reboot_hour: int | None = None
     cf_node_domain: str | None = None
     cf_node_prefix: str | None = None
@@ -220,7 +221,9 @@ class State:
                 raise StateError("scheduled reboot hour must be 0..23 when reboots are enabled")
         elif self.scheduled_reboot_hour is not None:
             raise StateError("scheduled reboot hour must be null when reboots are disabled")
-        required = required_state_fields(self.protocol)
+        required = required_state_fields(
+            self.protocol, deploy_subscription=self.deploy_subscription
+        )
         for name in required:
             value = getattr(self, name)
             if value is None:
@@ -278,6 +281,8 @@ class State:
         # Local import keeps this module free of a models <-> validators import cycle.
         from easy_x.domain import validators as v
 
+        # deploy_subscription 后加：旧文档没有这个键时按“已部署订阅”读，不必升 schema。
+        raw = {"deploy_subscription": True, **raw}
         try:
             v.reject_unknown_keys(
                 raw, {field.name for field in fields(cls)}, "state document", error=StateError
@@ -308,6 +313,9 @@ class State:
                 mihomo_template_snapshot=_as_str(raw, "mihomo_template_snapshot"),
                 scheduled_reboot_enabled=v.parse_bool(
                     raw, "scheduled_reboot_enabled", label="state document"
+                ),
+                deploy_subscription=v.parse_bool(
+                    raw, "deploy_subscription", label="state document"
                 ),
                 cf_node_domain=_optional_fqdn(raw, "cf_node_domain"),
                 cf_node_prefix=(

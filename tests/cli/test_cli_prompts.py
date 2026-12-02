@@ -25,10 +25,11 @@ from tests.cli.support import (
     _run,
 )
 
-# 模式 3：加速模式（仅未初始化主机问）→ 部署模式 → 根域名 → 直连域名 → 节点域名
-# → 两个节点名 → 订阅名 → Owner Token → IPv4 → 定时重启策略；CF Token 走不回显输入。
+# 模式 3：加速模式（仅未初始化主机问）→ 部署模式 → 是否部署订阅 → 根域名 → 直连域名
+# → 节点域名 → 两个节点名 → 订阅名 → Owner Token → IPv4 → 定时重启策略；CF Token 走不回显输入。
 _CLOUDFLARE_ANSWERS = [
     "3",
+    "1",  # 订阅部署：部署
     "example.com",
     "direct.example.com",
     "node.example.com",
@@ -44,6 +45,7 @@ _CLOUDFLARE_ANSWERS = [
 # 模式 2 把节点域名换成一个订阅域名，并在 CF Token 之后额外收 AWS 凭据。
 _CLOUDFRONT_ANSWERS = [
     "2",
+    "1",  # 订阅部署：部署
     "example.com",
     "direct.example.com",
     "sub.example.com",
@@ -59,6 +61,7 @@ _CLOUDFRONT_ANSWERS = [
 # 模式 1 不问 CDN 节点域名/名称、CDN 优选前缀与 AWS 凭据。
 _REALITY_ANSWERS = [
     "1",
+    "1",  # 订阅部署：部署
     "example.com",
     "direct.example.com",
     "sub.example.com",

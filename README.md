@@ -62,6 +62,7 @@ sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/m
 - **交互选项**：所有参数均在问答中输入，核心选项如下：
   - **TCP 加速**：`1` skyline（默认）/ `2` bbr / `3` 不加速
   - **部署模式**：`1` 纯 Reality（默认）/ `2` Reality + CloudFront / `3` Reality + CloudFlare
+  - **是否部署订阅**：`1` 部署（默认）/ `2` 不部署（不问订阅名称与访问密码，模式 1 连订阅域名也不问，不建订阅站点与订阅证书，安装结束只输出节点链接）
   - **CDN 优选前缀**：自动生成 10 位随机前缀（回车采用，按模式拼成 `cdnEdgeAddress`；模式 1 不问）
   - **定时重启**：`1` 每天 04:00（默认）/ `2` 自定义小时 / `3` 不配置（也可用 `--reboot-hour <0-23>` 指定）
 - **安装后重启**：安装成功后**必须重启一次**使内核与加速生效，结束时可选立即重启或稍后手动重启。
@@ -73,7 +74,7 @@ sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/m
 
 ## 客户端导入
 
-安装结束（`easy_x install`）会直接打印订阅链接与节点 URI，复制订阅链接导入客户端即可。需要重新查看时执行：
+安装结束（`easy_x install`）会直接打印订阅链接与节点 URI，复制订阅链接导入客户端即可。安装时选择**不部署订阅**则只打印节点 URI（没有订阅链接，事后也不能用 `edit-sub` 补）。需要重新查看时执行：
 
 ```bash
 sudo easy_x show

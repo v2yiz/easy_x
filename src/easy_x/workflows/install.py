@@ -97,6 +97,7 @@ class InstallRequest:
     ssh_port: int | None = None
     scheduled_reboot_enabled: bool = False
     scheduled_reboot_hour: int | None = None
+    deploy_subscription: bool = True
     camouflage_archetype: CamouflageArchetype = "studio"
     camouflage_seed: int = 1
     verify_public: bool = False
@@ -117,6 +118,7 @@ class InstallRequest:
         camouflage: CamouflageArchetype,
         camouflage_seed: int,
         verify_public: bool,
+        deploy_subscription: bool = True,
         tcp_acceleration: TcpAcceleration | None = None,
         ssh_port: int | None = None,
     ) -> "InstallRequest":
@@ -147,6 +149,7 @@ class InstallRequest:
             ssh_port=ssh_port,
             scheduled_reboot_enabled=scheduled_reboot_hour is not None,
             scheduled_reboot_hour=scheduled_reboot_hour,
+            deploy_subscription=deploy_subscription,
             camouflage_archetype=camouflage,
             camouflage_seed=camouflage_seed,
             verify_public=verify_public,
@@ -269,14 +272,20 @@ def run_install(
         )
         aws_credentials(request)
     elif spec.cdn_provider == "none":
-        if subscription_domain is None:
-            raise ValidationError(f"{request.protocol.value} 需要订阅域名")
-        subscription_domain = validate_fqdn(subscription_domain, field_name="subscription_domain")
-        validate_subscription_domain_conflict(
-            subscription_domain=subscription_domain,
-            cf_origin_domain=None,
-            direct_domain=direct_domain,
-        )
+        if not request.deploy_subscription:
+            if subscription_domain is not None:
+                raise ValidationError(f"{request.protocol.value} 未部署订阅时不使用订阅域名")
+        else:
+            if subscription_domain is None:
+                raise ValidationError(f"{request.protocol.value} 需要订阅域名")
+            subscription_domain = validate_fqdn(
+                subscription_domain, field_name="subscription_domain"
+            )
+            validate_subscription_domain_conflict(
+                subscription_domain=subscription_domain,
+                cf_origin_domain=None,
+                direct_domain=direct_domain,
+            )
     request = replace(
         request,
         vps_public_ipv4=validate_ipv4(request.vps_public_ipv4),
@@ -470,7 +479,7 @@ def run_install(
                     progress, f"cloudflare:dns:{cf_node_domain}"
                 )
                 notify("已完成：CDN 节点 DNS 记录")
-            else:
+            if spec.cdn_provider == "none" and request.deploy_subscription:
                 assert request.subscription_domain is not None  # 入口已校验
                 container.cloudflare.upsert_dns_record(
                     token,
@@ -521,11 +530,12 @@ def run_install(
                     if spec.cdn_provider == "cloudflare"
                     else request.subscription_domain
                 )
-                if cdn_lineage_domain is None:
+                if cdn_lineage_domain is None and request.deploy_subscription:
                     raise ConfigError(f"{request.protocol.value} 缺少第二张证书的域名")
-                container.certbot.issue_or_renew_dns_cf(
-                    CERTBOT_LINEAGE_CDN, (cdn_lineage_domain,), cf_token=token
-                )
+                if cdn_lineage_domain is not None:
+                    container.certbot.issue_or_renew_dns_cf(
+                        CERTBOT_LINEAGE_CDN, (cdn_lineage_domain,), cf_token=token
+                    )
             notify("已完成：TLS 证书签发")
             if spec.cf_rule_kind == "transform_rule_header":
                 if cloud.origin_header_secret is None:
@@ -574,6 +584,7 @@ def run_install(
                 "sub_download_name": validate_sub_download_name(request.sub_download_name),
                 "owner_token": request.owner_token.reveal(),
                 "subscription_config": request.subscription_config.to_json_dict(),
+                "deploy_subscription": request.deploy_subscription,
                 "mihomo_template_snapshot": store.load_template_text(
                     container.templates_dir, "mihomo.yaml"
                 ),
@@ -594,9 +605,10 @@ def run_install(
                         ),
                     }
                 )
-            if spec.cdn_provider in {"cloudfront", "none"}:
-                if request.subscription_domain is None:
-                    raise ConfigError(f"{request.protocol.value} 缺少订阅域名")
+            if (
+                spec.cdn_provider in {"cloudfront", "none"}
+                and request.subscription_domain is not None
+            ):
                 payload["subscription_domain"] = validate_fqdn(
                     request.subscription_domain, field_name="subscription_domain"
                 )
@@ -702,7 +714,9 @@ def run_install(
             )
             container.systemd.enable_and_start(container.proxy_unit(state))
             notify("已完成：代理服务启动")
-            if spec.traffic_guard and not container.fs.exists(container.userinfo_file()):
+            if spec.traffic_guard and state.deploy_subscription and not container.fs.exists(
+                container.userinfo_file()
+            ):
                 limit_bytes = DEFAULT_CDN_TRAFFIC_PROTECTION_GB * (1024**3)
                 period = container.clock.now_utc().strftime("%Y-%m")
                 container.fs.write_atomic(
@@ -716,7 +730,11 @@ def run_install(
             subscription = publish_subscription_transaction(
                 container, state, verify=False, reload_caddyfile=False
             )
-            notify("已完成：订阅产物发布")
+            notify(
+                "已完成：订阅产物发布"
+                if state.deploy_subscription
+                else "已完成：本地配置发布（未部署订阅）"
+            )
             container.systemd.enable_and_start(CADDY_UNIT)
             notify("已完成：Caddy 服务启动")
             progress = journal.record_local_step(progress, "maintenance_timers")

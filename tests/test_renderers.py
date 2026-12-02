@@ -169,6 +169,14 @@ def _caddy_paths() -> CaddyPaths:
     )
 
 
+def _no_sub_state(protocol: str) -> State:
+    """同一个拓扑关掉订阅：模式 1 连订阅域名一起消失。"""
+    state = _state(protocol)
+    if get_topology(protocol).cdn_provider == "none":
+        return replace(state, deploy_subscription=False, subscription_domain=None)
+    return replace(state, deploy_subscription=False)
+
+
 def _bundle(protocol: str) -> SubscriptionBundle:
     return render_subscription_bundle(
         _state(protocol),
@@ -421,6 +429,34 @@ def test_caddyfile_full_matrix(
         assert "/etc/letsencrypt/live/easy_x-cdn/fullchain.pem" in content
         assert content.count("bind 127.0.0.1") == 2
         assert ":8443" not in content
+
+
+@pytest.mark.parametrize("protocol", _TOPOLOGIES)
+@pytest.mark.parametrize("blocked", [False, True])
+def test_caddyfile_without_subscription_hides_every_subscription_route(
+    protocol: str, blocked: bool
+) -> None:
+    state = _no_sub_state(protocol)
+    spec = get_topology(protocol)
+    content = render_caddyfile(state, _caddy_paths(), blocked=blocked)
+    validate_caddyfile(content, state=state, blocked=blocked)
+
+    assert "@easy_x_sub" not in content
+    assert "/subscribe" not in content
+    assert "Subscription-Userinfo" not in content
+    if spec.edge_guard == "origin_secret":
+        assert "X-Easy-X-Origin-Key" in content
+        assert ("reverse_proxy" in content) is (not blocked)
+    else:
+        assert "reverse_proxy" not in content
+    if spec.cdn_provider == "cloudflare":
+        assert "https://node.example.com:9443 {" in content
+        assert content.count("bind 127.0.0.1") == 2
+    else:
+        # 模式 1/2 不部署订阅时只剩一个站点，模式 1 连第二张证书也不再出现。
+        assert content.count("bind 127.0.0.1") == 1
+        assert "https://sub.example.com:9443 {" not in content
+        assert "easy_x-cdn" not in content
 
 
 def test_caddyfile_mode1_merges_both_domains() -> None:

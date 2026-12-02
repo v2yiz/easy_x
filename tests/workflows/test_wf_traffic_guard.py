@@ -488,3 +488,17 @@ def test_install_seeds_the_userinfo_header_with_a_month_end_expiry(tmp_path: Pat
         f"upload=0; download=0; total={985 * (1024**3)}; expire=1780272000"
     )
 
+
+def test_without_a_subscription_no_userinfo_file_is_maintained(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.http.override = {"token=invalid": 404}
+    _install(host, ProtocolId.REALITY_CLOUDFRONT, deploy_subscription=False)
+    userinfo = host.container.userinfo_file()
+    assert not userinfo.exists()
+
+    traffic_guard.sync_cdn_traffic(host.container, host.state_store.load_state())
+
+    # Caddyfile 不引用这个文件时，每 15 秒的采样也不应该再写它。
+    assert not userinfo.exists()
+    assert "Subscription-Userinfo" not in host.paths.caddy_config.read_text(encoding="utf-8")
+

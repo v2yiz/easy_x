@@ -178,7 +178,11 @@ def apply_local(
                 blocked=checkpoint.blocked,
                 verify=True,
             )
-            notify("已完成：按检查点重建并发布订阅")
+            notify(
+                "已完成：按检查点重建本地配置（未部署订阅）"
+                if not state.deploy_subscription
+                else "已完成：按检查点重建并发布订阅"
+            )
             return published
         container.write_proxy_config(state, blocked=effective_blocked)
         notify("已完成：重建代理配置")
@@ -187,7 +191,11 @@ def apply_local(
         published = publish_subscription_transaction(
             container, state, blocked=effective_blocked, verify=True
         )
-        notify("已完成：发布订阅并验收")
+        notify(
+            "已完成：本地配置发布并验收（未部署订阅）"
+            if not state.deploy_subscription
+            else "已完成：发布订阅并验收"
+        )
         return published
 
 
@@ -306,9 +314,7 @@ def apply_cloud(
                     proxied=True,
                     confirm_takeover=confirm_takeover,
                 )
-            else:
-                if state.subscription_domain is None:
-                    raise StateError(f"{state.protocol.value} 缺少订阅域名")
+            elif state.subscription_domain is not None:
                 container.cloudflare.upsert_dns_record(
                     token,
                     zone_id,
@@ -366,6 +372,8 @@ def edit_subscription(
     with container.lock.acquire(container.paths.runtime_write_lock):
         store = StateStore(container.fs, container.paths)
         state = store.load_state()
+        if not state.deploy_subscription:
+            raise ConfigError("本机未部署订阅：需重新安装并选择部署订阅后才能编辑订阅")
         local_names = tuple(
             name for name in (state.cf_node_prefix, state.direct_node_name) if name is not None
         )
@@ -422,9 +430,10 @@ def renew_certificates(
                 if spec.cdn_provider == "cloudflare"
                 else state.subscription_domain
             )
-            if second_domain is None:
+            if second_domain is not None:
+                lineages[CERTBOT_LINEAGE_CDN] = (second_domain,)
+            elif state.deploy_subscription:
                 raise ConfigError(f"{state.protocol.value} 缺少第二张证书的域名")
-            lineages[CERTBOT_LINEAGE_CDN] = (second_domain,)
         renewed: list[str] = []
         for lineage, domains in lineages.items():
             container.certbot.issue_or_renew_dns_cf(lineage, domains, cf_token=token)
@@ -473,15 +482,19 @@ def get_show_info(container: ServiceContainer) -> ShowSummary:
     """Return the subscription endpoints and local node URIs for this deployment."""
     state = StateStore(container.fs, container.paths).load_state()
     spec = get_topology(state.protocol)
-    host = (
-        state.cf_node_domain if spec.cdn_provider == "cloudflare" else state.subscription_domain
-    )
-    if host is None:
-        raise ConfigError(f"{state.protocol.value} 缺少订阅域名")
-    urls = {
-        username: f"https://{host}/subscribe?token={secret.reveal()}"
-        for username, secret in sorted(state.subscription_config.allowed_tokens.items())
-    }
+    urls: dict[str, str] = {}
+    if state.deploy_subscription:
+        host = (
+            state.cf_node_domain
+            if spec.cdn_provider == "cloudflare"
+            else state.subscription_domain
+        )
+        if host is None:
+            raise ConfigError(f"{state.protocol.value} 缺少订阅域名")
+        urls = {
+            username: f"https://{host}/subscribe?token={secret.reveal()}"
+            for username, secret in sorted(state.subscription_config.allowed_tokens.items())
+        }
     uris: list[str] = []
     if spec.direct_reality:
         uris.append(build_xray_reality_uri(state))

@@ -99,6 +99,9 @@ _REQUIRED_SNIPPETS: tuple[tuple[str, str], ...] = (
     ("admin unix/", "Caddyfile 缺少 admin socket"),
     ("protocols h1 h2", "Caddyfile 缺少 h1/h2 协议声明"),
     ("header -Server", "Caddyfile 缺少 header -Server"),
+)
+
+_REQUIRED_SUBSCRIPTION_SNIPPETS: tuple[tuple[str, str], ...] = (
     (f"@easy_x_sub path {_SUB_PATHS}", "Caddyfile 缺少 /subscribe 与 /sub"),
     ("@easy_x_sub_bad_method not method GET HEAD", "Caddyfile 缺少方法守卫"),
     ("expression !({query.token} in [", "Caddyfile 缺少 Token 鉴权守卫"),
@@ -188,10 +191,6 @@ def render_caddyfile(
             upstream=upstream,
         )
         return "\n".join(lines)
-    cdn_cert = paths.cdn_cert_file
-    cdn_key = paths.cdn_key_file
-    if cdn_cert is None or cdn_key is None:
-        raise ConfigError(f"{spec.protocol.value} 需要独立的 CDN 证书与私钥路径")
     lines += [
         f"{addresses[0]} {{",
         "\tbind 127.0.0.1",
@@ -202,6 +201,14 @@ def render_caddyfile(
     ]
     lines += _camouflage_routes(paths, "\t\t")
     lines += ["\t}", "}", ""]
+    if spec.cdn_provider == "none" and not state.deploy_subscription:
+        # 模式 1 不部署订阅：直连站点只留伪装站，没有第二个订阅站点。
+        # 模式 3 的第二个站点本身就是 CDN 入口，不部署订阅也照旧渲染。
+        return "\n".join(lines)
+    cdn_cert = paths.cdn_cert_file
+    cdn_key = paths.cdn_key_file
+    if cdn_cert is None or cdn_key is None:
+        raise ConfigError(f"{spec.protocol.value} 需要独立的 CDN 证书与私钥路径")
     lines += _guarded_site(
         state,
         spec,
@@ -229,6 +236,8 @@ def _site_addresses(state: State, spec: TopologySpec) -> tuple[str, ...]:
         hosts = (direct,) if origin == direct else (direct, origin)
         return (", ".join(f"https://{host}{suffix}" for host in hosts),)
     if spec.cdn_provider == "none":
+        if not state.deploy_subscription:
+            return (f"https://{direct}{suffix}",)
         if state.subscription_domain is None:
             raise ConfigError(f"{state.protocol.value} 缺少订阅域名")
         return (f"https://{direct}{suffix}", f"https://{state.subscription_domain}{suffix}")
@@ -287,18 +296,19 @@ def _guarded_site(
             "\t\t\t}",
             "",
         ]
-    lines += _render_template(_SUB_ROUTE_HEAD, values)
-    if spec.traffic_guard:
-        lines += _render_template(_SUB_ROUTE_USERINFO, values)
-    if not subscription_ok:
-        lines += _render_template(_SUB_ROUTE_UNAVAILABLE, values)
-    else:
-        lines += _render_template(_SUB_ROUTE_MATCHERS, values)
-        lines += _mihomo_handler("@easy_x_sub_yaml_flag", state, indent)
-        lines += _base64_handler("@easy_x_sub_base64_flag", indent)
-        lines += _mihomo_handler("@easy_x_sub_yaml_ua", state, indent)
-        lines += _base64_handler(None, indent)
-        lines += _render_template(_SUB_ROUTE_TAIL, values)
+    if state.deploy_subscription:
+        lines += _render_template(_SUB_ROUTE_HEAD, values)
+        if spec.traffic_guard:
+            lines += _render_template(_SUB_ROUTE_USERINFO, values)
+        if not subscription_ok:
+            lines += _render_template(_SUB_ROUTE_UNAVAILABLE, values)
+        else:
+            lines += _render_template(_SUB_ROUTE_MATCHERS, values)
+            lines += _mihomo_handler("@easy_x_sub_yaml_flag", state, indent)
+            lines += _base64_handler("@easy_x_sub_base64_flag", indent)
+            lines += _mihomo_handler("@easy_x_sub_yaml_ua", state, indent)
+            lines += _base64_handler(None, indent)
+            lines += _render_template(_SUB_ROUTE_TAIL, values)
     if guarded:
         lines += ["\t\t\thandle {", "\t\t\t\trespond 404", "\t\t\t}", "\t\t}", "\t\thandle {"]
     else:
@@ -418,30 +428,35 @@ def validate_caddyfile(
         _expect(snippet in content, message)
     for snippet, message in _FORBIDDEN_SNIPPETS:
         _expect(snippet not in content, message)
-    header_positions = [content.find(header) for header in _SUB_HEADER_MARKERS]
-    for header, position in zip(_SUB_HEADER_MARKERS, header_positions, strict=True):
-        _expect(position >= 0, f"Caddyfile 缺少订阅响应头：{header}")
-    for snippet, message in _ORDERED_AFTER_HEADERS:
-        _expect(content.find(snippet) > max(header_positions), message)
-    for secret in state.subscription_config.allowed_tokens.values():
-        _expect(f"'{secret.reveal()}'" in content, "订阅 Token 未出现在鉴权列表")
-    subscription = _block(content, "handle @easy_x_sub {")
     guarded = spec.edge_guard == "origin_secret"
-    if subscription_ok:
-        normalized = " ".join(subscription.split())
-        for snippet, message in (*_SUB_BLOCK_SNIPPETS, *_NORMALIZED_SUB_SNIPPETS):
-            _expect(snippet in subscription or snippet in normalized, message)
-        _expect(
-            "@easy_x_sub_ios" not in subscription and "mihomo-ios" not in subscription,
-            "Caddyfile 不得保留已移除的 iOS 订阅分支",
-        )
-        for snippet, message in _SUB_ABSENT_SNIPPETS:
-            _expect(snippet not in normalized, message)
+    if state.deploy_subscription:
+        for snippet, message in _REQUIRED_SUBSCRIPTION_SNIPPETS:
+            _expect(snippet in content, message)
+        header_positions = [content.find(header) for header in _SUB_HEADER_MARKERS]
+        for header, position in zip(_SUB_HEADER_MARKERS, header_positions, strict=True):
+            _expect(position >= 0, f"Caddyfile 缺少订阅响应头：{header}")
+        for snippet, message in _ORDERED_AFTER_HEADERS:
+            _expect(content.find(snippet) > max(header_positions), message)
+        for secret in state.subscription_config.allowed_tokens.values():
+            _expect(f"'{secret.reveal()}'" in content, "订阅 Token 未出现在鉴权列表")
+        subscription = _block(content, "handle @easy_x_sub {")
+        if subscription_ok:
+            normalized = " ".join(subscription.split())
+            for snippet, message in (*_SUB_BLOCK_SNIPPETS, *_NORMALIZED_SUB_SNIPPETS):
+                _expect(snippet in subscription or snippet in normalized, message)
+            _expect(
+                "@easy_x_sub_ios" not in subscription and "mihomo-ios" not in subscription,
+                "Caddyfile 不得保留已移除的 iOS 订阅分支",
+            )
+            for snippet, message in _SUB_ABSENT_SNIPPETS:
+                _expect(snippet not in normalized, message)
+        else:
+            _expect("respond 503" in subscription, "订阅不可用态缺少 503")
+            _expect("file_server" not in subscription, "订阅不可用态不得输出 file_server")
     else:
-        _expect("respond 503" in subscription, "订阅不可用态缺少 503")
-        _expect("file_server" not in subscription, "订阅不可用态不得输出 file_server")
+        _expect("@easy_x_sub" not in content, "未部署订阅时 Caddyfile 不得暴露订阅处理器")
     _expect(
-        ("Subscription-Userinfo" in content) == spec.traffic_guard,
+        ("Subscription-Userinfo" in content) == (spec.traffic_guard and state.deploy_subscription),
         "Subscription-Userinfo 与拓扑不一致",
     )
     if guarded:
@@ -464,8 +479,13 @@ def validate_caddyfile(
         _expect("reverse_proxy" not in content, "无 CDN 的拓扑不得渲染反向代理")
     for address in _site_addresses(state, spec):
         _expect(f"{address} {{" in content, f"Caddyfile 缺少站点地址：{address}")
-    binds = 1 if spec.cert_topology == "single_le" else 2
-    _expect(content.count("bind 127.0.0.1") == binds, "回环站点数量与拓扑不一致")
+    sites = (
+        1
+        if spec.cdn_provider == "cloudfront"
+        or (spec.cdn_provider == "none" and not state.deploy_subscription)
+        else 2
+    )
+    _expect(content.count("bind 127.0.0.1") == sites, "回环站点数量与拓扑不一致")
     _expect(
         ("h2c://" in content) == (spec.cdn_transport == "xhttp" and not blocked),
         "h2c 反向代理与拓扑传输不一致",

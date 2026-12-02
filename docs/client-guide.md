@@ -2,6 +2,8 @@
 
 安装结束时 `easy_x install` 会直接打印订阅链接与节点 URI（与 `sudo easy_x show` 的内容一致），复制订阅链接导入客户端即可；之后需要重新查看时执行 `sudo easy_x show`（或 `sudo easy_x subscription`）。订阅链接会自动识别客户端类型并下发对应格式（亦可在链接末尾追加 `&flag=clash|base64` 强制指定）。
 
+> **安装时选了「不部署订阅」**：不会有订阅链接与订阅产物，`easy_x install` 与 `easy_x show` 只输出节点 URI，把单个节点链接（或 Mihomo 客户端里的单节点导入）手动导入即可；这种部署也不能用 `edit-sub` 事后补订阅。
+
 > **订阅固定输出 4 份产物**：`base64.txt` / `base64-all.txt` / `mihomo.yaml` / `mihomo-all.yaml`。客户端可选 Mihomo 系列（YAML，全平台统一低内存模板）或导入 Base64 节点列表的通用客户端。
 
 > 客户端里显示的订阅名取自响应头的下载名，**不带 `.yaml` 后缀**，默认 `EASY-X`；可在 `easy_x install` 或交互式 `sudo easy_x edit-sub` 的「订阅名称」项修改（仅字母/数字/`._-`）。

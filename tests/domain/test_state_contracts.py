@@ -49,6 +49,32 @@ def test_state_rejects_cross_mode_field() -> None:
         State.from_json_dict(payload)
 
 
+def test_state_reads_a_legacy_document_as_deploying_the_subscription() -> None:
+    payload = _topology_payload("reality")
+    del payload["deploy_subscription"]
+    assert State.from_json_dict(payload).deploy_subscription is True
+
+
+def test_state_drops_the_subscription_domain_only_when_nothing_serves_it() -> None:
+    payload = _topology_payload("reality")
+    payload["deploy_subscription"] = False
+    with pytest.raises(StateError):
+        State.from_json_dict(payload)
+    payload.pop("subscription_domain")
+    state = State.from_json_dict(payload)
+    assert state.subscription_domain is None
+    assert state.deploy_subscription is False
+
+
+def test_state_keeps_the_subscription_domain_cloudfront_still_needs() -> None:
+    payload = _topology_payload("reality-cloudfront")
+    payload["deploy_subscription"] = False
+    assert State.from_json_dict(payload).subscription_domain == "sub.example.com"
+    payload.pop("subscription_domain")
+    with pytest.raises(StateError):
+        State.from_json_dict(payload)
+
+
 def test_state_rejects_mode_field_for_wrong_cdn_provider() -> None:
     payload = _topology_payload("reality-cloudflare")
     payload["aws_acm_certificate_arn"] = "arn:aws:acm:us-east-1:123456789012:certificate/x"

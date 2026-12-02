@@ -18,7 +18,7 @@
 | **CDN 传输协议** | 无 | VLESS WebSocket | VLESS XHTTP |
 | **本机监听端口** | `443`、`127.0.0.1:9443` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` |
 | **源站边缘守卫** | 无（订阅仅 Token 鉴权） | `X-Easy-X-Origin-Key`（CloudFront 源站头） | `X-Easy-X-Origin-Key`（Cloudflare 请求头 Transform Rule） |
-| **证书拓扑** | 双 lineage (`split_le`：直连 + 订阅) | 单 lineage (`single_le`) | 双 lineage (`split_le`：直连 + 橙云节点) |
+| **证书拓扑** | 双 lineage (`split_le`：直连 + 订阅；不部署订阅时只剩直连) | 单 lineage (`single_le`) | 双 lineage (`split_le`：直连 + 橙云节点) |
 | **985 GiB 流量熔断** | 不适用 | 启用 | 不适用 |
 | **443 主动探测日志** | 启用 | 启用 | 启用 |
 
@@ -29,6 +29,7 @@
   - 非 Reality 握手（订阅请求、主动探测）透明回落至 `127.0.0.1:9443` Caddy；
   - Caddy 按 SNI 分流两个回环站点：`direct_domain` 展示伪装站（`easy_x` 证书），`sub.example.com` 展示订阅站（`easy_x-cdn` 证书，仅 `/subscribe` / `/sub` + Token 鉴权，其余路径同样回落伪装站）。
 - **无源站头守卫**：没有 CDN 边缘可注入 `X-Easy-X-Origin-Key`，订阅面靠长随机 Token 与独立子域名隔离；证书 SAN 与伪装站完全分离。
+- **不部署订阅时**：`state.json` 里没有 `subscription_domain`，Caddy 只渲染 `direct_domain` 一个回环站点（伪装站）与一张 `easy_x` 证书，`/subscribe` / `/sub` 与其他未知路径一样返回 `404`。
 
 ### 1.2 模式 2：Reality + CloudFront（单 `443` 合一）
 - **公网监听**：公网仅开放 TCP `443`，由 Xray Core 统一监听（Let's Encrypt 单证书 `easy_x`）。
@@ -72,6 +73,7 @@
   - 默认回退 → 通用 Base64 节点列表；
   - `&node=all` → 合并 `SubscriptionConfig.nodes` 中的外部聚合节点。
 - **固定 4 份产物**：`base64.txt` / `base64-all.txt` / `mihomo.yaml` / `mihomo-all.yaml`。
+- **`deploy_subscription` 开关**：`install` 在部署模式之后立即询问，结果落在 `state.json` 的 `deploy_subscription`（旧文档缺该键按 `true` 读）。为 `false` 时 `render_caddyfile` 不渲染 `handle @easy_x_sub` 路由（模式 1 连第二个站点也不渲染，模式 2/3 的 CDN 站点只保留源站守卫、反代与伪装站回落），`publish_subscription_transaction` 不读模板、不渲染产物，并把上一次留在 `/etc/easy_x/caddy/subscriptions/` 的 4 个文件删掉；`get_show_info` 返回空的 `subscription_urls`，`edit_subscription` 直接报错，`renew_certificates` / `apply_cloud` / `verify_*` 跳过订阅域名相关的证书、DNS 与探针。
 - **订阅名称**：Mihomo 响应的 `Content-Disposition` 下载名直接用 `sub_download_name`，**不带 `.yaml` 后缀**，客户端因此把该名字直接显示为订阅名；默认 `EASY-X`，可在安装交互或交互式 `easy_x edit-sub` 中修改（仅字母/数字/`._-`，1-64 位）。磁盘上的产物文件名不受影响（仍是上述 4 个固定名）。
 
 ---
@@ -88,7 +90,7 @@
 - 初始化标记 `/var/lib/easy_x/host-init.json`（`0600`）：`{"schema_version": 1, "tcp_acceleration": "skyline|bbr|default", "ssh_port": <int|null>}`。`ssh_port` 用显式 `null` 表示“未做过 SSH 端口迁移”，三个键必须齐备，未知键、缺键或类型不符均为 `StateError`。
 - `install` 的初始化衔接（`workflows/host_init.py::assert_init_ready` / `run_init` / `require_initialized`）：`install` 在**交互提问之前**先跑一次只读前置校验（标记可解析 → 半途残留拒绝并要求先 `sudo easy_x init --force` → 有 SSH drop-in 但没有标记时要求先 `sudo easy_x init` → 已初始化主机的不变量），不通过就直接退出，不收集任何凭据；未存在标记时先问加速模式（`prompt_tcp_acceleration`，主机基线级选择，故排在部署字段与凭据之前）再完成主机初始化并落盘标记（SSH 端口保持现状）；已存在标记时校验不变量：标记可解析 → 低内存主机有已激活 swap → sysctl 文件与运行值符合模式 → `sshd -T` 监听标记端口且 drop-in 双向一致（存在 ⇔ 标记非空）→ Fail2ban jail 与 `min(sshd -T 端口)` 一致且服务 active → UFW active 且 `/etc/default/ufw` 的 `IPV6` 不为 `yes`（ufw 读取时统一转小写并去掉引号，`IPV6="NO"` 同样视为关闭 IPv6；缺行时不启用 IPv6） → 装前快照可解析。任一不符以退出码 `4` 拒绝；前置校验只是提前反馈，真正的权威校验仍在 `run_init` 的 `runtime-write.lock` 内重做；Skyline 健康、证书与核心二进制等应用态不在其中。
 - `tcp_acceleration` 的真源是标记；`state.json` 保留部署时的快照供 `apply`/`status` 使用。`easy_x tcp-resume` 只读标记，因此未安装或已卸载主机的待重启加速也能续装（`easy_x-skyline-setup.service` 的条件是标记 + `kernel-reboot-required`）。
-- `install` 与 `init` 都是纯交互命令：`_cmd_install` / `_cmd_init` 在第一行就拒绝非终端（`UserInputError`，退出码 `2`），既没有参数化安装也没有 `--non-interactive`；`install` 的全部部署值由 `collect_install_answers` 逐个提示（不读 `--protocol` / `--ipv4` / 域名等参数，也不读安装期环境变量），未存在标记时在这批部署值之前先调 `prompt_tcp_acceleration`（默认 `skyline`）。
+- `install` 与 `init` 都是纯交互命令：`_cmd_install` / `_cmd_init` 在第一行就拒绝非终端（`UserInputError`，退出码 `2`），既没有参数化安装也没有 `--non-interactive`；`install` 的全部部署值由 `collect_install_answers` 逐个提示（不读 `--protocol` / `--ipv4` / 域名等参数，也不读安装期环境变量），未存在标记时在这批部署值之前先调 `prompt_tcp_acceleration`（默认 `skyline`）；部署模式选完紧接一个「是否部署订阅」二选一（默认部署），选「不部署」会跳过订阅名称与访问密码（模式 1 还跳过订阅域名）并在内部生成一个不对外发布的 Token。
 - `uninstall` 的云端阶段串行且逐项汇报：`workflows/uninstall.py::run_uninstall` 接受 `on_step`（CLI 传 `io.write`，走 stderr），每个动作前输出 `开始：…`、成功后 `已完成：…`、跳过时 `已跳过：…`；CloudFront 分发的 `Enabled=false` + 等 `Deployed` + 删除在适配器里轮询最多 900s，提示语里已写明 5-15 分钟。
 - 主机初始化的进度：`workflows/host_init.py::run_init` 接受 `on_step`（CLI 传 `io.write`，走 stderr），每步先 `开始：…`、成功后 `已完成：…`；两条长耗时路径由适配器用同一回调自己细分——`adapters/host_init.py::install_apt_packages` 报 `apt-get update` / `apt-get upgrade` / 安装 N 个软件包三条，`adapters/skyline.py::install_and_enable` 报检查安装要求 / 停用旧实例 / 应用 TCP 调优与 fq / 准备 release（下载校验解包）/ 执行 `install.sh`（预编译或源码）/ 启用并验收，`ensure_applied` 另报合规路径的复核与“未通过复核，改为重装”；`run_install` 在两处把同一个 `on_step` 往下传，并在入口补 `开始：服务器初始化`、结束时补 `已完成：服务器初始化`。
 - `install` 的其余交互：① 存在 `install-progress.json` 时，在收集部署值之前先调 `cli/prompts.py::prompt_residue_action` 三选一（`resume` 默认 / `cleanup` 先调 `uninstall.run_cleanup_partial` 回滚本机步骤、云端资源保留 / `cancel` 以 `UserInputError` 退出码 `2` 结束且不改动机器），回滚本身报错时以 `StateError` 中止；② 凭据收齐后调 `prompt_scheduled_reboot` 确定每日重启策略（`1` 凌晨 4 点默认 / `2` 自定义 `0..23` / `3` 不配置），`--reboot-hour` 给了就不再提问，该值最终写入 `state.json` 的 `scheduled_reboot_hour` 并决定是否安装 `easy_x-reboot.timer`；③ `collect_install_answers` 在订阅访问密码之后、IPv4 之前就地询问 CDN 优选前缀（仅模式 2/3：`_CDN_EDGE_PREFIX_RE` 为 `[a-z][a-z0-9]{9}`，默认值每次现生成，回车采用、非法重问），拼上 `_CDN_EDGE_SUFFIXES[spec.cdn_provider]`（`cloudfront.182682.xyz` / `cloudflare.182682.xyz`）后经 `InstallRequest.from_answers` 写入 `SubscriptionConfig.cdn_edge_address`（只改客户端连接地址，不影响 SNI/Host；模式 1 不问也不再下发 `cdnEdgeAddress`）；④ 模式 3 在收敛 DNS 前经 `workflows/_common.py::require_ssl_strict` 只读校验 Zone 的 `strict` SSL 模式，不合规且传入了 `retry_zone_setting`（`cli/app.py::prompt_zone_setting_retry`，仅交互终端）时提示一次并重读，仍不合规才以 `ConfigError`（退出码 `4`）中止；`apply-cloud` 走同一函数。
@@ -109,8 +111,8 @@
 2. 模式 2 的证书阶段：`ensure_acm_certificate` 以云上现状为准（带 `easy_x-managed` 标签的证书优先，绕过用户自备同域名证书、验证失败与超龄 `PENDING_VALIDATION`）→ 写回验证 `CNAME` → `wait_acm_issued`。`state.json` 里的 ARN 被删或换掉时就在这一步自愈。
 3. 分发收敛：`ensure_distribution` 按 alias 反查（CloudFront alias 在账号内唯一），`_converge_distribution` 要求 `Comment` 与回源域名都属于 easy_x，且只在字段真的漂移时用 `--if-match <ETag>` 写回。
 4. 落盘与 `wait_distribution_deployed`：分布收敛（连同新 ACM ARN）后先**立即写一次** `state.json`，再轮询 `get-distribution` 到 `Status=Deployed`（上限 900s）；即使等待超时或后续 DNS/Transform Rule 失败也不会丢掉已建资源的追踪。
-5. 其余 DNS（直连 `A`）与模式 3 的 Transform Rule；模式 1 同步 `direct_domain` 与 `subscription_domain` 两条灰云 `A` 记录；最后再写一次 `state.json`。
-6. `verify_public_deployment`：对公网订阅域名做无效 Token 探活（必须 `403`，模式 2 带源站守卫头），失败报「公网验收失败」（退出码 `7`）并提示先 `apply`。
+5. 其余 DNS（直连 `A`）与模式 3 的 Transform Rule；模式 1 同步 `direct_domain` 与 `subscription_domain` 两条灰云 `A` 记录（未部署订阅时只有 `direct_domain`）；最后再写一次 `state.json`。
+6. `verify_public_deployment`：已部署订阅时对公网入口做无效 Token 探活（必须 `403`，模式 2/3 带源站守卫头）；未部署订阅时改为探未知路径 `/__easy_x_404_check__`（必须 `404`，入口分别是模式 1 的直连域名、模式 2 的订阅域名、模式 3 的节点域名），用来证明公网到源站的链路仍然可用。失败报「公网验收失败」（退出码 `7`）并提示先 `apply`。
 
 瞬时错误的重试边界（不靠“重试一切”，因为重试写入可能重复创建）：
 

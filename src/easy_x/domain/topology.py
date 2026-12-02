@@ -142,7 +142,9 @@ def get_topology(protocol: ProtocolId | str) -> TopologySpec:
     return TOPOLOGIES[key]
 
 
-def required_state_fields(protocol: ProtocolId) -> frozenset[str]:
+def required_state_fields(
+    protocol: ProtocolId, *, deploy_subscription: bool = True
+) -> frozenset[str]:
     """State field names that must hold a non-None value under this topology."""
     spec = TOPOLOGIES[protocol]
     fields = set(_COMMON_STATE_FIELDS)
@@ -150,7 +152,11 @@ def required_state_fields(protocol: ProtocolId) -> frozenset[str]:
         fields |= _DIRECT_REALITY_FIELDS
     if spec.cdn_provider != "none":
         fields |= _CDN_FIELDS
-    if spec.cdn_provider in {"cloudfront", "none"}:
+    # 模式 2 的订阅域名兼作 CloudFront 节点域名，不部署订阅也拆不掉；模式 1 的
+    # 订阅域名只为订阅站服务，不部署订阅时整条链路都不存在。
+    if spec.cdn_provider == "cloudfront" or (
+        spec.cdn_provider == "none" and deploy_subscription
+    ):
         fields.add("subscription_domain")
     if spec.cdn_provider == "cloudfront":
         fields |= _CLOUDFRONT_FIELDS

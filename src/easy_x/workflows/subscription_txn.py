@@ -6,7 +6,12 @@ from pathlib import Path
 
 from easy_x.domain.errors import EasyXError
 from easy_x.domain.models import State
-from easy_x.renderers import render_caddyfile, render_subscription_bundle, validate_caddyfile
+from easy_x.renderers import (
+    SubscriptionBundle,
+    render_caddyfile,
+    render_subscription_bundle,
+    validate_caddyfile,
+)
 from easy_x.workflows._common import reload_caddy
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
@@ -36,7 +41,11 @@ def publish_subscription_transaction(
     verify: bool = True,
     reload_caddyfile: bool = True,
 ) -> SubscriptionPublishResult:
-    """Publish every subscription product and the Caddyfile as one reversible transaction."""
+    """Publish every subscription product and the Caddyfile as one reversible transaction.
+
+    ``state.deploy_subscription=False`` 的节点不发布任何订阅产物，只重建 Caddyfile，
+    并清掉上一次留下的订阅文件。
+    """
     paths = container.paths
     fs = container.fs
     subscription_dir = paths.subscription_dir
@@ -45,9 +54,11 @@ def publish_subscription_transaction(
         name: fs.read_bytes(subscription_dir / name) if fs.exists(subscription_dir / name) else None
         for name in _SUBSCRIPTION_FILES
     }
-    store = StateStore(container.fs, container.paths)
-    mihomo_template = store.load_template_text(container.templates_dir, "mihomo.yaml")
-    bundle = render_subscription_bundle(state, mihomo_template=mihomo_template)
+    bundle = SubscriptionBundle(files={})
+    if state.deploy_subscription:
+        store = StateStore(container.fs, container.paths)
+        mihomo_template = store.load_template_text(container.templates_dir, "mihomo.yaml")
+        bundle = render_subscription_bundle(state, mihomo_template=mihomo_template)
     caddyfile = render_caddyfile(
         state, container.caddy_paths(state), blocked=blocked, subscription_ok=subscription_ok
     )

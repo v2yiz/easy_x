@@ -447,6 +447,53 @@ def test_renew_certificates_renews_both_pure_reality_lineages(tmp_path: Path) ->
     assert host.certbot.lineages["easy_x-cdn"].domains == ("sub.example.com",)
 
 
+def test_renew_certificates_without_subscription_renews_only_the_direct_lineage(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    host.http.override = {"token=invalid": 404}
+    _install(host, ProtocolId.REALITY, deploy_subscription=False, subscription_domain=None)
+    host.certbot.calls.clear()
+    assert lifecycle.renew_certificates(host.container) == (CERTBOT_LINEAGE_DIRECT,)
+    assert host.certbot.calls == [f"issue:{CERTBOT_LINEAGE_DIRECT}"]
+
+
+def test_apply_cloud_without_subscription_skips_the_subscription_record(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    host.http.override = {"token=invalid": 404}
+    _install(host, ProtocolId.REALITY, deploy_subscription=False, subscription_domain=None)
+    host.cloudflare.calls.clear()
+    host.http.calls.clear()
+    state = lifecycle.apply_cloud(host.container)
+
+    assert [call for call in host.cloudflare.calls if call.startswith("upsert:")] == [
+        "upsert:direct.example.com"
+    ]
+    assert state.subscription_domain is None
+    # 没有订阅面时公网验收改为探直连站点的未知路径。
+    assert [url for url, _ in host.http.calls] == [
+        "https://direct.example.com/__easy_x_404_check__"
+    ]
+
+
+def test_apply_without_subscription_removes_the_leftover_products(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    result = _install(host, ProtocolId.REALITY)
+    assert len(_subscription_products(host)) == 4
+    host.state_store.save_state(
+        replace(result.state, deploy_subscription=False, subscription_domain=None)
+    )
+    host.http.override = {"token=invalid": 404}
+
+    published = lifecycle.apply_local(host.container)
+
+    assert published.written_files == ()
+    assert _subscription_products(host) == []
+    assert "@easy_x_sub" not in host.paths.caddy_config.read_text(encoding="utf-8")
+
+
 def test_apply_blocked_is_rejected_for_pure_reality(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY)

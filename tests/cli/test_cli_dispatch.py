@@ -993,6 +993,7 @@ def test_edit_sub_rejects_an_invalid_document_without_touching_state(tmp_path: P
         tty=True,
         lines=[
             "3",
+            "1",  # 订阅部署：部署
             "example.com",
             "direct.example.com",
             "node.example.com",

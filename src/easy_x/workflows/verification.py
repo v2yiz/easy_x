@@ -58,8 +58,11 @@ def verify_local_deployment(
         site_host = state.direct_domain
     elif spec.cdn_provider == "cloudflare":
         site_host = state.cf_node_domain
-    else:
+    elif state.deploy_subscription:
         site_host = state.subscription_domain
+    else:
+        # 模式 1 不部署订阅时只剩直连站点。
+        site_host = state.direct_domain
     if site_host is None:
         raise ConfigError(f"{state.protocol.value} 缺少本机站点域名")
     origin_headers = _origin_guard_headers(state)
@@ -81,8 +84,11 @@ def verify_local_deployment(
         listening = listening_tcp_ports(container)
     for port in required:
         checks.append((f"listen_{port}", port in listening, f"端口 {port} 未监听"))
-    cert_topology = spec.cert_topology
-    lineage = CERTBOT_LINEAGE_CDN if cert_topology == "split_le" else CERTBOT_LINEAGE_DIRECT
+    # 模式 1 不部署订阅时只有直连域名一张证书；模式 2/3 的第二站点与订阅无关。
+    second_site = spec.cert_topology == "split_le" and (
+        spec.cdn_provider == "cloudflare" or state.deploy_subscription
+    )
+    lineage = CERTBOT_LINEAGE_CDN if second_site else CERTBOT_LINEAGE_DIRECT
     info = container.certbot.read_cert_info(lineage)
     if info is None:
         checks.append(
@@ -100,20 +106,27 @@ def verify_local_deployment(
         except EasyXError as exc:
             checks.append(("origin_tls_fingerprint", False, str(exc)))
     base = f"https://{site_host}:{_SITE_PORTS[state.protocol]}"
+    probe = "subscribe_token_guard" if state.deploy_subscription else "subscribe_closed"
     try:
-        denied = container.http.request(
+        response = container.http.request(
             "GET",
             f"{base}{_SUBSCRIBE_PROBE}",
             headers=origin_headers or None,
             resolve_ip="127.0.0.1",
         )
-        header_names = {name.lower() for name in denied.headers}
-        checks.append(("subscribe_token_guard", denied.status == 403, f"状态 {denied.status}"))
-        checks.append(
-            ("subscribe_noindex_header", "x-robots-tag" in header_names, "缺少 X-Robots-Tag")
-        )
+        if state.deploy_subscription:
+            header_names = {name.lower() for name in response.headers}
+            checks.append(
+                ("subscribe_token_guard", response.status == 403, f"状态 {response.status}")
+            )
+            checks.append(
+                ("subscribe_noindex_header", "x-robots-tag" in header_names, "缺少 X-Robots-Tag")
+            )
+        else:
+            # 未部署订阅：订阅路径必须和其它未知路径一样 404，才算真的关掉了。
+            checks.append(("subscribe_closed", response.status == 404, f"状态 {response.status}"))
     except EasyXError as exc:
-        checks.append(("subscribe_token_guard", False, str(exc)))
+        checks.append((probe, False, str(exc)))
     try:
         missing = container.http.request(
             "GET",
@@ -151,13 +164,21 @@ def verify_public_deployment(
     *,
     expected_cert_sha256: str | None = None,
 ) -> VerificationReport:
-    """Assert the public edge rejects an invalid subscription token."""
+    """Assert the public edge rejects an invalid token, or still serves the node site.
+
+    已部署订阅时要求带无效 Token 拿 403，验 Token 守卫；未部署订阅时只要求公网入口可达
+    （未知路径 404），验 CDN 到源站的链路没被切断。
+    """
     spec = get_topology(state.protocol)
-    host = (
-        state.cf_node_domain if spec.cdn_provider == "cloudflare" else state.subscription_domain
-    )
+    if spec.cdn_provider == "cloudflare":
+        host = state.cf_node_domain
+    elif spec.cdn_provider == "none" and not state.deploy_subscription:
+        # 纯 Reality 不部署订阅时公网只剩直连站点（Reality 回落伪装站）。
+        host = state.direct_domain
+    else:
+        host = state.subscription_domain
     if host is None:
-        raise ConfigError(f"{state.protocol.value} 缺少公网订阅域名")
+        raise ConfigError(f"{state.protocol.value} 缺少公网验收域名")
     checks: list[_Check] = []
     if expected_cert_sha256 is not None:
         try:
@@ -167,13 +188,18 @@ def verify_public_deployment(
             checks.append(("public_tls_fingerprint", True, host))
         except EasyXError as exc:
             checks.append(("public_tls_fingerprint", False, str(exc)))
-    url = f"https://{host}{_SUBSCRIBE_PROBE}"
+    if state.deploy_subscription:
+        name, path, expected = "public_token_guard", _SUBSCRIBE_PROBE, 403
+    else:
+        name, path, expected = "public_unknown_path_404", _NOT_FOUND_PROBE, 404
     try:
         # 模式 2/3 必须带源站头，否则 403 只能证明回源守卫在拦，而不是 Token 守卫。
-        response = container.http.request("GET", url, headers=_origin_guard_headers(state) or None)
-        checks.append(("public_token_guard", response.status == 403, f"状态 {response.status}"))
+        response = container.http.request(
+            "GET", f"https://{host}{path}", headers=_origin_guard_headers(state) or None
+        )
+        checks.append((name, response.status == expected, f"状态 {response.status}"))
     except EasyXError as exc:
-        checks.append(("public_token_guard", False, str(exc)))
+        checks.append((name, False, str(exc)))
     _raise_on_failure(checks, "公网验收失败")
     return VerificationReport(checks=tuple(checks))
 

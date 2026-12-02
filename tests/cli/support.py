@@ -653,6 +653,8 @@ class _Http:
     def __init__(self, camouflage_dir: Path) -> None:
         self._index = camouflage_dir / "index.html"
         self.public_probe_status = 403
+        # 未部署订阅时 /subscribe 与未知路径一样 404，验收探针会据此断言端点已关闭。
+        self.subscribe_closed = False
 
     def request(
         self,
@@ -666,6 +668,8 @@ class _Http:
         ca_file: Path | None = None,
     ) -> HttpResponse:
         if "subscribe?token=" in url:
+            if self.subscribe_closed:
+                return HttpResponse(status=404, headers={}, body=b"")
             status = 403 if resolve_ip is not None else self.public_probe_status
             return HttpResponse(
                 status=status, headers={"X-Robots-Tag": "noindex"}, body=b""

@@ -54,7 +54,7 @@ from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.10.1"
+DEFAULT_VERSION = "0.11.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -154,12 +154,12 @@ def _write_lines(out: TextIO, lines: Sequence[str]) -> None:
 
 def _show_lines(info: lifecycle.ShowSummary) -> list[str]:
     """The subscription and node disclosure shared by ``show`` and a finished install."""
+    subscriptions = [
+        f"订阅（{username}）：{url}" for username, url in info.subscription_urls.items()
+    ] or ["订阅：未部署（本机只输出节点链接）"]
     return [
         f"协议：{info.protocol.value}",
-        *(
-            f"订阅（{username}）：{url}"
-            for username, url in info.subscription_urls.items()
-        ),
+        *subscriptions,
         *(f"节点：{uri}" for uri in info.node_uris),
     ]
 
@@ -436,6 +436,7 @@ def _cmd_install(
             camouflage=args.camouflage,
             camouflage_seed=args.camouflage_seed,
             verify_public=bool(args.verify_public),
+            deploy_subscription=answers.deploy_subscription,
         ),
         confirm_takeover=partial(_confirm_dns_takeover, io),
         choose_grub_pc=partial(_choose_grub_pc, io, container),
@@ -551,7 +552,14 @@ def _cmd_apply(
     if args.json:
         _write_json(out, {"written_files": list(result.written_files)})
         return 0
-    _write_lines(out, [f"已发布产物：{len(result.written_files)} 个"])
+    _write_lines(
+        out,
+        [
+            f"已发布产物：{len(result.written_files)} 个"
+            if result.written_files
+            else "本地配置已更新（未部署订阅）"
+        ],
+    )
     return 0
 
 
@@ -590,11 +598,13 @@ def _cmd_apply_cloud(
             },
         )
         return 0
-    domains = (
-        [f"节点域名：{state.cf_node_domain}"]
-        if state.cf_node_domain is not None
-        else [f"直连域名：{state.direct_domain}", f"订阅域名：{state.subscription_domain}"]
-    )
+    domains: list[str] = []
+    if state.cf_node_domain is not None:
+        domains.append(f"节点域名：{state.cf_node_domain}")
+    else:
+        domains.append(f"直连域名：{state.direct_domain}")
+        if state.subscription_domain is not None:
+            domains.append(f"订阅域名：{state.subscription_domain}")
     _write_lines(
         out,
         [
@@ -613,6 +623,9 @@ def _cmd_edit_sub(
         if not io.is_tty():
             raise UserInputError("edit-sub 需要 --config-file，或在交互终端中直接运行")
         state = StateStore(container.fs, container.paths).load_state()
+        if not state.deploy_subscription:
+            # 未部署订阅时没有可编辑的订阅面：先拒绝，不要先问一遍再报错。
+            raise ConfigError("本机未部署订阅：需重新安装并选择部署订阅后才能编辑订阅")
         name: str | None = prompt_sub_download_name(io, state.sub_download_name)
         document = prompt_subscription_document(
             io,

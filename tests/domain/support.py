@@ -126,6 +126,7 @@ def _base_payload() -> dict[str, object]:
         "cf_node_prefix": "edge",
         "vless_uuid": _UUID_REALITY,
         "vless_path": "/edge",
+        "deploy_subscription": True,
     }
 def _topology_payload(protocol: str) -> dict[str, object]:
     payload = _base_payload()
