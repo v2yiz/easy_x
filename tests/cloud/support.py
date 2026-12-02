@@ -54,6 +54,7 @@ _MANAGED_DRIFT_PATHS: tuple[tuple[str, object], ...] = (
     ("DefaultCacheBehavior.OriginRequestPolicyId", "216adef6-5c7f-47e4-b989-5492eafa07d3"),
     ("HttpVersion", "http1.1"),
     ("IsIPV6Enabled", True),
+    ("PriceClass", "PriceClass_All"),
     ("Origins.Items.0.CustomOriginConfig.OriginProtocolPolicy", "http-only"),
     (
         "Origins.Items.0.CustomOriginConfig.OriginSslProtocols",
@@ -354,6 +355,7 @@ def _managed_distribution_config(**overrides: object) -> dict[str, object]:
         },
         "HttpVersion": "http2",
         "IsIPV6Enabled": False,
+        "PriceClass": "PriceClass_100",
     }
     config.update(overrides)
     return config

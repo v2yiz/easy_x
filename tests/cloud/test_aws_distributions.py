@@ -114,6 +114,7 @@ def test_aws_ensure_distribution_creates_with_a_stdin_config() -> None:
         == "b689b0a8-53d0-40ab-baf2-68738e2966ac"
     )
     assert config["DefaultCacheBehavior"]["TargetOriginId"] == "easy-x-origin"
+    assert config["PriceClass"] == "PriceClass_100"
     assert config["Enabled"] is True
 
 
@@ -151,6 +152,7 @@ def test_aws_ensure_distribution_converges_drifted_policy_and_secret() -> None:
     drifted_config["Comment"] = "old-comment"
     drifted_config["Enabled"] = False
     drifted_config["HttpVersion"] = "http1.1"
+    drifted_config["PriceClass"] = "PriceClass_All"
     drifted_config["ViewerCertificate"] = {
         "ACMCertificateArn": "arn:aws:acm:us-east-1:1:certificate/old"
     }
@@ -207,6 +209,7 @@ def test_aws_ensure_distribution_converges_drifted_policy_and_secret() -> None:
     )
     assert updated_config["HttpVersion"] == "http2"
     assert updated_config["IsIPV6Enabled"] is False
+    assert updated_config["PriceClass"] == "PriceClass_100"
     assert updated_config["DefaultCacheBehavior"]["CachePolicyId"] == (
         "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"
     )

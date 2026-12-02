@@ -22,6 +22,7 @@ _ORIGIN_REQUEST_POLICY_ID = "b689b0a8-53d0-40ab-baf2-68738e2966ac"
 _VIEWER_PROTOCOL_POLICY = "https-only"
 _HTTP_VERSION = "http2"
 _IPV6_ENABLED = False
+_PRICE_CLASS = "PriceClass_100"
 _SSL_SUPPORT_METHOD = "sni-only"
 _MINIMUM_PROTOCOL_VERSION = "TLSv1.2_2021"
 _PENDING_VALIDATION_MAX_AGE = timedelta(hours=24)
@@ -30,6 +31,7 @@ _MANAGED_TOP: Mapping[str, object] = {
     "Enabled": True,
     "HttpVersion": _HTTP_VERSION,
     "IsIPV6Enabled": _IPV6_ENABLED,
+    "PriceClass": _PRICE_CLASS,
 }
 _EASY_X_TAG_KEY = CF_MANAGED_COMMENT
 _EASY_X_TAG_VALUE = CF_MANAGED_TAG_VALUE
@@ -623,6 +625,7 @@ class AwsCloudFrontAdapter:
             "ViewerCertificate": _managed_viewer(acm_certificate_arn),
             "HttpVersion": _HTTP_VERSION,
             "IsIPV6Enabled": _IPV6_ENABLED,
+            "PriceClass": _PRICE_CLASS,
         }
         created = self._run_aws_json(
             access_key_id, secret_access_key,

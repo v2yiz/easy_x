@@ -47,7 +47,7 @@ Host *
 
 > [!WARNING]
 > - **模式 3** 通过 Cloudflare CDN 代理流量，违反其服务条款，存在封号风险。
-> - **模式 2** 使用 AWS CloudFront，注册需绑定信用卡，月流量超过 1 TB 会产生费用（内置 985 GiB 近似熔断保护）。
+> - **模式 2** 使用 AWS CloudFront，注册需绑定信用卡；分发已限定 `PriceClass_100`（仅北美、欧洲与以色列边缘节点），月出站流量超过 1 TB 或产生回源上行流量（`Data Transfer Out to Origin`，约 `$0.02/GB`）均会产生费用（内置 985 GiB 下行近似熔断保护）。
 
 ---
 
