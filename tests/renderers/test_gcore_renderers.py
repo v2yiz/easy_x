@@ -75,10 +75,10 @@ _BASELINES: Mapping[tuple[str, str], str] = {
         "c6f2bb8de984b7e835a33bbac7d2035827e740295bb8ddb1a7749d42285e3f69"
     ),
     ("reality-cloudfront", "base64.txt"): (
-        "4560e4479a8b9da212225c5937b4bc3498df95546b0869edaebcb722f353e272"
+        "e6fd74ec9ec627bb203a68168fe9281d3cdf1e01ba6fd2cbdf6c43911799f322"
     ),
     ("reality-cloudfront", "base64-all.txt"): (
-        "c2f39d4d7315b98d4ec77ffeb343a1c63c6a7a5d17a24b5d18943a3916a91a96"
+        "e73594cf42d6cbf31972f5df41acef0b03c97ef132a1ce6f23f922e78fa9d061"
     ),
     ("reality-cloudfront", "mihomo.yaml"): (
         "bcc59d5b1d46f4d01ded4b95d022bdac39452afaa8215403c92255e8fa76b25f"
@@ -307,7 +307,8 @@ def test_gcore_caddyfile_without_subscription_keeps_the_guarded_site() -> None:
 
 
 def test_gcore_proxy_group_is_direct_then_cdn_auto_then_every_node() -> None:
-    content = _bundle_text(_state("reality-gcore"), _ENDPOINTS)["mihomo.yaml"]
+    files = _bundle_text(_state("reality-gcore"), _ENDPOINTS)
+    content = files["mihomo.yaml"]
     proxy = _group(
         "PROXY", "select", ("direct-node", "CDN-AUTO", *_CDN_NAMES, *_EXTERNAL_NAMES)
     )
@@ -316,6 +317,17 @@ def test_gcore_proxy_group_is_direct_then_cdn_auto_then_every_node() -> None:
     assert auto in content
     assert content.index(proxy) < content.index(auto)
     assert "# EASY_X_PROXY_GROUP" not in content
+
+
+def test_gcore_ws_nodes_pin_http11_and_drop_the_xhttp_mode_param() -> None:
+    files = _bundle_text(_state("reality-gcore"), _ENDPOINTS)
+    mihomo = files["mihomo.yaml"]
+    assert mihomo.count("    alpn:\n      - http/1.1") == len(_ENDPOINTS)
+    uris = base64.b64decode(files["base64.txt"]).decode("utf-8").splitlines()
+    ws_uris = [u for u in uris if u.startswith("vless://") and "type=ws" in u]
+    assert len(ws_uris) == len(_ENDPOINTS)
+    assert all("alpn=http%2F1.1" in u for u in ws_uris)
+    assert all("mode=auto" not in u for u in ws_uris)
 
 
 def test_gcore_cold_start_keeps_cdn_auto_non_empty() -> None:

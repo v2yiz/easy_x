@@ -49,7 +49,10 @@ def test_refresh_writes_two_nodes_per_carrier(tmp_path: Path) -> None:
     state = host.state_store.load_state()
     endpoints = gcore_ips.load_gcore_cdn_endpoints(host.container, state)
     assert len(endpoints) == 6
-    assert {name.split("-")[1] for name, _ip in endpoints} == {"CT", "CU", "CM"}
+    labels = {"电信", "联通", "移动"}
+    assert {label for name, _ip in endpoints for label in labels if label in name} == labels
+    assert all(name.startswith("edge") and name[-1] in "12" for name, _ip in endpoints)
+    assert len({name for name, _ip in endpoints}) == 6
 
 
 def test_refresh_keeps_old_cache_when_the_budget_is_below_one_round(tmp_path: Path) -> None:

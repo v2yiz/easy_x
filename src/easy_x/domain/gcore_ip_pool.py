@@ -23,6 +23,9 @@ from easy_x.domain.errors import ValidationError
 
 CarrierTag = Literal["CT", "CU", "CM"]
 
+# 客户端展示用中文名：节点名与诊断输出共用，避免两处各写一份映射。
+CARRIER_LABELS: Mapping[CarrierTag, str] = {"CT": "电信", "CU": "联通", "CM": "移动"}
+
 _CT_ASN, _CU_ASN, _CM_ASN = GCORE_OPTIMIZER_CARRIER_ASNS
 _CARRIER_TAGS: Mapping[int, CarrierTag] = {_CT_ASN: "CT", _CU_ASN: "CU", _CM_ASN: "CM"}
 

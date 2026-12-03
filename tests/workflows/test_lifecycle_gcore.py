@@ -39,9 +39,9 @@ def test_apply_local_keeps_every_preferred_node(tmp_path: Path) -> None:
     assert len(products.splitlines()) == 7
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
     assert "CDN-AUTO" in mihomo
-    for carrier in ("CT", "CU", "CM"):
+    for carrier in ("电信", "联通", "移动"):
         for slot in (1, 2):
-            assert f"edge-{carrier}-{slot}" in mihomo
+            assert f"edge{carrier}{slot}" in mihomo
 
 
 def test_show_lists_all_preferred_endpoints(tmp_path: Path) -> None:
@@ -59,9 +59,9 @@ def test_edit_subscription_keeps_the_preferred_nodes(tmp_path: Path) -> None:
     lifecycle.edit_subscription(host.container, _external_node_document())
 
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
-    for carrier in ("CT", "CU", "CM"):
+    for carrier in ("电信", "联通", "移动"):
         for slot in (1, 2):
-            assert f"edge-{carrier}-{slot}" in mihomo
+            assert f"edge{carrier}{slot}" in mihomo
 
 
 def test_show_falls_back_to_one_node_without_cache(tmp_path: Path) -> None:

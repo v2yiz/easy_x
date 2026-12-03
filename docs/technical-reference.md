@@ -52,7 +52,8 @@
 - **边缘证书**：Gcore 走 DNS-01（`use_dns01_le_challenge`），需账号开启 Managed DNS；`easy_x` 把 `_acme-challenge.<节点域名>` 以 NS 委派给 `ns1.gcorelabs.net` / `ns2.gcdn.services`。
 - **慢传播**：Gcore 配置与证书下发通常需 15 分钟左右、无承诺上界。安装器轮询上限 `180 × 10s`（30 分钟），**每 30 秒**打一条带真实已等待秒数与 resource 状态的进度；纯传播超时只写入告警并跳过公网验收，**不回滚、不失败**，后续 `sudo easy_x apply-cloud` 收敛。证书进入 `FAILED`/`CANCELLED` 终态则立即报错并指向 Managed DNS 与 `_acme-challenge` NS 委派排查。
 - **客户端优选**：优选池为 Gcore 官方 `AS199524` IPv4，POP 限定 `{ICN, HK, TYO, OSA, SEL}`，每 `/24` 取 1 个候选；用 Globalping 从中国大陆三网（`AS4134` / `AS4837` / `AS9808`，每家 2 探针，`TCP:443`）探测，**不设延迟/丢包筛选**，按 `0.6×p50 + 0.4×p90` 排序后跨运营商去重取前 6。缓存 `/var/lib/easy_x/gcore-cdn-ips.json`（2h 刷新 / 24h TTL，过期只告警不退化），手动刷新用 `easy_x gcore-refresh-ips`（附 p50/p90/loss 诊断，不参与筛选）。
-- **订阅分组**：Mihomo 的 `PROXY` 成员序为 `[直连节点, CDN-AUTO, *优选节点, *外部聚合节点]`，`CDN-AUTO` 为 `url-test` 且 `proxies` 恒非空。
+- **订阅分组与命名**：优选节点名 = 安装时填的前缀 + 运营商 + 槽位，默认前缀 `CDN`，所以出的是 `CDN电信1` / `CDN联通1` / `CDN移动2` 这类名字（缓存里按 `(carrier_tag, slot)` 存，展示时映射成中文）。Mihomo 的 `PROXY` 成员序为 `[直连节点, CDN-AUTO, *优选节点, *外部聚合节点]`，`CDN-AUTO` 为 `url-test` 且 `proxies` 恒非空。
+- **WS 传输的 ALPN 与参数**：模式 4 的每份节点都 pin `alpn: [http/1.1]`（Mihomo）与 `alpn=http/1.1`（URI），因为 WebSocket 的 `Upgrade` 在 h2 上走 extended CONNECT，Gcore 边缘一旦协商到 h2 就建不起来；模式 2 保持原有 ALPN 不加。两种 WS 拓扑（模式 2 / 模式 4）的 URI 都不再携带 XHTTP 专属的 `mode=auto`，只有 xhttp（模式 3）保留。
 
 ## 2. 防火墙、端口与安全边界
 

@@ -675,11 +675,13 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         if not applicable:
             continue
         zone = fields.get("cf_zone")
-        default: str | None = (
-            f"{_ZONE_SUBDOMAIN_PREFIXES[name]}.{zone}"
-            if name in _ZONE_SUBDOMAIN_PREFIXES and zone
-            else tty_default
-        )
+        if name == "cf_node_prefix" and spec.cdn_provider == "gcore":
+            # 模式 4 的节点名 = 前缀 + 运营商 + 槽位（如 CDN移动1），默认前缀用 CDN。
+            default: str | None = "CDN"
+        elif name in _ZONE_SUBDOMAIN_PREFIXES and zone:
+            default = f"{_ZONE_SUBDOMAIN_PREFIXES[name]}.{zone}"
+        else:
+            default = tty_default
         fields[name] = prompt_text(io, label, default=default, validator=field_validators[name])
     fields.setdefault("sub_download_name", _DEFAULT_SUB_DOWNLOAD_NAME)
     # 订阅访问密码允许粘贴多行 JSON，与 IPv4 一并在字段循环之后按固定顺序处理。

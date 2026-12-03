@@ -46,6 +46,7 @@ from easy_x.domain.errors import (
     UserInputError,
     VerificationError,
 )
+from easy_x.domain.gcore_ip_pool import CARRIER_LABELS
 from easy_x.domain.models import SecretStr, State
 from easy_x.domain.topology import get_topology
 from easy_x.domain.validators import (
@@ -69,7 +70,7 @@ from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.12.0"
+DEFAULT_VERSION = "0.12.1"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -951,7 +952,7 @@ def _cmd_gcore_refresh_ips(
             f"Gcore 优选节点：{len(report.entries)} 个"
             "（p50/p90/loss 为只读诊断指标，仅供参考，未参与筛选或淘汰）",
             *(
-                f"  {entry.carrier_tag}-{entry.slot} {entry.ip} pop={entry.pop} "
+                f"  {CARRIER_LABELS[entry.carrier_tag]}{entry.slot} {entry.ip} pop={entry.pop} "
                 f"p50={entry.p50_ms:.2f}ms p90={entry.p90_ms:.2f}ms "
                 f"loss={entry.loss_ratio:.1f}% score={entry.score_ms:.2f}"
                 for entry in report.entries

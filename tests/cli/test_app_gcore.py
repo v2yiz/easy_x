@@ -483,7 +483,7 @@ def test_gcore_refresh_ips_text_output_labels_the_diagnostics_as_read_only(
     assert code == 0, err or out
     assert "只读诊断指标" in out and "未参与筛选" in out
     assert "p50=" in out and "p90=" in out and "loss=" in out
-    assert "CT-1" in out and "CM-2" in out
+    assert "电信1" in out and "移动2" in out
 
 
 def test_gcore_refresh_ips_without_a_globalping_token_fails_loudly(tmp_path: Path) -> None:

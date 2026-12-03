@@ -47,9 +47,9 @@ Host *
 | **4. Reality + Gcore** | `4` | VLESS Reality + WebSocket | Cloudflare Token + Gcore Token + Globalping Token |
 
 > [!WARNING]
-> - **模式 3 / 模式 4** 通过第三方 CDN（Cloudflare 橙云 / Gcore）代理流量，可能违反其服务条款，存在限速或封号风险，请自行确认合规性。
-> - **模式 4** 的 Gcore 边缘配置与证书下发通常需 15 分钟左右，安装器最多轮询 180×10 秒（30 分钟），每 30 秒打一行进度；超时只告警不失败，之后执行 `sudo easy_x apply-cloud` 收敛即可。
 > - **模式 2** 使用 AWS CloudFront，注册需绑定信用卡；分发已限定 `PriceClass_100`（仅北美、欧洲与以色列边缘节点），月出站流量超过 1 TB 或产生回源上行流量（`Data Transfer Out to Origin`，约 `$0.02/GB`）均会产生费用（内置 985 GiB 下行近似熔断保护）。
+> - **模式 3** 的代理流量经 Cloudflare 橙云转发，违反其服务条款，存在限速或封号风险。
+> - **模式 4** 的代理流量经 Gcore CDN 转发，可能违反其服务条款，存在限速或封号风险，请自行确认合规性；**Cloudflare 在模式 4 里只做 DNS**（灰云 `A`/`CNAME` 记录与 `_acme-challenge` 的 NS 委派），不参与流量转发。Gcore 边缘配置与证书下发通常需 15 分钟左右，安装器最多轮询 180×10 秒（30 分钟）、每 30 秒打一行进度，超时只告警不失败，之后执行 `sudo easy_x apply-cloud` 收敛即可。
 
 ---
 
