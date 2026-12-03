@@ -12,10 +12,11 @@ from easy_x.domain.constants import (
     PORT_PUBLIC_HTTPS,
 )
 from easy_x.domain.errors import ConfigError, EasyXError, VerificationError
-from easy_x.domain.models import State
+from easy_x.domain.models import SecretStr, State
 from easy_x.domain.topology import ProtocolId, get_topology, required_listen_ports
 from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import CADDY_UNIT, ServiceContainer
+from easy_x.workflows.state_store import StateStore
 
 _SUBSCRIBE_PROBE = "/subscribe?token=invalid"
 _NOT_FOUND_PROBE = "/__easy_x_404_check__"
@@ -23,6 +24,7 @@ _SITE_PORTS: Mapping[ProtocolId, int] = {
     ProtocolId.REALITY: PORT_LOCAL_REALITY_CAMOUFLAGE,
     ProtocolId.REALITY_CLOUDFRONT: PORT_LOCAL_REALITY_CAMOUFLAGE,
     ProtocolId.REALITY_CLOUDFLARE: PORT_LOCAL_REALITY_CAMOUFLAGE,
+    ProtocolId.REALITY_GCORE: PORT_LOCAL_REALITY_CAMOUFLAGE,
 }
 
 # 端口就绪与 systemd 的 active 不同步：Type=simple 的单元一 fork 就报 active，监听是随后才绑上的。
@@ -54,7 +56,7 @@ def verify_local_deployment(
 ) -> VerificationReport:
     """Assert the local services, ports, TLS material and Caddy guards are live."""
     spec = get_topology(state.protocol)
-    if spec.cdn_provider == "cloudfront":
+    if spec.cert_topology == "single_le" and spec.cdn_provider != "none":
         site_host = state.direct_domain
     elif spec.cdn_provider == "cloudflare":
         site_host = state.cf_node_domain
@@ -163,11 +165,14 @@ def verify_public_deployment(
     state: State,
     *,
     expected_cert_sha256: str | None = None,
+    cf_token: SecretStr | None = None,
+    gcore_api_token: SecretStr | None = None,
 ) -> VerificationReport:
     """Assert the public edge rejects an invalid token, or still serves the node site.
 
     已部署订阅时要求带无效 Token 拿 403，验 Token 守卫；未部署订阅时只要求公网入口可达
-    （未知路径 404），验 CDN 到源站的链路没被切断。
+    （未知路径 404），验 CDN 到源站的链路没被切断。模式 4 故意不带源站头，把
+    Cloudflare CNAME 与 Gcore 回源头的回读校验放在同一份报告里。
     """
     spec = get_topology(state.protocol)
     if spec.cdn_provider == "cloudflare":
@@ -192,14 +197,69 @@ def verify_public_deployment(
         name, path, expected = "public_token_guard", _SUBSCRIBE_PROBE, 403
     else:
         name, path, expected = "public_unknown_path_404", _NOT_FOUND_PROBE, 404
+    # 模式 4 故意不带 X-Easy-X-Origin-Key：403 只能来自 Token 守卫，避免源站头假阳。
+    origin_headers = (
+        None if spec.cdn_provider == "gcore" else (_origin_guard_headers(state) or None)
+    )
     try:
-        # 模式 2/3 必须带源站头，否则 403 只能证明回源守卫在拦，而不是 Token 守卫。
         response = container.http.request(
-            "GET", f"https://{host}{path}", headers=_origin_guard_headers(state) or None
+            "GET", f"https://{host}{path}", headers=origin_headers
         )
         checks.append((name, response.status == expected, f"状态 {response.status}"))
+        if spec.cdn_provider == "gcore" and state.deploy_subscription:
+            header_names = {header.lower() for header in response.headers}
+            checks.append(
+                ("public_noindex_header", "x-robots-tag" in header_names, "缺少 X-Robots-Tag")
+            )
     except EasyXError as exc:
         checks.append((name, False, str(exc)))
+    if spec.cdn_provider == "gcore":
+        cname_token = (
+            cf_token
+            if cf_token is not None
+            else StateStore(container.fs, container.paths).load_cf_token()
+        )
+        if (
+            cname_token is not None
+            and state.subscription_domain is not None
+            and state.gcore_cdn_cname is not None
+        ):
+            records = container.cloudflare.list_dns_records(
+                cname_token,
+                state.cloudflare_zone_id,
+                name=state.subscription_domain,
+                record_type="CNAME",
+            )
+            actual = sorted(
+                {
+                    record.content.rstrip(".")
+                    for record in records
+                    if record.name == state.subscription_domain
+                    and record.record_type.upper() == "CNAME"
+                }
+            )
+            checks.append(
+                (
+                    "public_cname",
+                    state.gcore_cdn_cname in actual,
+                    f"Cloudflare CNAME 实际值 {actual} 与期望 {state.gcore_cdn_cname} 不一致",
+                )
+            )
+        if (
+            gcore_api_token is not None
+            and not state.deploy_subscription
+            and state.gcore_cdn_resource_id is not None
+        ):
+            resource = container.gcore.get_cdn_resource(
+                gcore_api_token, state.gcore_cdn_resource_id
+            )
+            checks.append(
+                (
+                    "public_origin_header",
+                    resource is not None and resource.origin_header_present,
+                    "Gcore CDN Resource 缺少 X-Easy-X-Origin-Key 回源头",
+                )
+            )
     _raise_on_failure(checks, "公网验收失败")
     return VerificationReport(checks=tuple(checks))
 

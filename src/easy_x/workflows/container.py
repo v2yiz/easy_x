@@ -10,10 +10,13 @@ from easy_x.adapters.cloudflare import CloudflareAdapter
 from easy_x.adapters.core_installer import CoreInstaller
 from easy_x.adapters.firewall import UfwFirewallManager
 from easy_x.adapters.fs import AtomicFileStore
+from easy_x.adapters.gcore import GcoreAdapter
+from easy_x.adapters.globalping import GlobalpingAdapter
 from easy_x.adapters.host_init import HostInitializer
 from easy_x.adapters.http import UrllibHttpClient
 from easy_x.adapters.lock import FlockLockProvider, SystemClock
 from easy_x.adapters.mangle import MangleTrafficCounter
+from easy_x.adapters.nftables import NftablesOriginSetAdapter
 from easy_x.adapters.probe_log import ProbeLogManager
 from easy_x.adapters.process import SubprocessCommandRunner
 from easy_x.adapters.skyline import SkylineManager
@@ -22,8 +25,21 @@ from easy_x.domain.constants import CERTBOT_LINEAGE_CDN, CERTBOT_LINEAGE_DIRECT
 from easy_x.domain.models import State
 from easy_x.domain.topology import ProtocolId, get_topology
 from easy_x.paths import PathLayout
-from easy_x.ports.cloud import AwsCloudFrontGateway, CertbotGateway, CloudflareGateway
-from easy_x.ports.system import Clock, CommandRunner, FileStore, HttpClient, LockProvider
+from easy_x.ports.cloud import (
+    AwsCloudFrontGateway,
+    CertbotGateway,
+    CloudflareGateway,
+    GcoreGateway,
+)
+from easy_x.ports.probe import GlobalpingGateway
+from easy_x.ports.system import (
+    Clock,
+    CommandRunner,
+    FileStore,
+    HttpClient,
+    LockProvider,
+    OriginIpSetGateway,
+)
 from easy_x.renderers import (
     CaddyPaths,
     render_xray_server_config,
@@ -43,6 +59,20 @@ CERT_RENEW_UNITS: tuple[str, ...] = (
     "easy_x-certbot-renew.service",
 )
 PROBE_LOG_UNIT = "easy_x-probe-log.service"
+GCORE_ORIGIN_APPLY_UNIT = "easy_x-gcore-origin-apply.service"
+GCORE_IP_REFRESH_UNITS: tuple[str, ...] = (
+    "easy_x-gcore-ip-refresh.timer",
+    "easy_x-gcore-ip-refresh.service",
+)
+GCORE_ORIGIN_REFRESH_UNITS: tuple[str, ...] = (
+    "easy_x-gcore-origin-refresh.timer",
+    "easy_x-gcore-origin-refresh.service",
+)
+GCORE_UNITS: tuple[str, ...] = (
+    GCORE_ORIGIN_APPLY_UNIT,
+    *GCORE_IP_REFRESH_UNITS,
+    *GCORE_ORIGIN_REFRESH_UNITS,
+)
 CADDY_ADMIN_SOCKET = "/run/easy_x-caddy/admin.sock"
 
 
@@ -67,6 +97,9 @@ class ServiceContainer:
     host_init: HostInitializer
     core_installer: CoreInstaller
     skyline: SkylineManager
+    gcore: GcoreGateway
+    globalping: GlobalpingGateway
+    origin_ip_set: OriginIpSetGateway
 
     @classmethod
     def from_ports(
@@ -82,6 +115,9 @@ class ServiceContainer:
         cloudflare: CloudflareGateway,
         cloudfront: AwsCloudFrontGateway,
         certbot: CertbotGateway,
+        gcore: GcoreGateway | None = None,
+        globalping: GlobalpingGateway | None = None,
+        origin_ip_set: OriginIpSetGateway | None = None,
         host_root: Path | None = None,
     ) -> "ServiceContainer":
         """Assemble a container from injected ports, optionally anchoring host paths."""
@@ -127,6 +163,13 @@ class ServiceContainer:
             host_init=host_init,
             core_installer=CoreInstaller(runner, http, fs, paths),
             skyline=SkylineManager(runner, http, fs, paths, host_root=host_prefix),
+            gcore=GcoreAdapter(http, clock) if gcore is None else gcore,
+            globalping=GlobalpingAdapter(http, clock) if globalping is None else globalping,
+            origin_ip_set=(
+                NftablesOriginSetAdapter(runner, fs, snapshot_file=paths.gcore_origin_nft_file)
+                if origin_ip_set is None
+                else origin_ip_set
+            ),
         )
 
     @classmethod
@@ -252,3 +295,20 @@ def install_probe_log_unit(container: ServiceContainer) -> None:
         ),
     )
     container.systemd.enable(PROBE_LOG_UNIT)
+
+
+def install_gcore_origin_apply_unit(container: ServiceContainer) -> None:
+    """Persist and enable the oneshot unit that reloads the origin allowlist on boot."""
+    paths = container.paths
+    container.systemd.install_unit(
+        GCORE_ORIGIN_APPLY_UNIT,
+        container.systemd.render_service_unit(
+            description="easy_x Gcore origin allowlist restore",
+            exec_start=f"{paths.command_path} gcore-origin-apply",
+            after=("ufw.service",),
+            unit_type="oneshot",
+            restart="no",
+            condition_path_exists=str(paths.gcore_origin_nft_file),
+        ),
+    )
+    container.systemd.enable(GCORE_ORIGIN_APPLY_UNIT)

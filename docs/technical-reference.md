@@ -1,26 +1,28 @@
 # 系统架构与技术参考
 
-本文档介绍 `easy_x` 的四层单向依赖架构、三种部署拓扑与回源链路、安全边界（UFW / Fail2ban / SSRF / 密钥保护）、订阅渲染、CDN 流量计量保护及核心源码布局。
+本文档介绍 `easy_x` 的四层单向依赖架构、四种部署拓扑与回源链路、安全边界（UFW / Fail2ban / SSRF / 密钥保护）、订阅渲染、CDN 流量计量保护及核心源码布局。
 
 ---
 
 ## 1. 架构总览与网络拓扑
 
-`easy_x` 基于单一静态能力矩阵 `TOPOLOGIES`（[topology.py](../src/easy_x/domain/topology.py)）驱动三种部署拓扑，共用同一套安装状态机、订阅事务引擎与回滚框架。
+`easy_x` 基于单一静态能力矩阵 `TOPOLOGIES`（[topology.py](../src/easy_x/domain/topology.py)）驱动四种部署拓扑，共用同一套安装状态机、订阅事务引擎与回滚框架。
 
-### 三模式关键特性对比
+### 四模式关键特性对比
 
-| 特性 | 模式 1 (`reality`) | 模式 2 (`reality-cloudfront`) | 模式 3 (`reality-cloudflare`) |
-| :--- | :--- | :--- | :--- |
-| **代理核心** | Xray Core（最新官方 Release） | Xray Core（最新官方 Release） | Xray Core（最新官方 Release） |
-| **CDN 提供方** | 无 | AWS CloudFront | Cloudflare 橙云 |
-| **直连 Reality** | TCP `443` | TCP `443` | TCP `443` |
-| **CDN 传输协议** | 无 | VLESS WebSocket | VLESS XHTTP |
-| **本机监听端口** | `443`、`127.0.0.1:9443` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` |
-| **源站边缘守卫** | 无（订阅仅 Token 鉴权） | `X-Easy-X-Origin-Key`（CloudFront 源站头） | `X-Easy-X-Origin-Key`（Cloudflare 请求头 Transform Rule） |
-| **证书拓扑** | 双 lineage (`split_le`：直连 + 订阅；不部署订阅时只剩直连) | 单 lineage (`single_le`) | 双 lineage (`split_le`：直连 + 橙云节点) |
-| **985 GiB 流量熔断** | 不适用 | 启用 | 不适用 |
-| **443 主动探测日志** | 启用 | 启用 | 启用 |
+| 特性 | 模式 1 (`reality`) | 模式 2 (`reality-cloudfront`) | 模式 3 (`reality-cloudflare`) | 模式 4 (`reality-gcore`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **代理核心** | Xray Core（最新官方 Release） | Xray Core（最新官方 Release） | Xray Core（最新官方 Release） | Xray Core（最新官方 Release） |
+| **CDN 提供方** | 无 | AWS CloudFront | Cloudflare 橙云 | Gcore CDN |
+| **直连 Reality** | TCP `443` | TCP `443` | TCP `443` | TCP `443` |
+| **CDN 传输协议** | 无 | VLESS WebSocket | VLESS XHTTP | VLESS WebSocket |
+| **本机监听端口** | `443`、`127.0.0.1:9443` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` |
+| **源站边缘守卫** | 无（订阅仅 Token 鉴权） | `X-Easy-X-Origin-Key`（CloudFront 源站头） | `X-Easy-X-Origin-Key`（Cloudflare 请求头 Transform Rule） | `X-Easy-X-Origin-Key`（Gcore `staticRequestHeaders`） |
+| **回源 IP 管控** | 无 | 无 | 无 | nftables `table inet easy_x_gcore`（interval set + 开机恢复单元） |
+| **证书拓扑** | 双 lineage (`split_le`：直连 + 订阅；不部署订阅时只剩直连) | 单 lineage (`single_le`) | 双 lineage (`split_le`：直连 + 橙云节点) | 单 lineage (`single_le`) + Gcore 边缘 Let's Encrypt 证书 |
+| **985 GiB 流量熔断** | 不适用 | 启用 | 不适用 | 不适用 |
+| **客户端优选节点** | 无 | 无 | `cdnEdgeAddress` 优选域名 | Globalping 大陆三网优选 `CDN-AUTO`（最多 6 节点） |
+| **443 主动探测日志** | 启用 | 启用 | 启用 | 启用 |
 
 ### 1.1 模式 1：纯 Reality（单 `443` 双站点）
 - **公网监听**：公网仅开放 TCP `443`，由 Xray Core 的 Reality 入站监听，无 `10086` CDN 入站。
@@ -43,6 +45,14 @@
 - **证书隔离**：`easy_x` lineage 仅覆盖直连域名，`easy_x-cdn` lineage 仅覆盖橙云节点域名。
 
 ---
+
+### 1.4 模式 4：Reality + Gcore（VLESS over WebSocket）
+- **拓扑**：与模式 2 同构——公网单 `443` 由 Xray 监听，合法 Reality 握手走直连；非 Reality 握手（Gcore 回源、订阅、主动探测）回落 `127.0.0.1:9443` 的 Caddy，校验 `X-Easy-X-Origin-Key` 后反代到 `127.0.0.1:10086` 的 VLESS `ws` 入站。证书为单 lineage（`single_le`）：同一张 `easy_x` 证书同时覆盖直连域名与 Gcore 节点域名。
+- **回源鉴权**：仅 Origin-Key（不使用 mTLS）。Gcore 侧 `originProtocol: HTTPS` + 自定义 SNI/Host；源站另用 nftables 集合（`table inet easy_x_gcore`，原子替换，非 UFW 逐条规则）限定来自 Gcore 回源 IP 的 `443` 访问，并有开机恢复单元 `easy_x-gcore-origin-apply.service`。
+- **边缘证书**：Gcore 走 DNS-01（`use_dns01_le_challenge`），需账号开启 Managed DNS；`easy_x` 把 `_acme-challenge.<节点域名>` 以 NS 委派给 `ns1.gcorelabs.net` / `ns2.gcdn.services`。
+- **慢传播**：Gcore 配置与证书下发通常需 15 分钟左右、无承诺上界。安装器轮询上限 `180 × 10s`（30 分钟），**每 30 秒**打一条带真实已等待秒数与 resource 状态的进度；纯传播超时只写入告警并跳过公网验收，**不回滚、不失败**，后续 `sudo easy_x apply-cloud` 收敛。证书进入 `FAILED`/`CANCELLED` 终态则立即报错并指向 Managed DNS 与 `_acme-challenge` NS 委派排查。
+- **客户端优选**：优选池为 Gcore 官方 `AS199524` IPv4，POP 限定 `{ICN, HK, TYO, OSA, SEL}`，每 `/24` 取 1 个候选；用 Globalping 从中国大陆三网（`AS4134` / `AS4837` / `AS9808`，每家 2 探针，`TCP:443`）探测，**不设延迟/丢包筛选**，按 `0.6×p50 + 0.4×p90` 排序后跨运营商去重取前 6。缓存 `/var/lib/easy_x/gcore-cdn-ips.json`（2h 刷新 / 24h TTL，过期只告警不退化），手动刷新用 `easy_x gcore-refresh-ips`（附 p50/p90/loss 诊断，不参与筛选）。
+- **订阅分组**：Mihomo 的 `PROXY` 成员序为 `[直连节点, CDN-AUTO, *优选节点, *外部聚合节点]`，`CDN-AUTO` 为 `url-test` 且 `proxies` 恒非空。
 
 ## 2. 防火墙、端口与安全边界
 
@@ -111,7 +121,7 @@
 2. 模式 2 的证书阶段：`ensure_acm_certificate` 以云上现状为准（带 `easy_x-managed` 标签的证书优先，绕过用户自备同域名证书、验证失败与超龄 `PENDING_VALIDATION`）→ 写回验证 `CNAME` → `wait_acm_issued`。`state.json` 里的 ARN 被删或换掉时就在这一步自愈。
 3. 分发收敛：`ensure_distribution` 按 alias 反查（CloudFront alias 在账号内唯一），`_converge_distribution` 要求 `Comment` 与回源域名都属于 easy_x，且只在字段真的漂移时用 `--if-match <ETag>` 写回。
 4. 落盘与 `wait_distribution_deployed`：分布收敛（连同新 ACM ARN）后先**立即写一次** `state.json`，再轮询 `get-distribution` 到 `Status=Deployed`（上限 900s）；即使等待超时或后续 DNS/Transform Rule 失败也不会丢掉已建资源的追踪。
-5. 其余 DNS（直连 `A`）与模式 3 的 Transform Rule；模式 1 同步 `direct_domain` 与 `subscription_domain` 两条灰云 `A` 记录（未部署订阅时只有 `direct_domain`）；最后再写一次 `state.json`。
+5. 其余 DNS（直连 `A`）与模式 3 的 Transform Rule；模式 1 同步 `direct_domain` 与 `subscription_domain` 两条灰云 `A` 记录（未部署订阅时只有 `direct_domain`）；模式 4 同步回源 `A`、订阅 `CNAME` 与 `_acme-challenge` NS，幂等收敛 Gcore Origin Group / CDN Resource 后处理边缘证书：`FAILED`/`CANCELLED` 先 `retry_edge_le_certificate` 补救一次，非 `ACTIVE` 或资源非 `active` 时 `wait_edge_ready` 等待收敛（换证书时同步改写 `state.gcore_edge_cert_id`），仍未就绪则以 `VerificationError` 报出 resource/cert 状态与 `error_detail`；最后再写一次 `state.json`。
 6. `verify_public_deployment`：已部署订阅时对公网入口做无效 Token 探活（必须 `403`，模式 2/3 带源站守卫头）；未部署订阅时改为探未知路径 `/__easy_x_404_check__`（必须 `404`，入口分别是模式 1 的直连域名、模式 2 的订阅域名、模式 3 的节点域名），用来证明公网到源站的链路仍然可用。失败报「公网验收失败」（退出码 `7`）并提示先 `apply`。
 
 瞬时错误的重试边界（不靠“重试一切”，因为重试写入可能重复创建）：
@@ -157,11 +167,11 @@ easy_x/
 │   ├── __main__.py                  # python3 -m easy_x 入口
 │   ├── paths.py                     # 运行时路径布局 PathLayout
 │   ├── templates/                   # 随包发布的静态模板（mihomo.yaml、camouflage-*.html、aggregation.example.json）
-│   ├── domain/                      # 纯领域层（仅依赖 stdlib）：constants, topology, models, validators, errors
-│   ├── ports/                       # 抽象端口协议（typing.Protocol）：system, cloud
+│   ├── domain/                      # 纯领域层（仅依赖 stdlib）：constants, topology, models, validators, errors, gcore_ip_pool
+│   ├── ports/                       # 抽象端口协议（typing.Protocol）：system, cloud, probe
 │   ├── renderers/                   # 100% 纯函数渲染器（_shared, xray_server, caddy, subscription, camouflage）
-│   ├── adapters/                    # 薄外部适配器（_common, fs, process, http, lock, systemd, firewall, mangle, probe_log, host_init, skyline, zabbly, core_installer, cloudflare, aws_cloudfront, certbot）
-│   ├── workflows/                   # 用例编排与事务状态机（_common, host_init, install, lifecycle, uninstall, cloud_purge, container, state_store, traffic_guard, journal, subscription_txn, verification）
+│   ├── adapters/                    # 薄外部适配器（_common, fs, process, http, lock, systemd, firewall, mangle, probe_log, host_init, skyline, zabbly, core_installer, cloudflare, aws_cloudfront, certbot, gcore, globalping, nftables）
+│   ├── workflows/                   # 用例编排与事务状态机（_common, host_init, install, lifecycle, uninstall, cloud_purge, container, state_store, traffic_guard, journal, subscription_txn, verification, gcore_ips, gcore_origins）
 │   └── cli/                         # 薄 CLI 外壳（app.py, prompts.py）
 └── tests/                           # 架构门禁、纯渲染器、本机/云端适配器、端到端工作流与 CLI 契约测试
 ```

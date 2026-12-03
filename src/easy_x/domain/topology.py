@@ -19,10 +19,11 @@ class ProtocolId(str, Enum):
     REALITY = "reality"
     REALITY_CLOUDFRONT = "reality-cloudfront"
     REALITY_CLOUDFLARE = "reality-cloudflare"
+    REALITY_GCORE = "reality-gcore"
 
 
 ProxyCore = Literal["xray"]
-CdnProvider = Literal["cloudflare", "cloudfront", "none"]
+CdnProvider = Literal["cloudflare", "cloudfront", "gcore", "none"]
 CdnTransport = Literal["ws", "xhttp", "none"]
 EdgeGuard = Literal["origin_secret", "none"]
 CfRuleKind = Literal["none", "transform_rule_header"]
@@ -86,6 +87,19 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
         traffic_guard=False,
         probe_log=True,
     ),
+    ProtocolId.REALITY_GCORE: TopologySpec(
+        protocol=ProtocolId.REALITY_GCORE,
+        mode_number=4,
+        proxy_core="xray",
+        cdn_provider="gcore",
+        direct_reality=True,
+        cdn_transport="ws",
+        edge_guard="origin_secret",
+        cf_rule_kind="none",
+        cert_topology="single_le",
+        traffic_guard=False,
+        probe_log=True,
+    ),
 }
 
 _COMMON_STATE_FIELDS: frozenset[str] = frozenset(
@@ -118,13 +132,24 @@ _DIRECT_REALITY_FIELDS: frozenset[str] = frozenset(
     }
 )
 
+# 模式 2 与模式 4 都把 CDN 回源固定到一张源站证书上，共用这个回源域名字段。
+_ORIGIN_DOMAIN_FIELDS: frozenset[str] = frozenset({"cf_origin_domain"})
+
 _CLOUDFRONT_FIELDS: frozenset[str] = frozenset(
     {
-        "cf_origin_domain",
         "aws_cloudfront_distribution_id",
         "aws_cloudfront_domain",
         "aws_acm_certificate_arn",
         "cdn_traffic_protection_gb",
+    }
+)
+
+_GCORE_FIELDS: frozenset[str] = frozenset(
+    {
+        "gcore_origin_group_id",
+        "gcore_cdn_resource_id",
+        "gcore_cdn_cname",
+        "gcore_edge_cert_id",
     }
 )
 
@@ -152,14 +177,18 @@ def required_state_fields(
         fields |= _DIRECT_REALITY_FIELDS
     if spec.cdn_provider != "none":
         fields |= _CDN_FIELDS
-    # 模式 2 的订阅域名兼作 CloudFront 节点域名，不部署订阅也拆不掉；模式 1 的
+    # 模式 2/4 的订阅域名兼作 CDN 节点域名，不部署订阅也拆不掉；模式 1 的
     # 订阅域名只为订阅站服务，不部署订阅时整条链路都不存在。
-    if spec.cdn_provider == "cloudfront" or (
+    if spec.cdn_provider in {"cloudfront", "gcore"} or (
         spec.cdn_provider == "none" and deploy_subscription
     ):
         fields.add("subscription_domain")
+    if spec.cdn_provider in {"cloudfront", "gcore"}:
+        fields |= _ORIGIN_DOMAIN_FIELDS
     if spec.cdn_provider == "cloudfront":
         fields |= _CLOUDFRONT_FIELDS
+    if spec.cdn_provider == "gcore":
+        fields |= _GCORE_FIELDS
     if spec.edge_guard == "origin_secret":
         fields.add("origin_header_secret")
     if spec.cf_rule_kind == "transform_rule_header":

@@ -1,0 +1,188 @@
+"""Globalping v1 adapter: authenticated China-mainland TCP measurements."""
+
+import json
+from collections.abc import Mapping
+
+from easy_x.adapters._common import failure_message, json_string_field, validate_port
+from easy_x.domain.constants import (
+    GCORE_OPTIMIZER_PROBE_COUNTRY,
+    GLOBALPING_API_BASE_URL,
+    GLOBALPING_MAX_PROBES_PER_MEASUREMENT,
+)
+from easy_x.domain.errors import CloudApiError, ExternalCommandError, ValidationError
+from easy_x.domain.gcore_ip_pool import TcpProbeSample
+from easy_x.domain.models import SecretStr
+from easy_x.domain.validators import validate_globalping_token, validate_ipv4
+from easy_x.ports.probe import GlobalpingQuota, TcpProbeRequest
+from easy_x.ports.system import Clock, HttpClient
+
+_POLL_INTERVAL_SECONDS = 0.5
+
+
+def _int_header(headers: Mapping[str, str], name: str) -> int | None:
+    """Read one integer response header, ignoring a value Globalping did not send."""
+    raw = headers.get(name)
+    if raw is None:
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return None
+
+
+class GlobalpingAdapter:
+    """GlobalpingGateway implementation that only speaks through the injected HttpClient."""
+
+    def __init__(
+        self,
+        http: HttpClient,
+        clock: Clock,
+        *,
+        api_base: str = GLOBALPING_API_BASE_URL,
+    ) -> None:
+        self._http = http
+        self._clock = clock
+        self._api_base = api_base.rstrip("/")
+
+    def _api_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: SecretStr,
+        payload: Mapping[str, object] | None = None,
+    ) -> tuple[Mapping[str, object], Mapping[str, str]]:
+        """One authenticated call that returns the json document and its response headers."""
+        headers = {
+            "Authorization": f"Bearer {validate_globalping_token(token)}",
+            "Content-Type": "application/json",
+        }
+        body = None if payload is None else json.dumps(payload).encode("utf-8")
+        try:
+            response = self._http.request(
+                method, f"{self._api_base}{path}", headers=headers, body=body
+            )
+        except ExternalCommandError as exc:
+            raise CloudApiError(
+                failure_message(
+                    f"globalping {method} {path}", str(exc), redact=(token.reveal(),)
+                )
+            ) from None
+        document: object = None
+        if response.body:
+            try:
+                document = json.loads(response.body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                document = None
+        if not 200 <= response.status < 300:
+            raise CloudApiError(f"globalping {method} {path} returned http {response.status}")
+        if not isinstance(document, Mapping):
+            raise CloudApiError(f"globalping {method} {path} returned a malformed document")
+        return document, response.headers
+
+    def measure_tcp(
+        self,
+        request: TcpProbeRequest,
+        *,
+        token: SecretStr,
+        timeout_seconds: float = 30.0,
+    ) -> tuple[tuple[TcpProbeSample, ...], GlobalpingQuota]:
+        """Run one TCP ping measurement and return the China-mainland samples plus the quota."""
+        target = validate_ipv4(request.target_ip)
+        country = request.country.strip().upper()
+        if country != GCORE_OPTIMIZER_PROBE_COUNTRY:
+            raise ValidationError("Globalping 探测必须限定中国大陆探针（country=CN）")
+        carriers = tuple(request.carrier_asns)
+        if not carriers or any(
+            isinstance(asn, bool) or not isinstance(asn, int) or asn <= 0 for asn in carriers
+        ):
+            raise ValidationError("globalping carrier asn list must hold positive integers")
+        if request.probe_limit_per_carrier <= 0 or request.packets <= 0:
+            raise ValidationError("globalping probe limit and packet count must be positive")
+        validate_port(request.port)
+        if len(carriers) * request.probe_limit_per_carrier > GLOBALPING_MAX_PROBES_PER_MEASUREMENT:
+            raise ValidationError(
+                "globalping measurement exceeds "
+                f"{GLOBALPING_MAX_PROBES_PER_MEASUREMENT} probes per request"
+            )
+        payload: dict[str, object] = {
+            "type": "ping",
+            "target": target,
+            "locations": [
+                {"country": country, "asn": asn, "limit": request.probe_limit_per_carrier}
+                for asn in carriers
+            ],
+            "measurementOptions": {
+                "protocol": "TCP",
+                "port": request.port,
+                "packets": request.packets,
+            },
+        }
+        created, created_headers = self._api_json(
+            "POST", "/measurements", token=token, payload=payload
+        )
+        measurement_id = json_string_field(created, "id", "globalping measurement")
+        deadline = self._clock.monotonic() + timeout_seconds
+        while True:
+            document, _ = self._api_json("GET", f"/measurements/{measurement_id}", token=token)
+            if document.get("status") != "in-progress":
+                break
+            if self._clock.monotonic() >= deadline:
+                raise CloudApiError(
+                    f"globalping measurement {measurement_id} did not finish within "
+                    f"{timeout_seconds:g} seconds"
+                )
+            self._clock.sleep(_POLL_INTERVAL_SECONDS)
+        results = document.get("results")
+        if not isinstance(results, list):
+            raise CloudApiError("globalping measurement returned a malformed result list")
+        samples: list[TcpProbeSample] = []
+        for item in results:
+            probe = item.get("probe") if isinstance(item, Mapping) else None
+            outcome = item.get("result") if isinstance(item, Mapping) else None
+            location = probe.get("location") if isinstance(probe, Mapping) else None
+            if not isinstance(location, Mapping) or not isinstance(outcome, Mapping):
+                continue
+            asn = location.get("asn")
+            # 只采纳大陆指定运营商探针：境外 PoP 与其它 ASN 的回包一律忽略。
+            if isinstance(asn, bool) or not isinstance(asn, int) or asn not in carriers:
+                continue
+            if location.get("country") != country:
+                continue
+            timings = outcome.get("timings")
+            rtts: tuple[float, ...] = ()
+            if isinstance(timings, list):
+                rtts = tuple(
+                    float(rtt)
+                    for rtt in (
+                        entry.get("rtt") if isinstance(entry, Mapping) else None
+                        for entry in timings
+                    )
+                    if isinstance(rtt, float)
+                    or (isinstance(rtt, int) and not isinstance(rtt, bool))
+                )
+            stats = outcome.get("stats")
+            loss = stats.get("loss") if isinstance(stats, Mapping) else None
+            city = location.get("city")
+            samples.append(
+                TcpProbeSample(
+                    target_ip=target,
+                    carrier_asn=asn,
+                    probe_city=city if isinstance(city, str) else "",
+                    probe_country=country,
+                    rtts_ms=rtts,
+                    loss_ratio=float(loss)
+                    if isinstance(loss, (int, float)) and not isinstance(loss, bool)
+                    else 0.0,
+                )
+            )
+        # 额度按“探针执行次数”计，只有提交那一次响应头代表本次消耗。
+        normalized = {name.lower(): value for name, value in created_headers.items()}
+        return (
+            tuple(samples),
+            GlobalpingQuota(
+                remaining=_int_header(normalized, "x-ratelimit-remaining"),
+                limit=_int_header(normalized, "x-ratelimit-limit"),
+                reset_seconds=_int_header(normalized, "x-ratelimit-reset"),
+            ),
+        )

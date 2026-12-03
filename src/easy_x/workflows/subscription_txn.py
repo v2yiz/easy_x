@@ -6,6 +6,7 @@ from pathlib import Path
 
 from easy_x.domain.errors import EasyXError
 from easy_x.domain.models import State
+from easy_x.domain.topology import get_topology
 from easy_x.renderers import (
     SubscriptionBundle,
     render_caddyfile,
@@ -14,6 +15,7 @@ from easy_x.renderers import (
 )
 from easy_x.workflows._common import reload_caddy
 from easy_x.workflows.container import ServiceContainer
+from easy_x.workflows.gcore_ips import load_gcore_cdn_endpoints
 from easy_x.workflows.state_store import StateStore
 from easy_x.workflows.verification import verify_local_deployment
 
@@ -58,7 +60,12 @@ def publish_subscription_transaction(
     if state.deploy_subscription:
         store = StateStore(container.fs, container.paths)
         mihomo_template = store.load_template_text(container.templates_dir, "mihomo.yaml")
-        bundle = render_subscription_bundle(state, mihomo_template=mihomo_template)
+        cdn_endpoints: tuple[tuple[str, str], ...] = ()
+        if get_topology(state.protocol).cdn_provider == "gcore":
+            cdn_endpoints = load_gcore_cdn_endpoints(container, state)
+        bundle = render_subscription_bundle(
+            state, mihomo_template=mihomo_template, cdn_endpoints=cdn_endpoints
+        )
     caddyfile = render_caddyfile(
         state, container.caddy_paths(state), blocked=blocked, subscription_ok=subscription_ok
     )

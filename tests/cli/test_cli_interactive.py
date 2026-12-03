@@ -77,9 +77,9 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
     assert "1. reality" in rendered
     assert "2. reality-cloudfront" in rendered
     assert "3. reality-cloudflare" in rendered
-    assert rendered.index("2. reality-cloudfront") < rendered.index("部署模式（1-3，默认 1）")
+    assert rendered.index("2. reality-cloudfront") < rendered.index("部署模式（1-4，默认 1）")
     # 加速模式属于主机基线：必须在部署字段与凭据之前问完。
-    assert rendered.index("加速模式（1-3，默认 1）") < rendered.index("部署模式（1-3，默认 1）")
+    assert rendered.index("加速模式（1-3，默认 1）") < rendered.index("部署模式（1-4，默认 1）")
     assert rendered.index("加速模式（1-3，默认 1）") < rendered.index("订阅访问密码")
     assert rendered.index("直连域名") < rendered.index("CDN 节点域名")
     assert rendered.index("CDN 节点域名") < rendered.index("直连节点名称")
@@ -163,7 +163,7 @@ def test_install_interactive_cloudfront_skips_cf_node_domain_auto_detects_ip_and
     assert "CDN 节点域名" not in rendered
     assert "回源域名" not in rendered
     assert "VPS 公网 IPv4（默认 203.0.113.10）" in rendered
-    assert "输入无效：请输入 1、2 或 3" in rendered
+    assert "输入无效：请输入 1 到 4 之间的序号" in rendered
     assert "unknown protocol" not in rendered
     assert "Cloudflare 根域名格式无效（请填写合法域名，如 example.com）" in rendered
     assert "cf_zone" not in rendered
@@ -313,7 +313,7 @@ def test_install_interactive_cloudfront_accepts_all_defaults_and_autogenerates_o
 
     assert code == 0, err.getvalue() or out.getvalue()
     rendered = "".join(io.written)
-    assert "部署模式（1-3，默认 1）" in rendered
+    assert "部署模式（1-4，默认 1）" in rendered
     assert "直连域名（一级子域名，如 direct.example.com）（默认 direct.example.com）" in rendered
     assert "默认 sub.example.com" in rendered
     assert "直连节点名称（客户端显示名，如 reality）（默认 reality）" in rendered
@@ -412,7 +412,7 @@ def test_install_interactive_reality_accepts_mode_and_field_defaults(
 
     assert code == 0, err.getvalue() or out.getvalue()
     rendered = "".join(io.written)
-    assert "部署模式（1-3，默认 1）" in rendered
+    assert "部署模式（1-4，默认 1）" in rendered
     assert "直连域名（一级子域名，如 direct.example.com）（默认 direct.example.com）" in rendered
     assert "默认 sub.example.com" in rendered
     assert "直连节点名称（客户端显示名，如 reality）（默认 reality）" in rendered

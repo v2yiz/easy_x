@@ -206,6 +206,10 @@ class State:
     origin_header_secret: SecretStr | None = None
     cloudflare_transform_ruleset_id: str | None = None
     cloudflare_transform_rule_id: str | None = None
+    gcore_origin_group_id: int | None = None
+    gcore_cdn_resource_id: int | None = None
+    gcore_cdn_cname: str | None = None
+    gcore_edge_cert_id: int | None = None
 
     def __post_init__(self) -> None:
         # Local import keeps this module free of a models <-> validators import cycle.
@@ -256,12 +260,28 @@ class State:
             )
         ):
             raise StateError("reality_public_key must be non-empty printable text")
-        if spec.cdn_provider in {"cloudfront", "none"}:
+        if spec.cdn_provider in {"cloudfront", "gcore", "none"}:
             validators.validate_subscription_domain_conflict(
                 subscription_domain=self.subscription_domain,
                 cf_origin_domain=self.cf_origin_domain,
                 direct_domain=self.direct_domain,
             )
+        if spec.cdn_provider == "gcore":
+            for name in _GCORE_POSITIVE_ID_FIELDS:
+                value = getattr(self, name)
+                if value is not None and (isinstance(value, bool) or value <= 0):
+                    raise StateError(f"{name} must be a positive integer")
+            cname = self.gcore_cdn_cname
+            if cname is not None:
+                # Gcore 账号的 CNAME 目标不能是用户自己的域名，否则 CNAME 成环。
+                normalized = validators.validate_fqdn(cname, field_name="gcore_cdn_cname")
+                clashes = [
+                    other
+                    for other in ("subscription_domain", "cf_node_domain")
+                    if normalized == getattr(self, other)
+                ]
+                if clashes:
+                    raise StateError(f"gcore_cdn_cname must differ from {clashes[0]}")
 
     def to_json_dict(self, include_secrets: bool = True) -> dict[str, object]:
         payload: dict[str, object] = {}
@@ -354,6 +374,10 @@ class State:
                     raw, "cloudflare_transform_ruleset_id"
                 ),
                 cloudflare_transform_rule_id=_as_optional_str(raw, "cloudflare_transform_rule_id"),
+                gcore_origin_group_id=_as_optional_int(raw, "gcore_origin_group_id"),
+                gcore_cdn_resource_id=_as_optional_int(raw, "gcore_cdn_resource_id"),
+                gcore_cdn_cname=_optional_fqdn(raw, "gcore_cdn_cname"),
+                gcore_edge_cert_id=_as_optional_int(raw, "gcore_edge_cert_id"),
             )
         except StateError:
             raise
@@ -365,6 +389,13 @@ _TOPOLOGY_CONDITIONAL_FIELDS: tuple[str, ...] = tuple(
     field.name
     for field in fields(State)
     if field.name != "scheduled_reboot_hour" and field.default is None
+)
+
+# Gcore 主键类字段：布尔值会静默变成 0/1，因此显式拒绝。
+_GCORE_POSITIVE_ID_FIELDS: tuple[str, ...] = (
+    "gcore_origin_group_id",
+    "gcore_cdn_resource_id",
+    "gcore_edge_cert_id",
 )
 
 
@@ -402,7 +433,7 @@ class InstallIdentity:
             raise StateError(
                 f"install identity carries cf_node_domain for {self.protocol.value}"
             )
-        if spec.cdn_provider != "cloudfront" and self.cf_origin_domain is not None:
+        if spec.cdn_provider not in {"cloudfront", "gcore"} and self.cf_origin_domain is not None:
             raise StateError(
                 f"install identity carries cloudfront fields for {self.protocol.value}"
             )

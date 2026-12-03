@@ -173,3 +173,27 @@ def test_systemd_refuses_a_directive_that_injects_lines() -> None:
         systemd.render_service_unit(
             description="easy_x\nUser=root", exec_start="/usr/bin/true"
         )
+
+
+def test_systemd_timer_renders_the_optional_randomized_delay(tmp_path: Path) -> None:
+    manager = SystemdManager(_RecordingRunner(), AtomicFileStore(), tmp_path)
+    timer = manager.render_timer_unit(
+        description="easy_x gcore ip refresh",
+        unit="easy_x-gcore-ip-refresh.service",
+        on_unit_active_sec="2h",
+        randomized_delay_sec="10m",
+    )
+    assert "RandomizedDelaySec=10m" in timer
+    plain = manager.render_timer_unit(
+        description="easy_x gcore ip refresh",
+        unit="easy_x-gcore-ip-refresh.service",
+        on_unit_active_sec="2h",
+    )
+    assert "RandomizedDelaySec" not in plain
+    with pytest.raises(ValidationError):
+        manager.render_timer_unit(
+            description="broken timer",
+            unit="easy_x-gcore-ip-refresh.service",
+            on_unit_active_sec="2h",
+            randomized_delay_sec="10m\nExecStart=/bin/true",
+        )

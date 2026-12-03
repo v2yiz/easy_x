@@ -155,8 +155,8 @@ def test_python_310_compatibility() -> None:
 
 def test_topologies_cover_all_protocols() -> None:
     assert set(TOPOLOGIES) == set(ProtocolId)
-    assert len(TOPOLOGIES) == 3
-    assert sorted(spec.mode_number for spec in TOPOLOGIES.values()) == [1, 2, 3]
+    assert len(TOPOLOGIES) == 4
+    assert sorted(spec.mode_number for spec in TOPOLOGIES.values()) == [1, 2, 3, 4]
     for protocol, spec in TOPOLOGIES.items():
         assert spec.protocol is protocol
 
@@ -166,6 +166,7 @@ def test_required_listen_ports_per_topology() -> None:
         ProtocolId.REALITY: (443, 9443),
         ProtocolId.REALITY_CLOUDFRONT: (443, 9443, 10086),
         ProtocolId.REALITY_CLOUDFLARE: (443, 9443, 10086),
+        ProtocolId.REALITY_GCORE: (443, 9443, 10086),
     }
     assert {protocol: required_listen_ports(protocol) for protocol in ProtocolId} == expected
 
@@ -220,6 +221,27 @@ def test_required_state_fields_follow_topology_capabilities() -> None:
     } <= reality_cloudflare
     assert "origin_header_secret" in reality_cloudflare
     assert "aws_acm_certificate_arn" not in reality_cloudflare
+
+    reality_gcore = required_state_fields(ProtocolId.REALITY_GCORE)
+    assert {
+        "subscription_domain",
+        "cf_origin_domain",
+        "cf_node_domain",
+        "cf_node_prefix",
+        "origin_header_secret",
+        "gcore_origin_group_id",
+        "gcore_cdn_resource_id",
+        "gcore_cdn_cname",
+        "gcore_edge_cert_id",
+    } <= reality_gcore
+    assert {
+        "aws_cloudfront_distribution_id",
+        "aws_cloudfront_domain",
+        "aws_acm_certificate_arn",
+        "cdn_traffic_protection_gb",
+        "cloudflare_transform_ruleset_id",
+        "cloudflare_transform_rule_id",
+    }.isdisjoint(reality_gcore)
 
 
 def test_sso_literals_only_in_constants() -> None:

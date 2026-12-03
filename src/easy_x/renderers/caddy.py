@@ -178,7 +178,7 @@ def render_caddyfile(
     addresses = _site_addresses(state, spec)
     upstream = f"127.0.0.1:{PORT_LOCAL_CDN_BACKEND}"
     lines = _render_template(_GLOBAL_OPTIONS, {"admin_socket": paths.admin_socket})
-    if spec.cdn_provider == "cloudfront":
+    if spec.cert_topology == "single_le" and spec.cdn_provider != "none":
         lines += _guarded_site(
             state,
             spec,
@@ -229,10 +229,10 @@ def _site_addresses(state: State, spec: TopologySpec) -> tuple[str, ...]:
     direct = state.direct_domain
     if direct is None:
         raise ConfigError(f"{state.protocol.value} 缺少直连域名")
-    if spec.cdn_provider == "cloudfront":
+    if spec.cert_topology == "single_le" and spec.cdn_provider != "none":
         origin = state.cf_origin_domain
         if origin is None:
-            raise ConfigError(f"{state.protocol.value} 缺少 CloudFront 源站域名")
+            raise ConfigError(f"{state.protocol.value} 缺少 CDN 源站域名")
         hosts = (direct,) if origin == direct else (direct, origin)
         return (", ".join(f"https://{host}{suffix}" for host in hosts),)
     if spec.cdn_provider == "none":
@@ -481,7 +481,7 @@ def validate_caddyfile(
         _expect(f"{address} {{" in content, f"Caddyfile 缺少站点地址：{address}")
     sites = (
         1
-        if spec.cdn_provider == "cloudfront"
+        if (spec.cert_topology == "single_le" and spec.cdn_provider != "none")
         or (spec.cdn_provider == "none" and not state.deploy_subscription)
         else 2
     )

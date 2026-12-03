@@ -4,7 +4,11 @@ import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from easy_x.domain.constants import INSTALL_PROGRESS_SCHEMA_VERSION, PORT_PUBLIC_HTTPS
+from easy_x.domain.constants import (
+    GCORE_ORIGIN_NFT_TABLE,
+    INSTALL_PROGRESS_SCHEMA_VERSION,
+    PORT_PUBLIC_HTTPS,
+)
 from easy_x.domain.errors import EasyXError, StateError, ValidationError
 from easy_x.domain.models import InstallProgress
 from easy_x.domain.topology import ProtocolId
@@ -12,6 +16,7 @@ from easy_x.workflows._common import read_camouflage_manifest
 from easy_x.workflows.container import (
     CERT_RENEW_UNITS,
     CORE_UNITS,
+    GCORE_UNITS,
     PROBE_LOG_UNIT,
     REBOOT_UNITS,
     TRAFFIC_GUARD_UNITS,
@@ -28,6 +33,7 @@ APPLICATION_STEP_ORDER: tuple[str, ...] = (
     "camouflage",
     "core_services",
     "maintenance_timers",
+    "gcore_nft_table",
 )
 
 
@@ -129,7 +135,7 @@ def _revert_maintenance_timers(
     container: ServiceContainer, protocol: ProtocolId
 ) -> tuple[tuple[str, str], ...]:
     warnings: list[tuple[str, str]] = []
-    units = (*TRAFFIC_GUARD_UNITS, *REBOOT_UNITS, *CERT_RENEW_UNITS, PROBE_LOG_UNIT)
+    units = (*TRAFFIC_GUARD_UNITS, *REBOOT_UNITS, *CERT_RENEW_UNITS, *GCORE_UNITS, PROBE_LOG_UNIT)
     for unit in units:
         try:
             container.systemd.remove_unit(unit)
@@ -198,6 +204,26 @@ def _revert_application_rule(container: ServiceContainer, protocol: ProtocolId) 
     container.firewall.delete_stale_rules(only_port=PORT_PUBLIC_HTTPS)
 
 
+def _revert_gcore_nft_table(
+    container: ServiceContainer, protocol: ProtocolId
+) -> None:
+    """Drop the origin allowlist and its persisted inputs, only for the Gcore topology.
+
+    协议门控与 ``_revert_certbot_lineages`` 对称：模式 1/2/3 在卸载时绝不能碰 ``nft``。
+    """
+    if protocol is not ProtocolId.REALITY_GCORE:
+        return None
+    container.origin_ip_set.remove_table(GCORE_ORIGIN_NFT_TABLE)
+    for path in (
+        container.paths.gcore_origin_nft_file,
+        container.paths.gcore_origin_ips_file,
+        container.paths.gcore_cdn_ips_file,
+    ):
+        container.fs.remove(path)
+    StateStore(container.fs, container.paths).remove_globalping_token()
+    return None
+
+
 _StepHandler = Callable[[ServiceContainer, ProtocolId], tuple[tuple[str, str], ...] | None]
 
 _STEP_HANDLERS: dict[str, _StepHandler] = {
@@ -208,4 +234,5 @@ _STEP_HANDLERS: dict[str, _StepHandler] = {
     "mangle": _revert_mangle,
     "probe_log": _revert_probe_log,
     "ufw_rules": _revert_application_rule,
+    "gcore_nft_table": _revert_gcore_nft_table,
 }

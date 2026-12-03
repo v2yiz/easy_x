@@ -3,7 +3,7 @@
 import base64
 import binascii
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from easy_x.domain.errors import ConfigError
@@ -25,6 +25,18 @@ _NODE_MARKER = "# EASY_X_PROXY_NODE"
 _NAME_MARKER = "# EASY_X_PROXY_NAME"
 _GROUP_MARKER = "# EASY_X_PROXY_GROUP"
 
+# 模式 4 的自动测速组：成员恒为实际渲染出的 Gcore 节点，永不为空。
+_CDN_AUTO_GROUP = "CDN-AUTO"
+_CDN_AUTO_BLOCK_HEAD = (
+    f"    - name: {_CDN_AUTO_GROUP}",
+    "      type: url-test",
+    "      url: 'https://www.gstatic.com/generate_204'",
+    "      interval: 300",
+    "      tolerance: 50",
+    "      lazy: true",
+    "      proxies:",
+)
+
 
 @dataclass(frozen=True)
 class SubscriptionBundle:
@@ -33,10 +45,17 @@ class SubscriptionBundle:
     files: Mapping[str, bytes]
 
 
-def render_subscription_bundle(state: State, *, mihomo_template: str) -> SubscriptionBundle:
-    """Render every subscription product once per node for both default and -all variants."""
+def render_subscription_bundle(
+    state: State, *, mihomo_template: str, cdn_endpoints: Sequence[tuple[str, str]] = ()
+) -> SubscriptionBundle:
+    """Render every subscription product once per node for both default and -all variants.
+
+    ``cdn_endpoints`` holds ``(node_name, server_ip)`` pairs of the optimised Gcore edges.
+    An empty sequence (cold start, no cache) degrades to the single ``cf_node_domain`` node.
+    """
     spec = get_topology(state.protocol)
     products: list[tuple[bool, str, str, str]] = []
+    cdn_node_names: list[str] = []
     if spec.direct_reality:
         node_name = state.direct_node_name
         if node_name is None:
@@ -47,9 +66,23 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
         prefix = state.cf_node_prefix
         if prefix is None:
             raise ConfigError(f"{state.protocol.value} 缺少 CDN 节点名")
-        products.append(
-            (False, prefix, build_xray_cdn_uri(state), build_mihomo_xray_cdn_yaml(state))
+        endpoints: list[tuple[str, str | None]] = (
+            [(name, server) for name, server in cdn_endpoints]
+            if spec.cdn_provider == "gcore"
+            else []
         )
+        if not endpoints:
+            endpoints = [(prefix, None)]
+        for name, server in endpoints:
+            cdn_node_names.append(name)
+            products.append(
+                (
+                    False,
+                    name,
+                    build_xray_cdn_uri(state, server_override=server, name_override=name),
+                    build_mihomo_xray_cdn_yaml(state, server_override=server, name_override=name),
+                )
+            )
     for node in state.subscription_config.nodes:
         if isinstance(node, VlessRealityNode):
             uri, block = (
@@ -67,10 +100,21 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
         if sum(1 for line in lines if line == marker) != 1:
             raise ConfigError(f"Mihomo 模板占位符必须且只能出现一次：{marker}")
     files: dict[str, bytes] = {}
+    groups = (
+        [
+            *_CDN_AUTO_BLOCK_HEAD,
+            *(f"        - {json_scalar(name)}" for name in cdn_node_names),
+        ]
+        if spec.cdn_provider == "gcore"
+        else []
+    )
     for suffix, include_optional in (("", False), ("-all", True)):
         chosen = [entry for entry in products if include_optional or not entry[0]]
         uris = [uri for _, _, uri, _ in chosen]
         names = [name for _, name, _, _ in chosen]
+        if spec.cdn_provider == "gcore":
+            # 直连 Reality 排第一，CDN-AUTO 紧随其后，其后才是各优选节点与外部节点。
+            names = [*names[:1], _CDN_AUTO_GROUP, *names[1:]]
         blocks = [block for _, _, _, block in chosen]
         files[f"base64{suffix}.txt"] = base64.b64encode("\n".join(uris).encode()) + b"\n"
         output: list[str] = []
@@ -81,8 +125,10 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
             if line == _NAME_MARKER:
                 output.extend(f"        - {json_scalar(name)}" for name in names)
                 continue
-            if line != _GROUP_MARKER:
-                output.append(line)
+            if line == _GROUP_MARKER:
+                output.extend(groups)
+                continue
+            output.append(line)
         files[f"mihomo{suffix}.yaml"] = ("\n".join(output) + "\n").encode()
     for label, secret in (
         ("源站头密钥", state.origin_header_secret),

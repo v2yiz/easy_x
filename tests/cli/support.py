@@ -20,11 +20,13 @@ from easy_x.cli.app import main
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
     CERTBOT_LINEAGE_DIRECT,
+    CF_MANAGED_COMMENT,
     INSTALL_PROGRESS_SCHEMA_VERSION,
     PORT_PUBLIC_HTTPS,
     STATE_SCHEMA_VERSION,
 )
-from easy_x.domain.errors import CloudApiError, ConfigError
+from easy_x.domain.errors import CloudApiError, ConfigError, ValidationError
+from easy_x.domain.gcore_ip_pool import TcpProbeSample
 from easy_x.domain.models import (
     InstallProgress,
     SecretStr,
@@ -39,8 +41,14 @@ from easy_x.ports.cloud import (
     CertbotCertInfo,
     CloudFrontDistribution,
     DnsRecord,
+    GcoreCdnResource,
+    GcoreEdgeCertStatus,
+    GcoreOriginGroup,
+    GcoreOriginIpList,
+    GcoreWaitResult,
     ZoneSettingsSnapshot,
 )
+from easy_x.ports.probe import GlobalpingQuota, TcpProbeRequest
 from easy_x.ports.system import CommandResult, HttpResponse
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
@@ -50,6 +58,12 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _TEMPLATES = _REPO_ROOT / "src" / "easy_x" / "templates"
 
 _CF_TOKEN = "cf-token-abcdefghijklmnopqrst"
+
+_GCORE_TOKEN = "gcore-token-2026-abcdef"
+
+_GLOBALPING_TOKEN = "globalping-token-2026"
+
+_GCORE_ACCOUNT_CNAME = "cl-test.gcdn.co"
 
 _OWNER_TOKEN = "owner-token-1234"
 
@@ -514,6 +528,30 @@ class _Cloudflare:
     ) -> None:
         self._calls.add(f"cloudflare.delete_rule:{ruleset_id}")
 
+    def ensure_ns_delegation(
+        self,
+        token: SecretStr,
+        zone_id: str,
+        *,
+        name: str,
+        nameservers: Sequence[str],
+        ttl: int = 1,
+        comment: str = CF_MANAGED_COMMENT,
+    ) -> tuple[DnsRecord, ...]:
+        self._calls.add(f"cloudflare.ns_delegation:{name}")
+        return tuple(
+            DnsRecord(
+                id=f"rec-{name}-{index}",
+                record_type="NS",
+                name=name,
+                content=target,
+                proxied=False,
+                ttl=ttl,
+                comment=comment,
+            )
+            for index, target in enumerate(nameservers)
+        )
+
 class _CloudFront:
     def __init__(self, calls: _Calls) -> None:
         self._calls = calls
@@ -647,6 +685,231 @@ class _Certbot:
         self._calls.add(f"certbot.fingerprint:{host}")
         return expected_sha256
 
+
+class _Gcore:
+    """GcoreGateway double: canned IDs, captured tokens and an optional never-ready wait."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.deleted: list[str] = []
+        self.tokens: list[str] = []
+        self.resources: dict[int, GcoreCdnResource] = {}
+        self.origin_groups: dict[int, GcoreOriginGroup] = {}
+        self.issued_certs: set[int] = set()
+        self.account_cname = _GCORE_ACCOUNT_CNAME
+        self.cert_id = 9001
+        self.origin_ipv4_cidrs: tuple[str, ...] = ("203.0.113.0/24",)
+        self.geofeed_csv = ""
+        self.ready = True
+
+    def verify_token_and_get_account_cname(self, token: SecretStr) -> str:
+        self.calls.append("verify")
+        self.tokens.append(token.reveal())
+        return self.account_cname
+
+    def ensure_origin_group(
+        self, token: SecretStr, *, name: str, origin_domain: str, origin_port: int = 443
+    ) -> GcoreOriginGroup:
+        self.calls.append(f"origin_group:{name}")
+        for group in self.origin_groups.values():
+            if group.name == name:
+                return group
+        group = GcoreOriginGroup(
+            group_id=101, name=name, origin_domain=origin_domain, origin_port=origin_port
+        )
+        self.origin_groups[group.group_id] = group
+        return group
+
+    def list_origin_groups(self, token: SecretStr) -> tuple[GcoreOriginGroup, ...]:
+        return tuple(self.origin_groups.values())
+
+    def delete_origin_group(self, token: SecretStr, group_id: int) -> None:
+        if group_id not in self.origin_groups:
+            raise CloudApiError(f"gcore DELETE /cdn/origin_groups/{group_id} returned http 404")
+        del self.origin_groups[group_id]
+        self.deleted.append(f"gcore:origin_group:{group_id}")
+
+    def ensure_cdn_resource(
+        self,
+        token: SecretStr,
+        *,
+        user_cname: str,
+        origin_group_id: int,
+        origin_domain: str,
+        origin_header_name: str,
+        origin_header_secret: SecretStr,
+    ) -> GcoreCdnResource:
+        self.calls.append(f"cdn_resource:{user_cname}")
+        for resource in self.resources.values():
+            if resource.user_cname == user_cname:
+                return resource
+        resource = GcoreCdnResource(
+            resource_id=4242,
+            user_cname=user_cname,
+            account_cname=self.account_cname,
+            origin_group_id=origin_group_id,
+            status="processed",
+            ssl_enabled=True,
+            ssl_data=None,
+            origin_header_present=True,
+        )
+        self.resources[resource.resource_id] = resource
+        return resource
+
+    def get_cdn_resource(
+        self, token: SecretStr, resource_id: int
+    ) -> GcoreCdnResource | None:
+        return self.resources.get(resource_id)
+
+    def list_cdn_resources(self, token: SecretStr) -> tuple[GcoreCdnResource, ...]:
+        return tuple(self.resources.values())
+
+    def delete_cdn_resource(self, token: SecretStr, resource_id: int) -> None:
+        if resource_id not in self.resources:
+            raise CloudApiError(f"gcore DELETE /cdn/resources/{resource_id} returned http 404")
+        del self.resources[resource_id]
+        self.deleted.append(f"gcore:cdn_resource:{resource_id}")
+
+    def issue_edge_le_certificate(
+        self, token: SecretStr, resource_id: int, *, user_cname: str
+    ) -> GcoreEdgeCertStatus:
+        self.issued_certs.add(self.cert_id)
+        resource = self.resources.get(resource_id)
+        if resource is not None:
+            self.resources[resource_id] = replace(resource, ssl_data=self.cert_id)
+        return GcoreEdgeCertStatus(
+            cert_id=self.cert_id, status="PENDING", use_dns01_le_challenge=True
+        )
+
+    def get_edge_cert_status(
+        self, token: SecretStr, resource_id: int, *, cert_id: int | None = None
+    ) -> GcoreEdgeCertStatus:
+        return GcoreEdgeCertStatus(
+            cert_id=cert_id if cert_id is not None else self.cert_id,
+            status="ACTIVE" if self.ready else "PENDING",
+            use_dns01_le_challenge=True,
+        )
+
+    def retry_edge_le_certificate(
+        self, token: SecretStr, resource_id: int, *, cert_id: int, user_cname: str
+    ) -> GcoreEdgeCertStatus:
+        self.issued_certs.add(cert_id)
+        return GcoreEdgeCertStatus(
+            cert_id=cert_id, status="PENDING", use_dns01_le_challenge=True
+        )
+
+    def delete_edge_certificate(self, token: SecretStr, cert_id: int) -> None:
+        if cert_id not in self.issued_certs:
+            raise CloudApiError(f"gcore DELETE /cdn/sslData/{cert_id} returned http 404")
+        self.issued_certs.discard(cert_id)
+        self.deleted.append(f"gcore:edge_cert:{cert_id}")
+
+    def wait_edge_ready(
+        self,
+        token: SecretStr,
+        resource_id: int,
+        *,
+        user_cname: str,
+        cert_id: int,
+        max_attempts: int = 90,
+        interval_seconds: float = 10.0,
+        on_progress: Callable[[int, int, float, str], None] | None = None,
+    ) -> GcoreWaitResult:
+        status = "active" if self.ready else "processed"
+        if on_progress is not None:
+            on_progress(1, 1, 0.0, status)
+        return GcoreWaitResult(
+            ready=self.ready,
+            elapsed_seconds=0.0,
+            attempts=1,
+            resource_status=status,
+            cert_status="ACTIVE" if self.ready else "PENDING",
+            cert_id=cert_id,
+            warning=None if self.ready else "not ready",
+        )
+
+    def purge_resource_cache(
+        self, token: SecretStr, resource_id: int, *, paths: Sequence[str] = ()
+    ) -> None:
+        self.calls.append(f"purge:{resource_id}")
+
+    def fetch_origin_ip_list(self) -> GcoreOriginIpList:
+        return GcoreOriginIpList(
+            ipv4_cidrs=self.origin_ipv4_cidrs,
+            ipv6_cidrs=(),
+            fetched_at_utc="2026-05-01T12:00:00Z",
+        )
+
+    def fetch_public_edge_ips(self) -> tuple[str, ...]:
+        return ()
+
+    def fetch_geofeed_csv(self) -> str:
+        return self.geofeed_csv
+
+
+class _Globalping:
+    """GlobalpingGateway double spending credits and returning one sample per carrier."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[int, ...]]] = []
+        self.tokens: list[str] = []
+        self.remaining: int | None = 500
+
+    def measure_tcp(
+        self,
+        request: TcpProbeRequest,
+        *,
+        token: SecretStr,
+        timeout_seconds: float = 30.0,
+    ) -> tuple[tuple[TcpProbeSample, ...], GlobalpingQuota]:
+        self.calls.append((request.target_ip, tuple(request.carrier_asns)))
+        self.tokens.append(token.reveal())
+        cost = len(request.carrier_asns) * request.probe_limit_per_carrier
+        if self.remaining is not None:
+            self.remaining = max(0, self.remaining - cost)
+        octet = int(request.target_ip.rsplit(".", 1)[-1])
+        samples = tuple(
+            TcpProbeSample(
+                target_ip=request.target_ip,
+                carrier_asn=asn,
+                probe_city="",
+                probe_country="CN",
+                rtts_ms=(float(octet), float(octet) + 2.0),
+                loss_ratio=0.0,
+            )
+            for asn in request.carrier_asns
+        )
+        return samples, GlobalpingQuota(
+            remaining=self.remaining, limit=500, reset_seconds=None
+        )
+
+
+class _OriginIpSet:
+    """OriginIpSetGateway double recording what would have been loaded."""
+
+    def __init__(self) -> None:
+        self.applied: list[tuple[str, str, tuple[str, ...]]] = []
+        self.removed: list[str] = []
+        self.snapshots: list[Path] = []
+        self.fail = False
+
+    def apply_origin_cidrs(
+        self, table_name: str, set_name: str, cidrs: Sequence[str], *, port: int = 443
+    ) -> None:
+        if self.fail:
+            raise ValidationError("injected nft failure")
+        self.applied.append((table_name, set_name, tuple(cidrs)))
+
+    def apply_snapshot_file(self, snapshot_path: Path) -> None:
+        self.snapshots.append(snapshot_path)
+
+    def remove_table(self, table_name: str) -> None:
+        self.removed.append(table_name)
+
+    def read_set_count(self, table_name: str, set_name: str) -> int | None:
+        return len(self.applied[-1][2]) if self.applied else None
+
+
 class _Http:
     """HttpClient double serving the local acceptance probes the workflows issue."""
 
@@ -701,6 +964,9 @@ class _Host:
         self.probe_log = _ProbeLog(self.calls)
         self.cloudflare = _Cloudflare(self.calls)
         self.cloudfront = _CloudFront(self.calls)
+        self.gcore = _Gcore()
+        self.globalping = _Globalping()
+        self.origin_ip_set = _OriginIpSet()
         self.certbot = _Certbot(self.calls)
         # 已安装的主机总有证书 lineage：验收会校验指纹，缺失即视为故障。
         for lineage in (CERTBOT_LINEAGE_DIRECT, CERTBOT_LINEAGE_CDN):
@@ -726,6 +992,9 @@ class _Host:
             cloudflare=self.cloudflare,
             cloudfront=self.cloudfront,
             certbot=self.certbot,
+            gcore=self.gcore,
+            globalping=self.globalping,
+            origin_ip_set=self.origin_ip_set,
             host_root=root,
         )
         self.container = replace(
@@ -839,6 +1108,39 @@ def _mode2_state() -> State:
         cloudflare_transform_rule_id="rule-1",
     )
 
+def _mode4_state() -> State:
+    """Installed ``reality-gcore`` state: subscription domain doubles as the node domain."""
+    return State(
+        schema_version=STATE_SCHEMA_VERSION,
+        protocol=ProtocolId.REALITY_GCORE,
+        tcp_acceleration="bbr",
+        vps_public_ipv4="203.0.113.10",
+        cf_zone="example.com",
+        cloudflare_zone_id="zone-1",
+        sub_download_name="main",
+        owner_token=SecretStr(_OWNER_TOKEN),
+        subscription_config=_subscription_config(),
+        mihomo_template_snapshot=_mihomo_template(),
+        scheduled_reboot_enabled=False,
+        cf_node_domain="node.example.com",
+        cf_node_prefix="edge",
+        vless_uuid=_VLESS_UUID,
+        vless_path="/edge",
+        direct_domain="direct.example.com",
+        direct_node_name="direct-edge",
+        reality_private_key=SecretStr(_REALITY_PRIVATE_KEY),
+        reality_public_key=_REALITY_PUBLIC_KEY,
+        reality_short_id="ab12cd34",
+        subscription_domain="node.example.com",
+        cf_origin_domain="origin.example.com",
+        origin_header_secret=SecretStr(_ORIGIN_SECRET),
+        gcore_origin_group_id=101,
+        gcore_cdn_resource_id=4242,
+        gcore_cdn_cname=_GCORE_ACCOUNT_CNAME,
+        gcore_edge_cert_id=9001,
+    )
+
+
 def _progress(steps: tuple[str, ...]) -> InstallProgress:
     return InstallProgress(
         schema_version=INSTALL_PROGRESS_SCHEMA_VERSION,
@@ -847,6 +1149,7 @@ def _progress(steps: tuple[str, ...]) -> InstallProgress:
         completed_local_steps=steps,
         retained_cloud_inventory=(),
     )
+
 
 def _probe_log_text() -> str:
     def line(source: str) -> str:

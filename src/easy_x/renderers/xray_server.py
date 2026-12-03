@@ -312,7 +312,9 @@ def build_xray_reality_uri(state: State) -> str:
     )
 
 
-def build_xray_cdn_uri(state: State) -> str:
+def build_xray_cdn_uri(
+    state: State, *, server_override: str | None = None, name_override: str | None = None
+) -> str:
     """VLESS CDN share link; SNI/Host stay the public CDN host even behind cdnEdgeAddress."""
     spec = _topology(state, core="xray")
     host = _cdn_public_host(state, spec)
@@ -334,9 +336,9 @@ def build_xray_cdn_uri(state: State) -> str:
     ]
     return render_vless_uri(
         uuid=state.vless_uuid,
-        host=_cdn_edge_address(state, spec),
+        host=server_override or _cdn_edge_address(state, spec),
         port=PORT_PUBLIC_HTTPS,
-        name=_cdn_node_name(state),
+        name=name_override or _cdn_node_name(state),
         query=query,
     )
 
@@ -361,7 +363,9 @@ def build_mihomo_xray_reality_yaml(state: State) -> str:
     )
 
 
-def build_mihomo_xray_cdn_yaml(state: State) -> str:
+def build_mihomo_xray_cdn_yaml(
+    state: State, *, server_override: str | None = None, name_override: str | None = None
+) -> str:
     """Mihomo proxy entry for the CDN inbound (WebSocket or XHTTP)."""
     spec = _topology(state, core="xray")
     host = _cdn_public_host(state, spec)
@@ -382,8 +386,8 @@ def build_mihomo_xray_cdn_yaml(state: State) -> str:
             '      mode: "auto"',
         ]
     return render_vless_mihomo_yaml(
-        name=_cdn_node_name(state),
-        host=_cdn_edge_address(state, spec),
+        name=name_override or _cdn_node_name(state),
+        host=server_override or _cdn_edge_address(state, spec),
         port=PORT_PUBLIC_HTTPS,
         uuid=state.vless_uuid,
         network=spec.cdn_transport,

@@ -115,6 +115,27 @@ class StateStore:
     def remove_cf_token(self) -> None:
         self._fs.remove(self._cf_token_file())
 
+    def load_globalping_token(self) -> SecretStr | None:
+        """Read the 0600 Globalping token, or None when the file is absent/empty."""
+        path = self._paths.globalping_token_file
+        if not self._fs.exists(path):
+            return None
+        try:
+            value = self._fs.read_text(path).strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(
+                f"Globalping Token 文件无法读取：{path}；请重新执行 install 提供 Token"
+            ) from exc
+        return SecretStr(value) if value else None
+
+    def save_globalping_token(self, token: SecretStr) -> None:
+        self._fs.write_atomic(
+            self._paths.globalping_token_file, token.reveal().encode("utf-8"), mode=_SECRET_MODE
+        )
+
+    def remove_globalping_token(self) -> None:
+        self._fs.remove(self._paths.globalping_token_file)
+
     def load_template_text(self, templates_dir: Path, name: str) -> str:
         path = templates_dir / name
         if not self._fs.exists(path):

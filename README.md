@@ -6,10 +6,10 @@
 
 ## 详细文档
 
-- [前置准备手册](docs/preparation-guide.md)：域名规划、Cloudflare Token 与 AWS 密钥准备
+- [前置准备手册](docs/preparation-guide.md)：域名规划、Cloudflare Token、AWS 密钥与 Gcore / Globalping 凭据准备
 - [客户端使用指南](docs/client-guide.md)：客户端推荐、订阅导入与分流排障
 - [运维与排障指南](docs/operations-guide.md)：日常维护、证书续期、流量保护与卸载
-- [系统架构与技术参考](docs/technical-reference.md)：架构设计、三模式拓扑与安全边界
+- [系统架构与技术参考](docs/technical-reference.md)：架构设计、四模式拓扑与安全边界
 
 ---
 
@@ -17,7 +17,7 @@
 
 - **主机环境**：全新 Debian 12/13 或 Ubuntu 22.04/24.04/26.04 LTS，具备公网 IPv4 与 `root` 权限；安全组放行 SSH 与 TCP `443`。
 - **域名**：1 个托管于 Cloudflare 的根域名（仅使用其一级子域名，不可用根域名本身）。
-- **云端凭据**：Cloudflare API Token（全模式）；AWS IAM 密钥（仅模式 2）。权限明细见 [前置准备手册](docs/preparation-guide.md)。
+- **云端凭据**：Cloudflare API Token（全模式）；AWS IAM 密钥（仅模式 2）；Gcore API Token 与 Globalping Token（仅模式 4）。权限明细见 [前置准备手册](docs/preparation-guide.md)。
 
 ---
 
@@ -37,16 +37,18 @@ Host *
 
 ## 模式选择
 
-全模式均使用单 `443` 端口：模式 1 只有 VLESS Reality 直连，模式 2/3 另外提供 CDN 备选链路。
+全模式均使用单 `443` 端口：模式 1 只有 VLESS Reality 直连，模式 2/3/4 另外提供 CDN 备选链路。
 
 | 模式 | 交互选项 | 链路协议 | 所需凭据 |
 | :--- | :--- | :--- | :--- |
 | **1. 纯 Reality** | `1` | VLESS Reality（无 CDN） | Cloudflare Token |
 | **2. Reality + CloudFront** | `2` | VLESS Reality + WebSocket | Cloudflare Token + AWS 密钥 |
 | **3. Reality + CloudFlare** | `3` | VLESS Reality + XHTTP | Cloudflare Token |
+| **4. Reality + Gcore** | `4` | VLESS Reality + WebSocket | Cloudflare Token + Gcore Token + Globalping Token |
 
 > [!WARNING]
-> - **模式 3** 通过 Cloudflare CDN 代理流量，违反其服务条款，存在封号风险。
+> - **模式 3 / 模式 4** 通过第三方 CDN（Cloudflare 橙云 / Gcore）代理流量，可能违反其服务条款，存在限速或封号风险，请自行确认合规性。
+> - **模式 4** 的 Gcore 边缘配置与证书下发通常需 15 分钟左右，安装器最多轮询 180×10 秒（30 分钟），每 30 秒打一行进度；超时只告警不失败，之后执行 `sudo easy_x apply-cloud` 收敛即可。
 > - **模式 2** 使用 AWS CloudFront，注册需绑定信用卡；分发已限定 `PriceClass_100`（仅北美、欧洲与以色列边缘节点），月出站流量超过 1 TB 或产生回源上行流量（`Data Transfer Out to Origin`，约 `$0.02/GB`）均会产生费用（内置 985 GiB 下行近似熔断保护）。
 
 ---
@@ -61,7 +63,7 @@ sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/m
 - **断点恢复**：检测到未完成的安装时，会先提示选择：`1` 继续安装（默认）/ `2` 清理残留重装 / `3` 取消。
 - **交互选项**：所有参数均在问答中输入，核心选项如下：
   - **TCP 加速**：`1` skyline（默认）/ `2` bbr / `3` 不加速
-  - **部署模式**：`1` 纯 Reality（默认）/ `2` Reality + CloudFront / `3` Reality + CloudFlare
+  - **部署模式**：`1` 纯 Reality（默认）/ `2` Reality + CloudFront / `3` Reality + CloudFlare / `4` Reality + Gcore（另需 Gcore API Token 与 Globalping Token）
   - **是否部署订阅**：`1` 部署（默认）/ `2` 不部署（不问订阅名称与访问密码，模式 1 连订阅域名也不问，不建订阅站点与订阅证书，安装结束只输出节点链接）
   - **CDN 优选前缀**：自动生成 10 位随机前缀（回车采用，按模式拼成 `cdnEdgeAddress`；模式 1 不问）
   - **定时重启**：`1` 每天 04:00（默认）/ `2` 自定义小时 / `3` 不配置（也可用 `--reboot-hour <0-23>` 指定）
@@ -96,6 +98,9 @@ sudo easy_x show
 | `easy_x apply` | 仅在本地重建代理与订阅配置 |
 | `easy_x apply-cloud` | 同步收敛 DNS、CloudFront 与 Transform Rule |
 | `easy_x renew-cert` | 续期 TLS 证书并重载 Caddy |
+| `easy_x gcore-refresh-ips` | （仅模式 4）用 Globalping 探测并刷新 Gcore 优选边缘 IP，随后重发订阅（附 p50/p90/loss 只读诊断） |
+| `easy_x gcore-refresh-origins` | （仅模式 4）刷新 Gcore 回源 IP 清单并原子加载 nftables 白名单 |
+| `easy_x gcore-origin-apply` | （仅模式 4）从快照恢复 Gcore 回源白名单（开机单元调用） |
 | `easy_x upgrade` | 更新 easy_x 自身代码，之后按需 `apply` |
 | `easy_x update-core` | 重新校验更新 Xray / Caddy 核心并重启 |
 | `easy_x uninstall` | 清理关联云端资源并回滚本机配置与防火墙 |
@@ -104,8 +109,8 @@ sudo easy_x show
 
 ## 核心特性
 
-- **防失联**：模式 1 为纯 Reality 单链路；模式 2/3 的直连（VLESS Reality）与 CDN 回源共用 `443` 端口，日常可按网络状况切换。
-- **源站隔离与防爆破**：模式 2/3 仅校验通过的 CDN 回源请求进入代理，其余流量静默回落伪装站；所有模式都集成 UFW 与 Fail2ban。
-- **流量与网段保护**：模式 2 内置 985 GiB CloudFront 流量熔断；服务端拦截回环与保留网段以防 SSRF。
+- **防失联**：模式 1 为纯 Reality 单链路；模式 2/3/4 的直连（VLESS Reality）与 CDN 回源共用 `443` 端口，日常可按网络状况切换。
+- **源站隔离与防爆破**：模式 2/3/4 仅校验通过的 CDN 回源请求进入代理，其余流量静默回落伪装站；所有模式都集成 UFW 与 Fail2ban。
+- **流量与网段保护**：模式 2 内置 985 GiB CloudFront 流量熔断；模式 4 用 nftables 集合维护 Gcore 回源白名单（不进 UFW）；服务端拦截回环与保留网段以防 SSRF。
 - **主动探测分析**：记录直连 `443` 异常探测日志，可通过 `sudo easy_x hellogfw` 排查。
 - **SSH 端口可迁移**：`sudo easy_x init` 交互迁移端口（默认 22222），迁移前挡掉占用/常见端口，迁移后轮询确认真实监听、失败自动回滚；迁移结束时可将旧端口的 UFW 放行规则就地替换为 deny 并重启。

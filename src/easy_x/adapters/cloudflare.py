@@ -338,6 +338,49 @@ class CloudflareAdapter:
                 raise
         return True
 
+    def ensure_ns_delegation(
+        self,
+        token: SecretStr,
+        zone_id: str,
+        *,
+        name: str,
+        nameservers: Sequence[str],
+        ttl: int = 1,
+        comment: str = CF_MANAGED_COMMENT,
+    ) -> tuple[DnsRecord, ...]:
+        """Create the missing managed NS records of ``name`` and leave every other record alone.
+
+        A name may legitimately hold several NS records, so this path cannot go through
+        ``upsert_dns_record`` (which refuses more than one same-name record). Records pointing
+        at another nameserver — the user's own delegation — are never rewritten or deleted.
+        """
+        fqdn = validate_fqdn(name, allow_underscore=True)
+        targets = [
+            validate_fqdn(target.rstrip("."), allow_underscore=True) for target in nameservers
+        ]
+        existing = self.list_dns_records(token, zone_id, name=fqdn, record_type="NS")
+        ensured: list[DnsRecord] = []
+        for target in targets:
+            current = [record for record in existing if record.content.rstrip(".") == target]
+            if current:
+                ensured.extend(current)
+                continue
+            created, _ = self._api_json(
+                "POST",
+                self._zone_path(zone_id, "/dns_records"),
+                token=token,
+                payload={
+                    "type": "NS",
+                    "name": fqdn,
+                    "content": target,
+                    "proxied": False,
+                    "ttl": ttl,
+                    "comment": comment,
+                },
+            )
+            ensured.append(_dns_record(created))
+        return tuple(ensured)
+
     def _ruleset_rules(
         self, token: SecretStr, zone_id: str, ruleset_id: str
     ) -> list[object]:

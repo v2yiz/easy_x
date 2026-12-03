@@ -6,6 +6,8 @@ from collections.abc import Collection, Mapping, Sequence
 from typing import Literal
 
 from easy_x.domain.constants import (
+    GCORE_TOKEN_RE,
+    GLOBALPING_TOKEN_RE,
     PRIVATE_IPV4_CIDRS,
     REALITY_PUBLIC_KEY_RE,
     REALITY_SHORT_ID_RE,
@@ -128,6 +130,22 @@ def validate_header_secret(value: str) -> str:
         raise ValidationError(
             "origin_header_secret must be 1..256 characters of [A-Za-z0-9._~+/=-]"
         )
+    return value
+
+
+def validate_gcore_token(token: SecretStr) -> str:
+    """Return the permanent Gcore API token once it fits the ``APIKey`` header charset."""
+    value = token.reveal()
+    if GCORE_TOKEN_RE.fullmatch(value) is None:
+        raise ValidationError("gcore_api_token 必须是 16..512 个可打印 ASCII 字符")
+    return value
+
+
+def validate_globalping_token(token: SecretStr) -> str:
+    """Return the Globalping API token once it fits the ``Bearer`` header charset."""
+    value = token.reveal()
+    if GLOBALPING_TOKEN_RE.fullmatch(value) is None:
+        raise ValidationError("globalping_token 必须是 16..512 个可打印 ASCII 字符")
     return value
 
 

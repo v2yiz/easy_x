@@ -10,11 +10,13 @@ from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
     CERTBOT_LINEAGE_DIRECT,
     DEFAULT_CDN_TRAFFIC_PROTECTION_GB,
+    GCORE_ACME_NS_RECORDS,
     ORIGIN_KEY_HEADER,
     PORT_PUBLIC_HTTPS,
     STATE_SCHEMA_VERSION,
 )
 from easy_x.domain.errors import (
+    CloudApiError,
     ConfigError,
     EasyXError,
     ExternalCommandError,
@@ -31,6 +33,8 @@ from easy_x.domain.models import (
 from easy_x.domain.topology import ProtocolId, get_topology
 from easy_x.domain.validators import (
     validate_fqdn,
+    validate_gcore_token,
+    validate_globalping_token,
     validate_ipv4,
     validate_local_node_name,
     validate_sub_download_name,
@@ -52,8 +56,13 @@ from easy_x.workflows._common import (
 )
 from easy_x.workflows.container import (
     CADDY_UNIT,
+    GCORE_IP_REFRESH_UNITS,
+    GCORE_ORIGIN_REFRESH_UNITS,
     ServiceContainer,
+    install_gcore_origin_apply_unit,
 )
+from easy_x.workflows.gcore_ips import refresh_gcore_cdn_ips
+from easy_x.workflows.gcore_origins import refresh_gcore_origin_cidrs
 from easy_x.workflows.host_init import run_init
 from easy_x.workflows.journal import InstallJournal
 from easy_x.workflows.state_store import StateStore
@@ -93,6 +102,8 @@ class InstallRequest:
     cf_origin_domain: str | None = None
     aws_access_key_id: str | None = None
     aws_secret_access_key: SecretStr | None = None
+    gcore_api_token: SecretStr | None = None
+    globalping_token: SecretStr | None = None
     tcp_acceleration: TcpAcceleration | None = None
     ssh_port: int | None = None
     scheduled_reboot_enabled: bool = False
@@ -113,6 +124,8 @@ class InstallRequest:
         cdn_edge_address: str | None,
         aws_access_key_id: str | None,
         aws_secret_access_key: SecretStr | None,
+        gcore_api_token: SecretStr | None = None,
+        globalping_token: SecretStr | None = None,
         arch: str,
         scheduled_reboot_hour: int | None,
         camouflage: CamouflageArchetype,
@@ -145,6 +158,8 @@ class InstallRequest:
             cf_origin_domain=answers.get("cf_origin_domain"),
             aws_access_key_id=aws_access_key_id,
             aws_secret_access_key=aws_secret_access_key,
+            gcore_api_token=gcore_api_token,
+            globalping_token=globalping_token,
             tcp_acceleration=tcp_acceleration,
             ssh_port=ssh_port,
             scheduled_reboot_enabled=scheduled_reboot_hour is not None,
@@ -178,6 +193,10 @@ class _CloudResources:
     aws_cloudfront_domain: str | None = None
     transform_ruleset_id: str | None = None
     transform_rule_id: str | None = None
+    gcore_origin_group_id: int | None = None
+    gcore_cdn_resource_id: int | None = None
+    gcore_cdn_cname: str | None = None
+    gcore_edge_cert_id: int | None = None
 
 
 def aws_credentials(request: InstallRequest) -> tuple[str, SecretStr]:
@@ -286,6 +305,24 @@ def run_install(
                 cf_origin_domain=None,
                 direct_domain=direct_domain,
             )
+    if spec.cdn_provider == "gcore":
+        if subscription_domain is None or cf_origin_domain is None:
+            raise ValidationError(f"{request.protocol.value} 需要订阅域名与回源域名")
+        subscription_domain = validate_fqdn(subscription_domain, field_name="subscription_domain")
+        cf_origin_domain = validate_fqdn(cf_origin_domain, field_name="cf_origin_domain")
+        validate_subscription_domain_conflict(
+            subscription_domain=subscription_domain,
+            cf_origin_domain=cf_origin_domain,
+            direct_domain=direct_domain,
+        )
+        if cf_node_domain != subscription_domain:
+            raise ValidationError(
+                f"{request.protocol.value} 的订阅域名必须等于 CDN 节点域名"
+            )
+        if request.gcore_api_token is None or request.globalping_token is None:
+            raise ValidationError(f"{request.protocol.value} 需要 Gcore 与 Globalping Token")
+        validate_gcore_token(request.gcore_api_token)
+        validate_globalping_token(request.globalping_token)
     request = replace(
         request,
         vps_public_ipv4=validate_ipv4(request.vps_public_ipv4),
@@ -353,7 +390,7 @@ def run_install(
             ]
             if spec.cdn_provider == "cloudflare":
                 compared.append(("cf_node_domain", identity.cf_node_domain, request.cf_node_domain))
-            if spec.cdn_provider in {"cloudfront", "none"}:
+            if spec.cdn_provider in {"cloudfront", "gcore", "none"}:
                 compared.append(
                     (
                         "subscription_domain",
@@ -363,7 +400,7 @@ def run_install(
                 )
             if spec.direct_reality:
                 compared.append(("direct_domain", identity.direct_domain, request.direct_domain))
-            if spec.cdn_provider == "cloudfront":
+            if spec.cdn_provider in {"cloudfront", "gcore"}:
                 compared.append(
                     ("cf_origin_domain", identity.cf_origin_domain, request.cf_origin_domain)
                 )
@@ -382,7 +419,7 @@ def run_install(
                 )
             if (
                 identity.subscription_domain is None or identity.cf_origin_domain is None
-            ) and spec.cdn_provider == "cloudfront":
+            ) and spec.cdn_provider in {"cloudfront", "gcore"}:
                 identity = replace(
                     identity,
                     subscription_domain=request.subscription_domain,
@@ -396,6 +433,8 @@ def run_install(
         ]
         if spec.cdn_provider == "cloudfront":
             packages.append("awscli")
+        if spec.cdn_provider == "gcore":
+            packages.append("nftables")
         local_warnings: list[str] = []
         try:
             notify("开始：系统依赖安装")
@@ -484,6 +523,93 @@ def run_install(
                     progress, f"cloudflare:dns:{cf_node_domain}"
                 )
                 notify("已完成：CDN 节点 DNS 记录")
+            if spec.cdn_provider == "gcore":
+                gcore_token = request.gcore_api_token
+                if (
+                    gcore_token is None
+                    or request.cf_origin_domain is None
+                    or request.subscription_domain is None
+                    or origin_secret is None
+                ):
+                    raise ValidationError(
+                        f"{request.protocol.value} 需要订阅域名、回源域名与 Gcore Token"
+                    )
+                account_cname = container.gcore.verify_token_and_get_account_cname(
+                    gcore_token
+                )
+                container.cloudflare.upsert_dns_record(
+                    token,
+                    zone_id,
+                    record_type="A",
+                    name=request.cf_origin_domain,
+                    content=request.vps_public_ipv4,
+                    proxied=False,
+                    confirm_takeover=confirm_takeover,
+                )
+                progress = journal.record_cloud_resource(
+                    progress, f"cloudflare:dns:{request.cf_origin_domain}"
+                )
+                container.cloudflare.upsert_dns_record(
+                    token,
+                    zone_id,
+                    record_type="CNAME",
+                    name=request.subscription_domain,
+                    content=account_cname,
+                    proxied=False,
+                    confirm_takeover=confirm_takeover,
+                )
+                progress = journal.record_cloud_resource(
+                    progress, f"cloudflare:dns:{request.subscription_domain}"
+                )
+                delegation_name = f"_acme-challenge.{request.subscription_domain}"
+                container.cloudflare.ensure_ns_delegation(
+                    token,
+                    zone_id,
+                    name=delegation_name,
+                    nameservers=GCORE_ACME_NS_RECORDS,
+                )
+                progress = journal.record_cloud_resource(
+                    progress, f"cloudflare:dns:{delegation_name}"
+                )
+                notify("已完成：Gcore 回源/订阅 DNS 记录")
+                origin_group = container.gcore.ensure_origin_group(
+                    gcore_token,
+                    name=f"easy_x-{request.subscription_domain}",
+                    origin_domain=request.cf_origin_domain,
+                )
+                progress = journal.record_cloud_resource(
+                    progress, f"gcore:origin_group:{origin_group.group_id}"
+                )
+                cdn_resource = container.gcore.ensure_cdn_resource(
+                    gcore_token,
+                    user_cname=request.subscription_domain,
+                    origin_group_id=origin_group.group_id,
+                    origin_domain=request.cf_origin_domain,
+                    origin_header_name=ORIGIN_KEY_HEADER,
+                    origin_header_secret=origin_secret,
+                )
+                progress = journal.record_cloud_resource(
+                    progress, f"gcore:cdn_resource:{cdn_resource.resource_id}"
+                )
+                notify("已完成：Gcore Origin Group 与 CDN Resource")
+                edge_cert = container.gcore.issue_edge_le_certificate(
+                    gcore_token,
+                    cdn_resource.resource_id,
+                    user_cname=request.subscription_domain,
+                )
+                if edge_cert.cert_id is None:
+                    raise CloudApiError("Gcore 边缘证书申请未返回有效 cert_id")
+                progress = journal.record_cloud_resource(
+                    progress, f"gcore:edge_cert:{edge_cert.cert_id}"
+                )
+                cloud = replace(
+                    cloud,
+                    gcore_origin_group_id=origin_group.group_id,
+                    gcore_cdn_resource_id=cdn_resource.resource_id,
+                    gcore_cdn_cname=account_cname,
+                    gcore_edge_cert_id=edge_cert.cert_id,
+                )
+                notify("已完成：Gcore Let's Encrypt 边缘证书申请")
             if spec.cdn_provider == "none" and request.deploy_subscription:
                 assert request.subscription_domain is not None  # 入口已校验
                 container.cloudflare.upsert_dns_record(
@@ -611,7 +737,7 @@ def run_install(
                     }
                 )
             if (
-                spec.cdn_provider in {"cloudfront", "none"}
+                spec.cdn_provider in {"cloudfront", "gcore", "none"}
                 and request.subscription_domain is not None
             ):
                 payload["subscription_domain"] = validate_fqdn(
@@ -651,6 +777,24 @@ def run_install(
                         "aws_cloudfront_domain": cloud.aws_cloudfront_domain,
                         "aws_acm_certificate_arn": cloud.aws_acm_certificate_arn,
                         "cdn_traffic_protection_gb": DEFAULT_CDN_TRAFFIC_PROTECTION_GB,
+                    }
+                )
+            if spec.cdn_provider == "gcore":
+                if request.cf_origin_domain is None:
+                    raise ConfigError(f"{request.protocol.value} 缺少 Gcore 回源域名")
+                if cloud.gcore_cdn_cname is None:
+                    raise ConfigError(f"{request.protocol.value} 缺少 Gcore 账号 CNAME")
+                payload.update(
+                    {
+                        "cf_origin_domain": validate_fqdn(
+                            request.cf_origin_domain, field_name="cf_origin_domain"
+                        ),
+                        "gcore_origin_group_id": cloud.gcore_origin_group_id,
+                        "gcore_cdn_resource_id": cloud.gcore_cdn_resource_id,
+                        "gcore_cdn_cname": validate_fqdn(
+                            cloud.gcore_cdn_cname, field_name="gcore_cdn_cname"
+                        ),
+                        "gcore_edge_cert_id": cloud.gcore_edge_cert_id,
                     }
                 )
             if spec.edge_guard == "origin_secret":
@@ -809,6 +953,51 @@ def run_install(
                     ),
                 ]
                 timer_names.append(REBOOT_TIMER)
+            if spec.cdn_provider == "gcore":
+                install_gcore_origin_apply_unit(container)
+                ip_timer, ip_service = GCORE_IP_REFRESH_UNITS
+                origin_timer, origin_service = GCORE_ORIGIN_REFRESH_UNITS
+                maintenance += [
+                    (
+                        ip_service,
+                        container.systemd.render_service_unit(
+                            description="easy_x Gcore preferred IP refresh",
+                            exec_start=f"{paths.command_path} gcore-refresh-ips",
+                            unit_type="oneshot",
+                            restart="no",
+                        ),
+                    ),
+                    (
+                        ip_timer,
+                        container.systemd.render_timer_unit(
+                            description="easy_x Gcore preferred IP refresh timer",
+                            unit=ip_service,
+                            on_unit_active_sec="2h",
+                            on_boot_sec="5m",
+                            randomized_delay_sec="10m",
+                        ),
+                    ),
+                    (
+                        origin_service,
+                        container.systemd.render_service_unit(
+                            description="easy_x Gcore origin IP refresh",
+                            exec_start=f"{paths.command_path} gcore-refresh-origins",
+                            unit_type="oneshot",
+                            restart="no",
+                        ),
+                    ),
+                    (
+                        origin_timer,
+                        container.systemd.render_timer_unit(
+                            description="easy_x Gcore origin IP refresh timer",
+                            unit=origin_service,
+                            on_unit_active_sec="24h",
+                            on_boot_sec="10m",
+                            randomized_delay_sec="30m",
+                        ),
+                    ),
+                ]
+                timer_names.extend((ip_timer, origin_timer))
             container.systemd.install_units(maintenance)
             for timer in timer_names:
                 container.systemd.enable_and_start(timer)
@@ -826,14 +1015,83 @@ def run_install(
                 progress = journal.record_local_step(progress, "probe_log")
                 ensure_probe_log_ready(container)
                 notify("已完成：GFW 探针日志规则启用")
+            if spec.cdn_provider == "gcore":
+                progress = journal.record_local_step(progress, "gcore_nft_table")
+                local_warnings.extend(refresh_gcore_origin_cidrs(container))
+                notify("已完成：Gcore 回源白名单加载")
             verify_local_deployment(container, state)
             notify("已完成：本地部署校验")
-            if request.verify_public:
-                verify_public_deployment(container, state)
+            edge_ready = True
+            if spec.cdn_provider == "gcore":
+                gcore_token = request.gcore_api_token
+                if (
+                    gcore_token is None
+                    or state.gcore_cdn_resource_id is None
+                    or state.gcore_edge_cert_id is None
+                    or state.subscription_domain is None
+                ):
+                    raise ConfigError(f"{request.protocol.value} 缺少 Gcore 边缘字段")
+                wait_started = container.clock.monotonic()
+                edge_wait = container.gcore.wait_edge_ready(
+                    gcore_token,
+                    state.gcore_cdn_resource_id,
+                    user_cname=state.subscription_domain,
+                    cert_id=state.gcore_edge_cert_id,
+                    on_progress=lambda attempt, total, _elapsed, status: notify(
+                        f"等待 Gcore 边缘就绪：第 {attempt}/{total} 次，已等待 "
+                        f"{container.clock.monotonic() - wait_started:.0f}s（resource={status}）"
+                    ),
+                )
+                elapsed = container.clock.monotonic() - wait_started
+                if edge_wait.cert_id != state.gcore_edge_cert_id:
+                    progress = journal.record_cloud_resource(
+                        progress, f"gcore:edge_cert:{edge_wait.cert_id}"
+                    )
+                    state = replace(state, gcore_edge_cert_id=edge_wait.cert_id)
+                edge_ready = edge_wait.ready
+                terminal_failure = edge_wait.cert_status in {"FAILED", "CANCELLED"}
+                if not edge_wait.ready and terminal_failure:
+                    # 证书已是终态失败：这不是“慢传播”，不能当超时静默落盘。
+                    raise CloudApiError(
+                        "Gcore 边缘证书签发失败（status="
+                        f"{edge_wait.cert_status}，cert_id={edge_wait.cert_id}）；"
+                        "请先在 Gcore 控制台核对 Managed DNS 与 _acme-challenge NS "
+                        "委派，清理云端残留后重跑安装"
+                    )
+                if not edge_wait.ready:
+                    local_warnings.append(
+                        "Gcore 边缘配置/证书在 "
+                        f"{edge_wait.attempts} 次轮询（已等待 {elapsed:.0f}s）后仍未完全就绪"
+                        f"（resource={edge_wait.resource_status}, cert={edge_wait.cert_status}）；"
+                        "已保留本地安装，请数分钟后执行 "
+                        "EASY_X_GCORE_API_TOKEN=... sudo easy_x apply-cloud 复验公网链路"
+                    )
+                notify("已完成：Gcore 边缘就绪等待")
+            if request.verify_public and edge_ready:
+                verify_public_deployment(
+                    container,
+                    state,
+                    cf_token=request.cf_token,
+                    gcore_api_token=request.gcore_api_token,
+                )
                 notify("已完成：公网部署校验")
             store.save_cf_token(request.cf_token)
+            if request.globalping_token is not None:
+                store.save_globalping_token(request.globalping_token)
             store.save_state(state)
             notify("已完成：安装状态保存")
+            if spec.cdn_provider == "gcore":
+                try:
+                    local_warnings.extend(
+                        refresh_gcore_cdn_ips(
+                            container, token=request.globalping_token
+                        ).warnings
+                    )
+                except (EasyXError, OSError) as exc:
+                    local_warnings.append(
+                        f"Gcore 优选 IP 刷新失败（{exc}），已保留现有缓存"
+                    )
+                notify("已完成：Gcore 优选 IP 刷新")
         except BaseException as exc:
             latest = store.load_progress()
             report = journal.rollback_local(latest if latest is not None else progress)
@@ -841,6 +1099,11 @@ def run_install(
                 *(f"步骤 {step} 未清理：{msg}" for step, msg in report.non_critical_errors),
                 *(f"已保留云端资源：{item}" for item in report.retained_cloud_inventory),
             ]
+            if report.retained_cloud_inventory:
+                details.append(
+                    "如需清理云端残留，请执行 sudo easy_x purge-cloud"
+                    "（模式 4 需带 EASY_X_GCORE_API_TOKEN）"
+                )
             if not details:
                 raise
             suffix = "；".join(details)

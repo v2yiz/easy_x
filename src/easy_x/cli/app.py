@@ -19,6 +19,7 @@ from easy_x.cli.prompts import (
     AWS_KEY_ID_ENV,
     AWS_SECRET_ENV,
     CF_TOKEN_ENV,
+    GCORE_TOKEN_ENV,
     PromptIO,
     StdioPromptIO,
     collect_install_answers,
@@ -45,16 +46,30 @@ from easy_x.domain.errors import (
     UserInputError,
     VerificationError,
 )
-from easy_x.domain.models import SecretStr
+from easy_x.domain.models import SecretStr, State
 from easy_x.domain.topology import get_topology
-from easy_x.domain.validators import is_ssrf_private_ipv4, validate_fqdn
+from easy_x.domain.validators import (
+    is_ssrf_private_ipv4,
+    validate_fqdn,
+    validate_gcore_token,
+)
 from easy_x.ports.cloud import DnsRecord
-from easy_x.workflows import cloud_purge, host_init, install, lifecycle, traffic_guard, uninstall
+from easy_x.workflows import (
+    cloud_purge,
+    gcore_ips,
+    gcore_origins,
+    host_init,
+    install,
+    lifecycle,
+    subscription_txn,
+    traffic_guard,
+    uninstall,
+)
 from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.11.2"
+DEFAULT_VERSION = "0.12.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -67,6 +82,7 @@ _SUMMARY_FIELDS: tuple[str, ...] = (
     "direct_domain",
     "subscription_domain",
     "cf_origin_domain",
+    "gcore_cdn_cname",
 )
 _SHOW_HINT = "后续可随时手动执行 sudo easy_x show 再次查看订阅与节点信息"
 
@@ -177,6 +193,20 @@ def _read_bytes(container: ServiceContainer | None, path: Path) -> bytes:
 def _env_secret(io: PromptIO, name: str) -> SecretStr | None:
     value = env_credential(io, name)
     return None if value is None else SecretStr(value)
+
+
+def _gcore_token_from_env(io: PromptIO) -> SecretStr | None:
+    """``EASY_X_GCORE_API_TOKEN`` if set; a malformed value fails before any API call."""
+    token = _env_secret(io, GCORE_TOKEN_ENV)
+    if token is not None:
+        validate_gcore_token(token)
+    return token
+
+
+def _prompt_gcore_token(io: PromptIO) -> SecretStr | None:
+    """One optional hidden Gcore token prompt; only ever called on a terminal."""
+    label = "Gcore API Token（输入不回显，留空跳过 Gcore 清理）"
+    return prompt_secret(io, label, required=False, validator=validate_gcore_token)
 
 
 def _warn_on_proxied_session(io: PromptIO) -> None:
@@ -430,6 +460,8 @@ def _cmd_install(
             cdn_edge_address=answers.cdn_edge_address,
             aws_access_key_id=answers.aws_access_key_id,
             aws_secret_access_key=answers.aws_secret_access_key,
+            gcore_api_token=answers.gcore_api_token,
+            globalping_token=answers.globalping_token,
             arch=_resolve_arch(args.arch),
             tcp_acceleration=tcp_acceleration,
             scheduled_reboot_hour=reboot_hour,
@@ -567,9 +599,11 @@ def _cmd_apply_cloud(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
     current = StateStore(container.fs, container.paths).load_state()
+    spec = get_topology(current.protocol)
     aws_key_id: str | None = None
     aws_secret: SecretStr | None = None
-    if get_topology(current.protocol).cdn_provider == "cloudfront":
+    gcore_token: SecretStr | None = None
+    if spec.cdn_provider == "cloudfront":
         aws_key_id = env_credential(io, AWS_KEY_ID_ENV)
         aws_secret = prompt_secret(
             io,
@@ -579,11 +613,22 @@ def _cmd_apply_cloud(
         )
         if aws_key_id is None and aws_secret is not None:
             aws_key_id = prompt_text(io, "AWS Access Key ID")
+    if spec.cdn_provider == "gcore":
+        # 非 TTY（cron / CI / sudo -n）只读环境变量：apply-cloud 缺 Token 就静默降不成。
+        gcore_token = _gcore_token_from_env(io)
+        if gcore_token is None and io.is_tty():
+            gcore_token = _prompt_gcore_token(io)
+        if gcore_token is None:
+            raise CloudApiError(
+                "apply-cloud 需要 Gcore API Token 才能收敛 reality-gcore 的云端资源；"
+                "请设置 EASY_X_GCORE_API_TOKEN 后重跑 sudo easy_x apply-cloud"
+            )
     state = lifecycle.apply_cloud(
         container,
         cf_token=_env_secret(io, CF_TOKEN_ENV),
         aws_access_key_id=aws_key_id,
         aws_secret_access_key=aws_secret,
+        gcore_api_token=gcore_token,
         confirm_takeover=partial(_confirm_dns_takeover, io),
         retry_zone_setting=partial(prompt_zone_setting_retry, io) if io.is_tty() else None,
     )
@@ -852,6 +897,111 @@ def _cmd_probe_log_apply(
     return 0
 
 
+def _require_gcore_mode(container: ServiceContainer, command: str) -> State:
+    """Load the state and refuse a Gcore-only command on the other three modes."""
+    state = StateStore(container.fs, container.paths).load_state()
+    if get_topology(state.protocol).cdn_provider != "gcore":
+        raise ConfigError(
+            f"{command} 只适用于 reality-gcore 模式，本机当前是 {state.protocol.value}"
+        )
+    return state
+
+
+def _cmd_gcore_refresh_ips(
+    args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
+) -> int:
+    state = _require_gcore_mode(container, "gcore-refresh-ips")
+    report = gcore_ips.refresh_gcore_cdn_ips(
+        container, on_step=lambda message: io.write(f"{message}\n")
+    )
+    if not report.entries and report.warnings:
+        raise CloudApiError("；".join(report.warnings))
+    # 缓存变了就重发一次订阅：Mihomo 的 CDN-AUTO 组跟着新节点走，不必再手工 apply。
+    written: tuple[str, ...] = ()
+    if state.deploy_subscription:
+        published = subscription_txn.publish_subscription_transaction(container, state)
+        written = published.written_files
+    if args.json:
+        _write_json(
+            out,
+            {
+                "entries": [
+                    {
+                        "carrier_tag": entry.carrier_tag,
+                        "slot": entry.slot,
+                        "ip": entry.ip,
+                        "pop": entry.pop,
+                        "carrier_asn": entry.carrier_asn,
+                        "p50_ms": entry.p50_ms,
+                        "p90_ms": entry.p90_ms,
+                        "loss_ratio": entry.loss_ratio,
+                        "score_ms": entry.score_ms,
+                    }
+                    for entry in report.entries
+                ],
+                "pending_carriers": list(report.pending_carriers),
+                "warnings": list(report.warnings),
+                "written_files": list(written),
+            },
+        )
+        return 0
+    _write_lines(
+        out,
+        [
+            f"Gcore 优选节点：{len(report.entries)} 个"
+            "（p50/p90/loss 为只读诊断指标，仅供参考，未参与筛选或淘汰）",
+            *(
+                f"  {entry.carrier_tag}-{entry.slot} {entry.ip} pop={entry.pop} "
+                f"p50={entry.p50_ms:.2f}ms p90={entry.p90_ms:.2f}ms "
+                f"loss={entry.loss_ratio:.1f}% score={entry.score_ms:.2f}"
+                for entry in report.entries
+            ),
+            *(
+                f"待补探测运营商：{'、'.join(str(asn) for asn in report.pending_carriers)}"
+                if report.pending_carriers
+                else []
+            ),
+            *(f"警告：{warning}" for warning in report.warnings),
+            *(
+                [f"已重发订阅产物：{len(written)} 个"]
+                if written
+                else ["未部署订阅：仅刷新缓存，无需重发订阅产物"]
+            ),
+        ],
+    )
+    return 0
+
+
+def _cmd_gcore_refresh_origins(
+    args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
+) -> int:
+    _require_gcore_mode(container, "gcore-refresh-origins")
+    warnings = gcore_origins.refresh_gcore_origin_cidrs(container)
+    if warnings:
+        # 失败时保留旧 JSON 与旧内核 set，仅以非零码让 systemd journal 记下这次失败。
+        raise CloudApiError("；".join(warnings))
+    cidrs = gcore_origins.read_gcore_origin_cidrs(container)
+    if args.json:
+        _write_json(out, {"ipv4_cidrs": list(cidrs)})
+        return 0
+    _write_lines(
+        out, [f"Gcore 回源 IP 清单已刷新：{len(cidrs)} 条 IPv4 CIDR 已原子加载到 nftables"]
+    )
+    return 0
+
+
+def _cmd_gcore_origin_apply(
+    args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
+) -> int:
+    _require_gcore_mode(container, "gcore-origin-apply")
+    gcore_origins.apply_gcore_origin_snapshot(container)
+    if args.json:
+        _write_json(out, {"restored": True})
+        return 0
+    _write_lines(out, ["已从快照恢复 Gcore 回源白名单"])
+    return 0
+
+
 def _cmd_purge_cloud(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
@@ -898,6 +1048,8 @@ def _cmd_purge_cloud(
     cf_token = prompt_secret(io, "Cloudflare API Token", env_var=CF_TOKEN_ENV)
     if cf_token is None:
         raise UserInputError("purge-cloud 需要 Cloudflare API Token")
+    # Gcore Token：非 TTY 只读环境变量；TTY 下仅在作用域命中 Gcore 痕迹时才提示一次。
+    gcore_token = _gcore_token_from_env(io)
     report = cloud_purge.run_purge_cloud(
         container,
         zone_name=zone,
@@ -906,6 +1058,10 @@ def _cmd_purge_cloud(
         target_domains=tuple(domains),
         aws_access_key_id=env_credential(io, AWS_KEY_ID_ENV),
         aws_secret_access_key=_env_secret(io, AWS_SECRET_ENV),
+        gcore_api_token=gcore_token,
+        prompt_gcore_token=(
+            partial(_prompt_gcore_token, io) if gcore_token is None and io.is_tty() else None
+        ),
         on_step=lambda message: io.write(f"{message}\n"),
     )
     if args.json:
@@ -933,24 +1089,34 @@ def _cmd_uninstall(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
     _require_confirmation(io, args, "将删除云资源并回滚本机配置，确认继续")
+    state = StateStore(container.fs, container.paths).load_state()
+    spec = get_topology(state.protocol)
+    # Gcore Token：非 TTY 只读环境变量，绝不调 prompt_secret；缺失时由 run_uninstall
+    # 记入 cloud_errors（含待删资源 ID）并保留 state.json，CLI 以退出码 6 退出。
+    gcore_token = _gcore_token_from_env(io)
+    if gcore_token is None and spec.cdn_provider == "gcore" and io.is_tty():
+        gcore_token = _prompt_gcore_token(io)
     aws_key_id = env_credential(io, AWS_KEY_ID_ENV)
     aws_password = _env_secret(io, AWS_SECRET_ENV)
-    if (aws_key_id is None or aws_password is None) and io.is_tty():
-        # AWS 凭据不像 Cloudflare Token 那样落盘，交互卸载只能现场问，否则云端清不掉。
-        state = StateStore(container.fs, container.paths).load_state()
-        if get_topology(state.protocol).cdn_provider == "cloudfront":
-            aws_key_id = aws_key_id or prompt_text(
-                io, "AWS Access Key ID（留空跳过 CloudFront 与 ACM 清理）", default=""
+    # AWS 凭据不像 Cloudflare Token 那样落盘，交互卸载只能现场问，否则云端清不掉。
+    if (
+        (aws_key_id is None or aws_password is None)
+        and io.is_tty()
+        and spec.cdn_provider == "cloudfront"
+    ):
+        aws_key_id = aws_key_id or prompt_text(
+            io, "AWS Access Key ID（留空跳过 CloudFront 与 ACM 清理）", default=""
+        )
+        if aws_key_id:
+            aws_password = aws_password or prompt_secret(
+                io, "AWS Secret Access Key（输入不回显）"
             )
-            if aws_key_id:
-                aws_password = aws_password or prompt_secret(
-                    io, "AWS Secret Access Key（输入不回显）"
-                )
     report = uninstall.run_uninstall(
         container,
         cf_token=_env_secret(io, CF_TOKEN_ENV),
         aws_access_key_id=aws_key_id,
         aws_secret_access_key=aws_password,
+        gcore_api_token=gcore_token,
         on_step=lambda message: io.write(f"{message}\n"),
     )
     rollback = report.local_rollback
@@ -1039,6 +1205,11 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_json(sub.add_parser("tcp-resume", help="内核重启后续装 Skyline Speeder"))
     _add_json(sub.add_parser("cdn-traffic-sync", help="采样并执行 CDN 流量保护"))
     _add_json(sub.add_parser("probe-log-apply", help="恢复 GFW 探针日志规则（开机单元调用）"))
+    _add_json(sub.add_parser("gcore-refresh-ips", help="刷新 Gcore 优选边缘 IP 并重发订阅"))
+    _add_json(sub.add_parser("gcore-refresh-origins", help="刷新 Gcore 回源 IP 白名单"))
+    _add_json(
+        sub.add_parser("gcore-origin-apply", help="从快照恢复 Gcore 回源白名单（开机单元调用）")
+    )
 
     update_parser = _add_json(
         sub.add_parser("update-core", help="更新核心（Xray 最新版 + 固定版 Caddy）")
@@ -1083,6 +1254,9 @@ _HANDLERS: dict[str, _Handler] = {
     "tcp-resume": _cmd_tcp_resume,
     "cdn-traffic-sync": _cmd_cdn_traffic_sync,
     "probe-log-apply": _cmd_probe_log_apply,
+    "gcore-refresh-ips": _cmd_gcore_refresh_ips,
+    "gcore-refresh-origins": _cmd_gcore_refresh_origins,
+    "gcore-origin-apply": _cmd_gcore_origin_apply,
     "update-core": _cmd_update_core,
     "upgrade": _cmd_upgrade,
     "cleanup-partial": _cmd_cleanup_partial,
