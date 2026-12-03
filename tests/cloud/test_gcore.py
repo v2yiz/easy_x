@@ -118,6 +118,30 @@ def _cert_status_document(
     }
 
 
+class _CertRecordingHttp:
+    """HttpClient double recording every edge certificate name it is asked to create."""
+
+    def __init__(self) -> None:
+        self.names: list[str] = []
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | None = None,
+        timeout: float = 30.0,
+        resolve_ip: str | None = None,
+        ca_file: Path | None = None,
+    ) -> HttpResponse:
+        if method == "POST" and url == _url("/cdn/sslData"):
+            payload = json.loads((body or b"{}").decode("utf-8"))
+            self.names.append(str(payload["name"]))
+            return _json_response({"id": _CERT_ID + len(self.names)}, status=201)
+        return _json_response(_resource_document())
+
+
 def _adapter(http: object, clock: _FakeClock) -> GcoreAdapter:
     return GcoreAdapter(http, clock)  # type: ignore[arg-type]
 
@@ -219,7 +243,8 @@ def test_gcore_ensure_cdn_resource_create_payload_disables_cache_and_injects_ori
     assert payload["cname"] == _USER_CNAME
     assert payload["originGroup"] == 17
     assert payload["originProtocol"] == "HTTPS"
-    assert payload["sslEnabled"] is True
+    # 新建资源时尚未创建证书：不带 sslData 就传 sslEnabled=True 会触发 Gcore HTTP 400。
+    assert "sslEnabled" not in payload
     options = payload["options"]
     assert options["staticRequestHeaders"] == {
         "enabled": True,
@@ -259,6 +284,96 @@ def test_gcore_ensure_cdn_resource_converges_the_resource_that_already_carries_t
         origin_header_secret=_ORIGIN_SECRET,
     )
     assert [method for method, _, _, _ in http.calls] == ["GET", "GET", "PATCH"]
+    patch_payload = json.loads(http.calls[-1][3] or b"{}")
+    assert patch_payload["sslEnabled"] is True
+    assert patch_payload["sslData"] == _CERT_ID
+
+
+def test_gcore_ensure_cdn_resource_reenables_https_when_the_certificate_is_attached() -> None:
+    http = _FakeHttpClient(
+        {
+            ("GET", _url("/cdn/clients/me")): _json_response({"cname": _ACCOUNT_CNAME}),
+            ("GET", _url("/cdn/resources?limit=100&offset=0")): _json_response(
+                [_resource_document(sslEnabled=False)]
+            ),
+            ("PATCH", _url(f"/cdn/resources/{_RESOURCE_ID}")): _json_response(
+                _resource_document()
+            ),
+        }
+    )
+    adapter = _adapter(http, _FakeClock())
+    adapter.ensure_cdn_resource(
+        _TOKEN,
+        user_cname=_USER_CNAME,
+        origin_group_id=17,
+        origin_domain=_ORIGIN_DOMAIN,
+        origin_header_name=ORIGIN_KEY_HEADER,
+        origin_header_secret=_ORIGIN_SECRET,
+    )
+    # 控制台把 HTTPS 关掉但证书还在：收敛必须把 sslEnabled 重新打开。
+    patch_payload = json.loads(http.calls[-1][3] or b"{}")
+    assert patch_payload["sslEnabled"] is True
+    assert patch_payload["sslData"] == _CERT_ID
+
+
+def test_gcore_ensure_cdn_resource_reads_the_detail_when_the_list_omits_ssl_data() -> None:
+    listed = _resource_document()
+    del listed["sslData"]
+    http = _FakeHttpClient(
+        {
+            ("GET", _url("/cdn/clients/me")): _json_response({"cname": _ACCOUNT_CNAME}),
+            ("GET", _url("/cdn/resources?limit=100&offset=0")): _json_response([listed]),
+            ("GET", _url(f"/cdn/resources/{_RESOURCE_ID}")): _json_response(
+                _resource_document()
+            ),
+            ("PATCH", _url(f"/cdn/resources/{_RESOURCE_ID}")): _json_response(
+                _resource_document()
+            ),
+        }
+    )
+    adapter = _adapter(http, _FakeClock())
+    adapter.ensure_cdn_resource(
+        _TOKEN,
+        user_cname=_USER_CNAME,
+        origin_group_id=17,
+        origin_domain=_ORIGIN_DOMAIN,
+        origin_header_name=ORIGIN_KEY_HEADER,
+        origin_header_secret=_ORIGIN_SECRET,
+    )
+    assert http.methods() == ["GET", "GET", "GET", "PATCH"]
+    patch_payload = json.loads(http.calls[-1][3] or b"{}")
+    assert patch_payload["sslEnabled"] is True
+    assert patch_payload["sslData"] == _CERT_ID
+
+
+def test_gcore_ensure_cdn_resource_converge_omits_ssl_when_no_certificate_attached() -> None:
+    http = _FakeHttpClient(
+        {
+            ("GET", _url("/cdn/clients/me")): _json_response({"cname": _ACCOUNT_CNAME}),
+            ("GET", _url("/cdn/resources?limit=100&offset=0")): _json_response(
+                [_resource_document(sslEnabled=False, sslData=None)]
+            ),
+            # 列表条目没有 sslData：收敛会补读一次详情再判定。
+            ("GET", _url(f"/cdn/resources/{_RESOURCE_ID}")): _json_response(
+                _resource_document(sslEnabled=False, sslData=None)
+            ),
+            ("PATCH", _url(f"/cdn/resources/{_RESOURCE_ID}")): _json_response(
+                _resource_document(sslEnabled=False, sslData=None)
+            ),
+        }
+    )
+    adapter = _adapter(http, _FakeClock())
+    adapter.ensure_cdn_resource(
+        _TOKEN,
+        user_cname=_USER_CNAME,
+        origin_group_id=17,
+        origin_domain=_ORIGIN_DOMAIN,
+        origin_header_name=ORIGIN_KEY_HEADER,
+        origin_header_secret=_ORIGIN_SECRET,
+    )
+    patch_payload = json.loads(http.calls[-1][3] or b"{}")
+    assert "sslEnabled" not in patch_payload
+    assert "sslData" not in patch_payload
 
 
 def test_gcore_post_is_never_retried_on_a_server_error() -> None:
@@ -367,6 +482,140 @@ def test_gcore_issue_certificate_creates_and_attaches_the_edge_certificate() -> 
     )
     assert [call[0] for call in http.calls] == ["GET", "POST", "PATCH"]
     assert http.calls[2][1] == _url(f"/cdn/resources/{_RESOURCE_ID}")
+
+
+def test_gcore_issue_certificate_uses_unique_names_across_calls() -> None:
+    http = _CertRecordingHttp()
+    adapter = _adapter(http, _FakeClock())
+    adapter.issue_edge_le_certificate(_TOKEN, _RESOURCE_ID, user_cname=_USER_CNAME)
+    adapter.issue_edge_le_certificate(_TOKEN, _RESOURCE_ID, user_cname=_USER_CNAME)
+    assert len(http.names) == 2
+    assert all(name.startswith(f"easy_x-{_USER_CNAME}-") for name in http.names)
+    assert http.names[0] != http.names[1]
+
+
+def test_gcore_issue_certificate_caps_the_name_length_of_a_long_cname() -> None:
+    long_cname = f"{'a' * 60}.{'b' * 60}.{'c' * 60}.com"
+    http = _CertRecordingHttp()
+    adapter = _adapter(http, _FakeClock())
+    adapter.issue_edge_le_certificate(_TOKEN, _RESOURCE_ID, user_cname=long_cname)
+    name = http.names[0]
+    assert len(name) <= 128
+    assert name.startswith("easy_x-")
+    # 截断丢掉的是 CNAME 尾巴，前缀与 8 位随机后缀必须原样保留。
+    assert len(name.rsplit("-", 1)[1]) == 8
+
+
+def test_gcore_retry_certificate_reissues_when_force_retry_returns_400() -> None:
+    http = _ScriptedHttpClient(
+        [
+            _json_response({"errors": {"certificate": ["no scheduled retry"]}}, status=400),
+            # 400 的文案不公开：先核一次状态，确认终态 FAILED 才重签。
+            _json_response(
+                _cert_status_document("FAILED", finished="2026-05-01T00:10:00Z")
+            ),
+            _json_response(_resource_document()),
+            _json_response({"id": 99}, status=201),
+            _json_response(_resource_document(sslData=99)),
+            _empty_response(200),
+        ]
+    )
+    adapter = _adapter(http, _FakeClock())
+    retried = adapter.retry_edge_le_certificate(
+        _TOKEN, _RESOURCE_ID, cert_id=_CERT_ID, user_cname=_USER_CNAME
+    )
+    assert retried.cert_id == 99
+    # 重签之前先向状态接口确认“已无下次排期”。
+    assert http.calls[:2] == [
+        ("POST", _url(f"/cdn/sslData/{_CERT_ID}/force-retry")),
+        ("GET", _url(f"/cdn/sslData/{_CERT_ID}/status")),
+    ]
+    assert ("POST", _url("/cdn/sslData")) in http.calls
+    assert ("DELETE", _url(f"/cdn/sslData/{_CERT_ID}")) in http.calls
+
+
+def test_gcore_retry_certificate_keeps_the_certificate_when_400_still_has_a_retry() -> None:
+    http = _ScriptedHttpClient(
+        [
+            _json_response({"errors": {"certificate": ["busy"]}}, status=400),
+            # 还能等到 Gcore 排的下一次尝试：这不是“已无下次排期”，绝不能重签。
+            _json_response(
+                _cert_status_document("FAILED", next_attempt_time="2026-05-01T00:15:00Z")
+            ),
+            # 后面这几条只在“跳过状态核验直接重签”的回归下才会被消费。
+            _json_response(_resource_document()),
+            _json_response({"id": 99}, status=201),
+            _json_response(_resource_document(sslData=99)),
+            _empty_response(200),
+        ]
+    )
+    adapter = _adapter(http, _FakeClock())
+    with pytest.raises(CloudApiError) as excinfo:
+        adapter.retry_edge_le_certificate(
+            _TOKEN, _RESOURCE_ID, cert_id=_CERT_ID, user_cname=_USER_CNAME
+        )
+    assert "http 400" in str(excinfo.value)
+    # 只发了 force-retry 与状态核验：没有任何换绑新证书的动作。
+    assert http.calls == [
+        ("POST", _url(f"/cdn/sslData/{_CERT_ID}/force-retry")),
+        ("GET", _url(f"/cdn/sslData/{_CERT_ID}/status")),
+    ]
+
+
+def test_gcore_retry_certificate_reports_the_original_400_when_the_reissue_fails() -> None:
+    http = _ScriptedHttpClient(
+        [
+            _json_response({"errors": {"certificate": ["no scheduled retry"]}}, status=400),
+            _json_response(
+                _cert_status_document("FAILED", finished="2026-05-01T00:10:00Z")
+            ),
+            # 确实已无下次排期，但资源没开 DNS-01：重签这一步直接失败。
+            _json_response(_resource_document(options={})),
+        ]
+    )
+    adapter = _adapter(http, _FakeClock())
+    with pytest.raises(CloudApiError) as excinfo:
+        adapter.retry_edge_le_certificate(
+            _TOKEN, _RESOURCE_ID, cert_id=_CERT_ID, user_cname=_USER_CNAME
+        )
+    message = str(excinfo.value)
+    # 触发重签的原因和重签失败的原因都要留下，否则排障只剩半条线索。
+    assert "returned http 400" in message
+    assert "Managed DNS" in message
+    assert ("POST", _url("/cdn/sslData")) not in http.calls
+
+
+def test_gcore_retry_certificate_reports_the_original_400_when_the_status_check_fails() -> None:
+    http = _ScriptedHttpClient(
+        [
+            _json_response({"errors": {"certificate": ["no scheduled retry"]}}, status=400),
+            _json_response({"detail": "forbidden"}, status=403),
+        ]
+    )
+    adapter = _adapter(http, _FakeClock())
+    with pytest.raises(CloudApiError) as excinfo:
+        adapter.retry_edge_le_certificate(
+            _TOKEN, _RESOURCE_ID, cert_id=_CERT_ID, user_cname=_USER_CNAME
+        )
+    message = str(excinfo.value)
+    assert "returned http 400" in message
+    assert "鉴权失败" in message
+    # 安全失败：核状态失败就收手，不能拿猜测去重签。
+    assert http.calls == [
+        ("POST", _url(f"/cdn/sslData/{_CERT_ID}/force-retry")),
+        ("GET", _url(f"/cdn/sslData/{_CERT_ID}/status")),
+    ]
+
+
+def test_gcore_retry_certificate_raises_a_forbidden_error_without_reissuing() -> None:
+    http = _ScriptedHttpClient([_json_response({"detail": "forbidden"}, status=403)])
+    adapter = _adapter(http, _FakeClock())
+    with pytest.raises(CloudApiError) as excinfo:
+        adapter.retry_edge_le_certificate(
+            _TOKEN, _RESOURCE_ID, cert_id=_CERT_ID, user_cname=_USER_CNAME
+        )
+    assert "鉴权失败" in str(excinfo.value)
+    assert http.calls == [("POST", _url(f"/cdn/sslData/{_CERT_ID}/force-retry"))]
 
 
 def test_gcore_wait_edge_ready_polls_one_hundred_eighty_times_then_only_warns() -> None:

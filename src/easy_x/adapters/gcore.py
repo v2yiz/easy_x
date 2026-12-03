@@ -3,6 +3,7 @@
 import contextlib
 import ipaddress
 import json
+import secrets
 from collections.abc import Callable, Mapping, Sequence
 
 from easy_x.adapters._common import failure_message, json_string_field, validate_port
@@ -38,6 +39,7 @@ _CERT_DELETE_ATTEMPTS = 3
 _CERT_DELETE_BACKOFF_SECONDS = 2.0
 _PAGE_SIZE = 100
 _LE_CERT_NAME_PREFIX = "easy_x-"
+_LE_CERT_NAME_LIMIT = 128
 _DETAIL_LIMIT = 200
 _AUTH_FAILURE = "Gcore API 鉴权失败（HTTP 401/403）：请检查 Permanent API Token 及 CDN 权限"
 _DNS01_DISABLED = "Gcore 账号未开启 Managed DNS，无法使用 Let's Encrypt DNS-01 自动签发边缘证书"
@@ -410,16 +412,33 @@ class GcoreAdapter:
             if entry.get("cname") != cname:
                 continue
             resource_id = _positive_int(entry.get("id"), "cdn resource id")
+            patch_payload: dict[str, object] = {
+                "originGroup": group_id,
+                "originProtocol": "HTTPS",
+                "options": options,
+            }
+            # Gcore 要求 sslEnabled=True 必须同时带 sslData；无证书的资源留给后续
+            # issue_edge_le_certificate 挂载证书时再一起开启 HTTPS。
+            existing_ssl = _optional_positive_int(
+                entry.get("sslData"), "cdn resource ssl id"
+            )
+            if existing_ssl is None:
+                # 列表条目未必带 sslData：补读详情再判定，免得把“列表没给这个字段”
+                # 当成“资源没有证书”，漏开 HTTPS 并让上层重签一张重复证书。
+                detail = self._resource_document(token, resource_id)
+                existing_ssl = (
+                    None
+                    if detail is None
+                    else _optional_positive_int(detail.get("sslData"), "cdn resource ssl id")
+                )
+            if existing_ssl is not None:
+                patch_payload["sslEnabled"] = True
+                patch_payload["sslData"] = existing_ssl
             changed = self._api_json(
                 "PATCH",
                 f"/cdn/resources/{resource_id}",
                 token=token,
-                payload={
-                    "originGroup": group_id,
-                    "originProtocol": "HTTPS",
-                    "sslEnabled": True,
-                    "options": options,
-                },
+                payload=patch_payload,
             )
             return _cdn_resource(_document(changed, "cdn resource"), account_cname)
         created = self._api_json(
@@ -430,7 +449,6 @@ class GcoreAdapter:
                 "cname": cname,
                 "originGroup": group_id,
                 "originProtocol": "HTTPS",
-                "sslEnabled": True,
                 "options": options,
             },
         )
@@ -474,11 +492,18 @@ class GcoreAdapter:
             raise CloudApiError(f"gcore cdn resource {identifier} does not exist")
         if not _resource_dns01(document):
             raise CloudApiError(_DNS01_DISABLED)
+        # Gcore 要求证书 name 全局唯一：带随机后缀避免重签或旧孤儿证书重名报 400。
+        suffix = secrets.token_hex(4)
+        cert_name = f"{_LE_CERT_NAME_PREFIX}{cname}-{suffix}"
+        if len(cert_name) > _LE_CERT_NAME_LIMIT:
+            # name 有长度上限：超长 CNAME 截断，唯一性由随机后缀保证。
+            room = _LE_CERT_NAME_LIMIT - len(_LE_CERT_NAME_PREFIX) - len(suffix) - 1
+            cert_name = f"{_LE_CERT_NAME_PREFIX}{cname[:room]}-{suffix}"
         created = self._api_json(
             "POST",
             "/cdn/sslData",
             token=token,
-            payload={"name": f"{_LE_CERT_NAME_PREFIX}{cname}", "automated": True},
+            payload={"name": cert_name, "automated": True},
         )
         cert_id = _positive_int(
             _document(created, "lets encrypt certificate").get("id"),
@@ -548,17 +573,38 @@ class GcoreAdapter:
         cert_id: int,
         user_cname: str,
     ) -> GcoreEdgeCertStatus:
-        """Force-retry the failed attempt, or reissue once the force-retry quota is spent."""
+        """Force-retry the failed attempt, or reissue when no retry is left to wait for."""
         identifier = _positive_int(resource_id, "cdn resource id")
         current = _positive_int(cert_id, "lets encrypt certificate id")
         try:
             self._api_json("POST", f"/cdn/sslData/{current}/force-retry", token=token)
         except CloudApiError as exc:
+            # 429：force-retry 配额耗尽。400：签发末期已无下次排期。Gcore 不公开 400 文案，
+            # 所以 400 先核一次状态：只有确认终态 FAILED 才重签，其余 400 原样抛出，
+            # 免得白烧一次签发、把还能用的证书换掉。
             if "returned http 429" not in str(exc):
-                raise
-            reissued = self.issue_edge_le_certificate(
-                token, identifier, user_cname=user_cname
-            )
+                if "returned http 400" not in str(exc):
+                    raise
+                try:
+                    state = _edge_cert_state(self._le_status_document(token, current))
+                except CloudApiError as status_exc:
+                    # 核状态失败时不能猜：安全失败，但别把触发本次调查的 400 丢掉。
+                    raise CloudApiError(
+                        f"Gcore 边缘证书 {current} 的 force-retry 失败（{exc}），"
+                        f"核签发状态也失败：{status_exc}"
+                    ) from None
+                if state != "FAILED":
+                    raise
+            try:
+                reissued = self.issue_edge_le_certificate(
+                    token, identifier, user_cname=user_cname
+                )
+            except CloudApiError as reissue_exc:
+                # 触发重签的那次 force-retry 错误只有这里能留下来，否则排障只剩重签失败。
+                raise CloudApiError(
+                    f"Gcore 边缘证书 {current} 的 force-retry 失败（{exc}），"
+                    f"重签也没成功：{reissue_exc}"
+                ) from None
             # 资源已指向新证书，旧的那张不再被引用，立刻回收避免成为孤儿。
             self._discard_orphan_certificate(token, current)
             return reissued
