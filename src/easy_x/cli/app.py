@@ -47,7 +47,7 @@ from easy_x.domain.errors import (
     VerificationError,
 )
 from easy_x.domain.gcore_ip_pool import CARRIER_LABELS
-from easy_x.domain.models import SecretStr, State
+from easy_x.domain.models import SecretStr
 from easy_x.domain.topology import get_topology
 from easy_x.domain.validators import (
     is_ssrf_private_ipv4,
@@ -58,7 +58,6 @@ from easy_x.ports.cloud import DnsRecord
 from easy_x.workflows import (
     cloud_purge,
     gcore_ips,
-    gcore_origins,
     host_init,
     install,
     lifecycle,
@@ -70,7 +69,7 @@ from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.12.1"
+DEFAULT_VERSION = "0.12.2"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -204,9 +203,13 @@ def _gcore_token_from_env(io: PromptIO) -> SecretStr | None:
     return token
 
 
-def _prompt_gcore_token(io: PromptIO) -> SecretStr | None:
-    """One optional hidden Gcore token prompt; only ever called on a terminal."""
-    label = "Gcore API Token（输入不回显，留空跳过 Gcore 清理）"
+def _prompt_gcore_token(
+    io: PromptIO, label: str = "Gcore API Token（输入不回显，留空跳过 Gcore 清理）"
+) -> SecretStr | None:
+    """One optional hidden Gcore token prompt; only ever called on a terminal.
+
+    ``label`` 跟调用方的语义走：purge-cloud 留空=跳过清理，apply-cloud 留空=直接中止。
+    """
     return prompt_secret(io, label, required=False, validator=validate_gcore_token)
 
 
@@ -618,7 +621,9 @@ def _cmd_apply_cloud(
         # 非 TTY（cron / CI / sudo -n）只读环境变量：apply-cloud 缺 Token 就静默降不成。
         gcore_token = _gcore_token_from_env(io)
         if gcore_token is None and io.is_tty():
-            gcore_token = _prompt_gcore_token(io)
+            gcore_token = _prompt_gcore_token(
+                io, "Gcore API Token（输入不回显，留空则中止 apply-cloud）"
+            )
         if gcore_token is None:
             raise CloudApiError(
                 "apply-cloud 需要 Gcore API Token 才能收敛 reality-gcore 的云端资源；"
@@ -641,6 +646,9 @@ def _cmd_apply_cloud(
                 "cloudflare_zone_id": state.cloudflare_zone_id,
                 "cf_node_domain": state.cf_node_domain,
                 "aws_cloudfront_distribution_id": state.aws_cloudfront_distribution_id,
+                "gcore_cdn_resource_id": state.gcore_cdn_resource_id,
+                "gcore_edge_cert_id": state.gcore_edge_cert_id,
+                "gcore_cdn_cname": state.gcore_cdn_cname,
             },
         )
         return 0
@@ -898,30 +906,37 @@ def _cmd_probe_log_apply(
     return 0
 
 
-def _require_gcore_mode(container: ServiceContainer, command: str) -> State:
-    """Load the state and refuse a Gcore-only command on the other three modes."""
-    state = StateStore(container.fs, container.paths).load_state()
-    if get_topology(state.protocol).cdn_provider != "gcore":
-        raise ConfigError(
-            f"{command} 只适用于 reality-gcore 模式，本机当前是 {state.protocol.value}"
-        )
-    return state
-
-
 def _cmd_gcore_refresh_ips(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
-    state = _require_gcore_mode(container, "gcore-refresh-ips")
+    state = StateStore(container.fs, container.paths).load_state()
+    if get_topology(state.protocol).cdn_provider != "gcore":
+        raise ConfigError(
+            f"gcore-refresh-ips 只适用于 reality-gcore 模式，本机当前是 {state.protocol.value}"
+        )
     report = gcore_ips.refresh_gcore_cdn_ips(
         container, on_step=lambda message: io.write(f"{message}\n")
     )
-    if not report.entries and report.warnings:
-        raise CloudApiError("；".join(report.warnings))
+    if not report.updated_carriers:
+        # 一个运营商都没探完（额度耗尽、Token 失效、Globalping 不可达）：定时器必须显示失败，
+        # 不能让 24h TTL 告警永远不触发。
+        raise CloudApiError(
+            "；".join(report.warnings) or "本轮未更新任何运营商，已保留现有 Gcore 优选缓存"
+        )
     # 缓存变了就重发一次订阅：Mihomo 的 CDN-AUTO 组跟着新节点走，不必再手工 apply。
-    written: tuple[str, ...] = ()
-    if state.deploy_subscription:
-        published = subscription_txn.publish_subscription_transaction(container, state)
-        written = published.written_files
+    # 探测不持锁，但发布要进去：探测期间 edit-sub 改过的 Token 或 uninstall 删掉的
+    # state.json 不能被这次后台刷新用旧 state 盖回去。
+    store = StateStore(container.fs, container.paths)
+    with container.lock.acquire(container.paths.runtime_write_lock):
+        if not store.state_exists():
+            # 探测期间刚跑过 uninstall：连本轮写下的缓存一起收掉，不留孤儿文件。
+            container.fs.remove(container.paths.gcore_cdn_ips_file)
+            raise StateError(
+                "state.json 已在探测期间被删除（可能刚执行过 uninstall），本轮不发布订阅"
+            )
+        written = subscription_txn.republish_gcore_subscription(
+            container, store.load_state(), has_entries=bool(report.entries)
+        )
     if args.json:
         _write_json(
             out,
@@ -941,6 +956,7 @@ def _cmd_gcore_refresh_ips(
                     for entry in report.entries
                 ],
                 "pending_carriers": list(report.pending_carriers),
+                "updated_carriers": list(report.updated_carriers),
                 "warnings": list(report.warnings),
                 "written_files": list(written),
             },
@@ -950,7 +966,7 @@ def _cmd_gcore_refresh_ips(
         out,
         [
             f"Gcore 优选节点：{len(report.entries)} 个"
-            "（p50/p90/loss 为只读诊断指标，仅供参考，未参与筛选或淘汰）",
+            "（平均丢包 >20% 已在排序前剔除，20% 保留；p50/p90/loss 仅供参考）",
             *(
                 f"  {CARRIER_LABELS[entry.carrier_tag]}{entry.slot} {entry.ip} pop={entry.pop} "
                 f"p50={entry.p50_ms:.2f}ms p90={entry.p90_ms:.2f}ms "
@@ -970,36 +986,6 @@ def _cmd_gcore_refresh_ips(
             ),
         ],
     )
-    return 0
-
-
-def _cmd_gcore_refresh_origins(
-    args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
-) -> int:
-    _require_gcore_mode(container, "gcore-refresh-origins")
-    warnings = gcore_origins.refresh_gcore_origin_cidrs(container)
-    if warnings:
-        # 失败时保留旧 JSON 与旧内核 set，仅以非零码让 systemd journal 记下这次失败。
-        raise CloudApiError("；".join(warnings))
-    cidrs = gcore_origins.read_gcore_origin_cidrs(container)
-    if args.json:
-        _write_json(out, {"ipv4_cidrs": list(cidrs)})
-        return 0
-    _write_lines(
-        out, [f"Gcore 回源 IP 清单已刷新：{len(cidrs)} 条 IPv4 CIDR 已原子加载到 nftables"]
-    )
-    return 0
-
-
-def _cmd_gcore_origin_apply(
-    args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
-) -> int:
-    _require_gcore_mode(container, "gcore-origin-apply")
-    gcore_origins.apply_gcore_origin_snapshot(container)
-    if args.json:
-        _write_json(out, {"restored": True})
-        return 0
-    _write_lines(out, ["已从快照恢复 Gcore 回源白名单"])
     return 0
 
 
@@ -1207,10 +1193,6 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_json(sub.add_parser("cdn-traffic-sync", help="采样并执行 CDN 流量保护"))
     _add_json(sub.add_parser("probe-log-apply", help="恢复 GFW 探针日志规则（开机单元调用）"))
     _add_json(sub.add_parser("gcore-refresh-ips", help="刷新 Gcore 优选边缘 IP 并重发订阅"))
-    _add_json(sub.add_parser("gcore-refresh-origins", help="刷新 Gcore 回源 IP 白名单"))
-    _add_json(
-        sub.add_parser("gcore-origin-apply", help="从快照恢复 Gcore 回源白名单（开机单元调用）")
-    )
 
     update_parser = _add_json(
         sub.add_parser("update-core", help="更新核心（Xray 最新版 + 固定版 Caddy）")
@@ -1256,8 +1238,6 @@ _HANDLERS: dict[str, _Handler] = {
     "cdn-traffic-sync": _cmd_cdn_traffic_sync,
     "probe-log-apply": _cmd_probe_log_apply,
     "gcore-refresh-ips": _cmd_gcore_refresh_ips,
-    "gcore-refresh-origins": _cmd_gcore_refresh_origins,
-    "gcore-origin-apply": _cmd_gcore_origin_apply,
     "update-core": _cmd_update_core,
     "upgrade": _cmd_upgrade,
     "cleanup-partial": _cmd_cleanup_partial,

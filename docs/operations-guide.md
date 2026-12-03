@@ -6,7 +6,7 @@
 - **1 纯 Reality（`reality`，默认）**：仅 VLESS Reality 直连（TCP 443），无 CDN 入站；公网只开放 `443`，非 Reality 握手回落回环 `127.0.0.1:9443`，Caddy 按 SNI 分流伪装站与订阅站（双证书：直连域名 `easy_x`、订阅域名 `easy_x-cdn`），订阅站仅 Token 鉴权；
 - **2 Reality + CloudFront（`reality-cloudfront`）**：VLESS Reality 直连（TCP 443）+ CloudFront CDN 节点，采用单 `443` 合一架构经回环 `127.0.0.1:9443` 分流回源与伪装站（公网仅开放 TCP `443`）；
 - **3 Reality + CloudFlare（`reality-cloudflare`）**：VLESS Reality 直连（TCP 443）+ 橙云节点/订阅（同样复用公网 `443`，回环 `127.0.0.1:9443` 双证书双站点，Cloudflare Transform Rule 注入 `X-Easy-X-Origin-Key`）；
-- **4 Reality + Gcore（`reality-gcore`）**：VLESS Reality 直连（TCP 443）+ Gcore CDN 备选链路（VLESS over WebSocket）。与模式 2 同构：公网单 `443` 由 Xray 监听，非 Reality 握手回落 `127.0.0.1:9443` 的 Caddy 并在校验 `X-Easy-X-Origin-Key` 后反代到 `127.0.0.1:10086`；单 `single_le` 证书同时覆盖直连域名与节点域名，回源白名单用独立的 nftables `inet` 表维护（不写 UFW），优选节点由 Globalping 中国大陆三网探测产生。
+- **4 Reality + Gcore（`reality-gcore`）**：VLESS Reality 直连（TCP 443）+ Gcore CDN 备选链路（VLESS over WebSocket）。与模式 2 同构：公网单 `443` 由 Xray 监听，非 Reality 握手回落 `127.0.0.1:9443` 的 Caddy 并在校验 `X-Easy-X-Origin-Key` 后反代到 `127.0.0.1:10086`；单 `single_le` 证书同时覆盖直连域名与回源域名（默认同域），节点域名（即订阅域名）的那张由 Gcore 边缘 Let's Encrypt 证书覆盖；回源鉴权与模式 2/3 一样仅靠 Caddy 的 Origin-Key，优选节点由 Globalping 中国大陆三网探测产生。
 
 ---
 
@@ -16,7 +16,7 @@
 已由 `bootstrap.sh` 安装的主机可直接用内置命令更新（等价于在安装目录里跑一遍 `bootstrap.sh`）：
 ```bash
 sudo easy_x upgrade              # 默认跟随 main
-sudo easy_x upgrade --ref v0.12.1 # 锁到发版 tag（每个发版都有 tag）
+sudo easy_x upgrade --ref v0.12.2 # 锁到发版 tag（每个发版都有 tag）
 ```
 `upgrade` 只原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，**不改** `/etc/easy_x/state.json`、证书与云端资源；完成后按需执行 `sudo easy_x apply`（仅本机重建）或 `sudo easy_x apply-cloud`（同步云端）。当前进程仍是旧代码，后续 `easy_x` 命令才走新版本。源码目录缺失 `bootstrap.sh`（例如不是经它安装）时会直接报错退出，请改用下面的 curl 入口。
 
@@ -73,9 +73,7 @@ sudo easy_x apply-cloud
 | `sudo easy_x renew-cert` | 通过 Certbot DNS-01 续期证书并重载 Caddy |
 | `sudo easy_x hellogfw` | 分析直连 TCP 443 主动探测日志；`--log-file <path>` 与 `-h` 免 root |
 | `sudo easy_x cdn-traffic-sync` | （仅模式 2）采样 mangle 流量计数器并落实熔断状态 |
-| `sudo easy_x gcore-refresh-ips` | （仅模式 4）用 Globalping 探测中国大陆三网并刷新 Gcore 优选边缘 IP，成功后重发订阅；输出每个入选节点的 `p50/p90/loss/score` **只读诊断**（不参与筛选），`--json` 同时给出 `pending_carriers` 与 `written_files` |
-| `sudo easy_x gcore-refresh-origins` | （仅模式 4）拉取 Gcore 官方回源网段，单次 `nft -f -` 原子替换 `table inet easy_x_gcore` 并落盘快照；失败保留旧 JSON 与旧内核集合、以非 0 退出码让 systemd journal 记下 |
-| `sudo easy_x gcore-origin-apply` | （仅模式 4）从 `/etc/easy_x/nftables/gcore-origin.nft` 快照恢复回源白名单（开机单元 `easy_x-gcore-origin-apply.service` 调用，一般不用手跑） |
+| `sudo easy_x gcore-refresh-ips` | （仅模式 4）用 Globalping 探测中国大陆三网并刷新 Gcore 优选边缘 IP，成功后重发订阅；输出每个入选节点的 `p50/p90/loss/score` 诊断（平均丢包 >20% 已在排序前剔除，20% 保留），`--json` 同时给出 `pending_carriers` 与 `written_files` |
 | `sudo easy_x upgrade [--ref <ref>]` | **更新 easy_x 自身代码**：在安装目录执行 `bootstrap.sh`，原子替换源码与启动器（不请求云端 API、不动 `state.json`）；之后按需执行 `apply` / `apply-cloud` |
 | `sudo easy_x update-core` | 重新安装最新版 Xray 与锁定版 Caddy `2.11.9` 并重启 |
 | `sudo easy_x tcp-resume` | 重启进入 6.12+ 内核后完成 Skyline Speeder 安装并清理 `easy_x-skyline-setup.service` |
@@ -132,13 +130,10 @@ sudo easy_x apply-cloud
 | `easy_x-caddy.service` | Caddy 订阅与回源/伪装站服务，配置位于 `/etc/easy_x/caddy/Caddyfile` |
 | `easy_x-cdn-traffic-guard.timer` | （仅模式 2）开机 15 秒后首次触发，之后每 15 秒触发 `easy_x-cdn-traffic-guard.service` 执行 `cdn-traffic-sync` |
 | `easy_x-reboot.timer` | （可选）每日定时重启任务：`install` 收尾问答默认每天凌晨 4 点，也可 `--reboot-hour <0-23>` 指定或选「不配置」 |
-| `easy_x-gcore-origin-apply.service` | （仅模式 4）开机 oneshot，在 `After=ufw.service` 之后执行 `easy_x gcore-origin-apply`，把 `/etc/easy_x/nftables/gcore-origin.nft` 快照重新加载进内核 `table inet easy_x_gcore` |
 | `easy_x-gcore-ip-refresh.timer` | （仅模式 4）每 2 小时（`RandomizedDelaySec=10m`）触发 `easy_x-gcore-ip-refresh.service` 执行 `gcore-refresh-ips` |
-| `easy_x-gcore-origin-refresh.timer` | （仅模式 4）每 24 小时（`RandomizedDelaySec=30m`）触发 `easy_x-gcore-origin-refresh.service` 执行 `gcore-refresh-origins` |
 
-- **查看日志**：`sudo journalctl -u easy_x-xray -u easy_x-caddy -u easy_x-cdn-traffic-guard -f`；模式 4 另看 `sudo journalctl -u easy_x-gcore-ip-refresh -u easy_x-gcore-origin-refresh -u easy_x-gcore-origin-apply -f`。
+- **查看日志**：`sudo journalctl -u easy_x-xray -u easy_x-caddy -u easy_x-cdn-traffic-guard -f`；模式 4 另看 `sudo journalctl -u easy_x-gcore-ip-refresh -f`。
 - **重启服务**：建议通过 `sudo easy_x apply` 刷新并重载服务，确保渲染、校验与订阅发布在锁保护下原子完成。
-- **模式 4 的 nftables 表**：`sudo nft list table inet easy_x_gcore` 应能看到 `gcore_origin_v4` interval set 与一条带 `counter accept` 的规则（`policy accept`，只计数不丢包，所以不会切断同端口的 Reality 直连）；集合内容以 `/var/lib/easy_x/gcore-origin-ipv4.json` 与 `/etc/easy_x/nftables/gcore-origin.nft` 为准，手工改内核会被下一次 24h 刷新覆盖。
 
 ### 4.2 节点域名与凭据变更
 - **模式 1 的独立域名**：`reality` 使用直连域名（伪装站 + Reality SNI）与订阅域名（订阅站）两个独立子域名和两张独立证书，`state.json` 没有 `cf_node_domain` / `cf_node_prefix` 字段，也不写 Transform Rule；选「不部署订阅」时只剩直连域名一个子域名与一张证书，`state.json` 的 `subscription_domain` 为空。
@@ -217,7 +212,7 @@ sudo easy_x uninstall
 - **逐项进度输出**：卸载是“先云后本机”的一条串行链，每一步都会先向 stderr 打一行 `开始：…`、完成后打 `已完成：…`（跳过时打 `已跳过：…`，例如缺 Cloudflare Token / 缺 AWS 凭据），`--json` 的 stdout 依旧只有结果。删除 CloudFront 分发要先把 `Enabled=false` 推上去、等状态变 `Deployed` 再删，AWS 侧通常要 5–15 分钟；这段等待前会先打印提示，不会再“输完密钥就卡住不动”。
 - **失败处置**：只要有回滚步骤失败就以退出码 `8` 结束，并按步骤名列出未清理项（`443` 规则、mangle、probe-log、Xray/Caddy 单元、伪装站、证书 lineage、定时器一视同仁，都已尝试过）；重跑 `sudo easy_x uninstall` 对已清理的单元/链/规则是幂等的，不会因重复执行报假错。
 - 只有云端清理与本机回滚都无报错时才移除 `state.json` / `cloudflare.token`；任一步失败都会保留状态与错误清单，修复凭据、网络或本机问题后重跑 `sudo easy_x uninstall` 即可（若节点已销毁或确需放弃状态文件使用无状态 `purge-cloud`，须先备份并移除 `/etc/easy_x/state.json`）。
-- **模式 4 的本机回滚**：`InstallJournal.rollback_local` 除了常规步骤，还调用 `nft delete table inet easy_x_gcore`（`nft` 二进制不存在时按已清理幂等返回）、删除 `/etc/easy_x/nftables/gcore-origin.nft`、`/var/lib/easy_x/gcore-origin-ipv4.json`、`/var/lib/easy_x/gcore-cdn-ips.json` 与 `/etc/easy_x/globalping.token`，并移除 `easy_x-gcore-origin-apply.service` 与两个 gcore refresh timer。**它绝不调用任何云端删除 API**：已建资源只列在 `retained_cloud_inventory` 里，交 `purge-cloud` 处理（或者在 `uninstall` 带 Token 时按上面的顺序清理）。模式 1/2/3 卸载完全不碰 `nft`。
+- **模式 4 的本机回滚**：`InstallJournal.rollback_local` 除了常规步骤，还删除 `/var/lib/easy_x/gcore-cdn-ips.json` 与 `/etc/easy_x/globalping.token`，并移除 `easy_x-gcore-ip-refresh.timer`。**它绝不调用任何云端删除 API**：已建资源只列在 `retained_cloud_inventory` 里，交 `purge-cloud` 处理（或者在 `uninstall` 带 Token 时按上面的顺序清理）。
 
 ### 7.2 独立云端清理（`purge-cloud`）
 若 VPS 已销毁或状态文件丢失，可使用无状态清理命令清除指定 Zone 或域名下归属 `easy_x` 的云资源（通过 `EASY_X_CF_TOKEN` 与可选 `EASY_X_AWS_*` 传入凭据）：
@@ -275,9 +270,8 @@ easy_x hellogfw --help
 | **CloudFront 返回 503** | 触发了 985 GiB 流量熔断保护。运行 `sudo easy_x status` 确认配额，可手动切到直连节点。 |
 | **模式 4 安装提示「Gcore 边缘配置/证书在 N 次轮询…后仍未完全就绪」** | 这是设计内的慢传播：Gcore 边缘配置与 Let's Encrypt 证书下发通常需 15 分钟左右、无承诺上界，安装器轮询 `180 × 10s`（30 分钟）超时只告警不失败，本地部署与直连 Reality 照常可用、`state.json` 已落盘。等几分钟后执行 `EASY_X_GCORE_API_TOKEN=... sudo easy_x apply-cloud` 复验（会先补救/等待证书再验公网）；长期未就绪就核对 `_acme-challenge.<订阅域名>` 的两条 NS 委派与 Gcore 账号的 Managed DNS 开关。 |
 | **模式 4 `apply-cloud` / `uninstall` 报缺少 `EASY_X_GCORE_API_TOKEN`** | 该 Token 故意不落盘：重新用环境变量提供（`EASY_X_GCORE_API_TOKEN=... sudo easy_x …`）或在交互终端里按提示输入。无终端时不会弹提示，命令会带待处理资源 ID 以退出码 `6` 结束并保留 `state.json`。 |
-| **模式 4 报「Gcore 边缘证书签发失败（status=FAILED/CANCELLED）」** | 终态失败不会被当成慢传播静默成功：先到 Gcore 控制台确认 Managed DNS 已开启、`_acme-challenge` NS 委派未被删改，然后 `EASY_X_GCORE_API_TOKEN=... sudo easy_x purge-cloud` 清理残留并重跑 `sudo easy_x install`；已经落盘过的部署可先 `apply-cloud` 让其自动 `force-retry` / 重签一次。 |
-| **模式 4 的 `gcore-refresh-ips` 报额度不足** | Globalping 认证额度是 500 tests/小时，一轮完整探测（24 候选 × 3 运营商 × 2 探针）要 144 tests。告警里的 `remaining` 给出剩余额度、`pending_carriers` 列出未探完的运营商，缓存 `next_retry_after_utc` 记录可重跑时间；旧缓存继续沿用，等窗口重置、下一次 2h timer 或手动 `sudo easy_x gcore-refresh-ips` 续跑即可。 |
-| **模式 4 的 nftables 白名单看起来是空的 / 重启后要等很久** | 执行 `sudo nft list table inet easy_x_gcore` 与 `sudo systemctl status easy_x-gcore-origin-apply.service` 核对；开机由该 oneshot 单元从 `/etc/easy_x/nftables/gcore-origin.nft` 快照恢复，不必等 24h timer。需要立即刷新就 `sudo easy_x gcore-refresh-origins`（失败会保留旧 JSON 与旧集合，不会清空内核表）。 |
+| **模式 4 报「Gcore 边缘证书签发失败（status=FAILED/CANCELLED）」** | 终态失败不会被当成慢传播静默成功：先到 Gcore 控制台确认 Managed DNS 已开启、`_acme-challenge` NS 委派未被删改，然后 `EASY_X_GCORE_API_TOKEN=... sudo easy_x purge-cloud` 清理残留并重跑 `sudo easy_x install`。`FAILED` 会由 `apply-cloud` 自动补救一次；`CANCELLED`/`FORBIDDEN` 不再 force-retry，需按提示清理后重装。 |
+| **模式 4 的 `gcore-refresh-ips` 报额度不足** | Globalping 认证额度是 500 tests/小时，一轮完整探测（24 候选 × 3 运营商 × 2 探针）要 144 tests。告警里的 `remaining` 给出剩余额度、`pending_carriers` 列出未探完的运营商，缓存 `next_retry_after_utc` 记录可重跑时间；旧缓存继续沿用，等窗口重置、下一次 2h timer 或手动 `sudo easy_x gcore-refresh-ips` 续跑即可。合并段已探过的候选同样计入采样门槛：只剩尾部几个候选时会继续切片补完，不再把整轮额度作废。**一个运营商都没探完时**命令以非零码退出，且缓存 `updated_at_utc` 保持原值（24h TTL 告警照常触发）。 |
 | **Reality 直连失败或静默回落伪装站** | 服务端开启了 2 分钟时间窗校验，客户端与服务端时钟偏差超过 2 分钟会回落伪装站。运行 `timedatectl status` 核对 VPS NTP 同步，并开启客户端设备自动校时。 |
 | **订阅下载返回 403 / 404** | 403 为 Token 错误；404 为路径错误（仅支持 `/subscribe` 与 `/sub`）。运行 `sudo easy_x show` 核对链接。 |
 | **订阅可下载但节点无法连接** | 1. 核对客户端内核版本与协议支持（Mihomo ≥ 1.19.9）；<br>2. 检查云安全组是否放通公网 `443`（全模式只需 `443`）；<br>3. 模式 3 确认 Cloudflare 面板 SSL/TLS 为 `Full (strict)`，并确认 `easy_x-managed` 请求头 Transform Rule 存在（缺少时回源请求会被伪装站接管）；<br>4. 若启用了 `cdnEdgeAddress`，用 `edit-sub` 临时移除以排除优选域名故障。 |

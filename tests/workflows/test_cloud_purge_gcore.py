@@ -46,6 +46,34 @@ def test_detect_gcore_dns_traces_matches_ns_and_cname() -> None:
     assert traces == ("_acme-challenge.node.example.com", "node.example.com")
 
 
+def test_detect_gcore_dns_traces_accepts_any_gcore_nameserver_suffix() -> None:
+    records = (
+        DnsRecord(
+            id="rec-ns",
+            record_type="NS",
+            name="_acme-challenge.node.example.com",
+            content="ns3.acme.gcore.com.",
+            proxied=False,
+            ttl=1,
+            comment=CF_MANAGED_COMMENT,
+        ),
+        DnsRecord(
+            id="rec-other-ns",
+            record_type="NS",
+            name="_acme-challenge.other.example.com",
+            content="ns1.example.net",
+            proxied=False,
+            ttl=1,
+            comment=CF_MANAGED_COMMENT,
+        ),
+    )
+
+    traces = cloud_purge.detect_gcore_dns_traces(records, ("example.com",))
+
+    # 账号实际用的 Gcore NS 不必是默认那两条：按名字后缀识别才不会漏掉清理。
+    assert traces == ("_acme-challenge.node.example.com",)
+
+
 def test_purge_gcore_resources_only_deletes_in_scope(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_GCORE)

@@ -80,19 +80,17 @@ def _probe_result(
     loss: float = 0.0,
 ) -> dict[str, object]:
     return {
+        # Globalping v1 的 probe 是扁平对象：country/city/asn 直接挂在 probe 上。
         "probe": {
-            "version": "0.1.0",
-            "location": {
-                "continent": "AS",
-                "region": "Shanghai",
-                "country": country,
-                "state": None,
-                "city": city,
-                "asn": asn,
-                "network": "carrier",
-                "latitude": 31.2,
-                "longitude": 121.5,
-            },
+            "continent": "AS",
+            "region": "Shanghai",
+            "country": country,
+            "state": None,
+            "city": city,
+            "asn": asn,
+            "network": "carrier",
+            "latitude": 31.2,
+            "longitude": 121.5,
             "tags": [],
             "resolvers": [],
         },
@@ -190,6 +188,26 @@ def test_globalping_ignores_probes_outside_mainland_china() -> None:
     assert samples[0].loss_ratio == 20.0
     assert samples[0].rtts_ms == (40.0, 44.0)
     assert samples[0].probe_city == "Shanghai"
+
+
+def test_globalping_derives_loss_when_the_stats_block_is_missing() -> None:
+    dead = _probe_result(asn=4134, rtts=())
+    partial = _probe_result(asn=4837, city="Beijing", rtts=(60.0, 64.0))
+    for entry in (dead, partial):
+        result = entry["result"]
+        assert isinstance(result, dict)
+        # 探针超时时 Globalping 常常连 stats 都不给：当成 0% 丢包会把它伪装成完美节点。
+        del result["stats"]
+    http = _StepHttpClient([_created(), _json_response(_measurement(dead, partial))])
+
+    samples, _ = _adapter(http, _ProbeClock()).measure_tcp(
+        TcpProbeRequest(target_ip=_TARGET_IP), token=_TOKEN
+    )
+
+    assert [(sample.carrier_asn, sample.loss_ratio) for sample in samples] == [
+        (4134, 100.0),
+        (4837, 60.0),
+    ]
 
 
 def test_globalping_parses_the_rate_limit_headers() -> None:

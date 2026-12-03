@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from easy_x.domain.constants import (
     CF_MANAGED_COMMENT,
     CF_MANAGED_TAG_VALUE,
-    GCORE_ACME_NS_RECORDS,
+    GCORE_NS_DOMAIN_SUFFIXES,
 )
 from easy_x.domain.errors import CloudApiError, StateError, ValidationError
 from easy_x.domain.models import SecretStr
@@ -38,7 +38,11 @@ def detect_gcore_dns_traces(
         is_gcore_ns = (
             record.record_type.upper() == "NS"
             and record.name.startswith("_acme-challenge.")
-            and content in GCORE_ACME_NS_RECORDS
+            # 按后缀判定：账号实际用的 Gcore NS 组合不必等于默认那两条。
+            and any(
+                content == suffix or content.endswith(f".{suffix}")
+                for suffix in GCORE_NS_DOMAIN_SUFFIXES
+            )
         )
         is_gcore_cname = (
             record.record_type.upper() == "CNAME" and content.endswith(".gcdn.co")

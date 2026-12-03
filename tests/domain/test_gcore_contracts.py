@@ -132,6 +132,34 @@ def test_gcore_masked_view_hides_secrets_and_keeps_resource_ids() -> None:
     assert masked["gcore_edge_cert_id"] == 9001
 
 
+@pytest.mark.parametrize("name", ["edge电信1", "edge联通2", "edge移动1"])
+def test_gcore_state_rejects_an_external_node_named_like_a_preferred_node(name: str) -> None:
+    payload = _gcore_payload()
+    payload["subscription_config"] = {
+        "allowedTokens": {"alice": "token-alice-1"},
+        "nodes": [
+            {
+                "type": "vless",
+                "name": name,
+                "host": "extra.example.com",
+                "port": 443,
+                "security": "reality",
+                "network": "tcp",
+                "uuid": _UUID,
+                "sni": "www.example.org",
+                "pbk": _PBK,
+                "sid": "ab12cd34",
+            }
+        ],
+    }
+
+    # 手改 state.json 也要报错：优选节点由缓存动态渲染，加载期不拦就会渲染出重名 proxy。
+    with pytest.raises(StateError) as excinfo:
+        State.from_json_dict(payload)
+
+    assert "nodes[0]" in str(excinfo.value)
+
+
 @pytest.mark.parametrize("field", _GCORE_FIELDS)
 def test_gcore_state_requires_every_gcore_field(field: str) -> None:
     payload = _gcore_payload()
@@ -248,10 +276,4 @@ def test_token_validation_errors_never_echo_the_value() -> None:
 def test_gcore_paths_live_under_the_injected_roots(tmp_path: Path) -> None:
     layout = PathLayout.for_root(tmp_path)
     assert layout.globalping_token_file == tmp_path / "etc" / "easy_x" / "globalping.token"
-    assert layout.gcore_origin_nft_file == (
-        tmp_path / "etc" / "easy_x" / "nftables" / "gcore-origin.nft"
-    )
     assert layout.gcore_cdn_ips_file == tmp_path / "var" / "lib" / "easy_x" / "gcore-cdn-ips.json"
-    assert layout.gcore_origin_ips_file == (
-        tmp_path / "var" / "lib" / "easy_x" / "gcore-origin-ipv4.json"
-    )

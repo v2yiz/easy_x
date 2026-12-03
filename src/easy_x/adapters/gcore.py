@@ -111,7 +111,11 @@ def _cdn_resource(document: Mapping[str, object], account_cname: str) -> GcoreCd
         status=json_string_field(document, "status", "gcore cdn resource"),
         ssl_enabled=document.get("sslEnabled") is True,
         ssl_data=_optional_positive_int(document.get("sslData"), "cdn resource ssl id"),
-        origin_header_present=isinstance(header_map, Mapping)
+        # enabled=false 的 staticRequestHeaders 只是留着值不生效，Gcore 不会把它发给源站，
+        # 光看 value 会不会带这个头会把一张没配置好的资源误判成“已收敛”。
+        origin_header_present=isinstance(static_headers, Mapping)
+        and static_headers.get("enabled") is not False
+        and isinstance(header_map, Mapping)
         and ORIGIN_KEY_HEADER in header_map,
     )
 
@@ -125,11 +129,16 @@ def _edge_cert_state(document: Mapping[str, object]) -> GcoreEdgeCertState:
         return "PENDING"
     if status == "DONE":
         return "ACTIVE"
-    if status == "FAILED":
-        return "FAILED"
-    # FORBIDDEN 表示账号未开通 Let's Encrypt：重试无意义，按不可恢复的终态失败处理。
     if status in ("CANCELLED", "FORBIDDEN"):
         return "CANCELLED"
+    if status == "FAILED":
+        # 首次传播期 Gcore 会先记一次 FAILED 并自动安排下一次；只有签发进程真正结束才算终态。
+        finished = document.get("finished")
+        active = document.get("active")
+        next_attempt = document.get("next_attempt_time")
+        if finished is None and (active is True or next_attempt is not None):
+            return "PENDING"
+        return "FAILED"
     return "UNKNOWN"
 
 
@@ -242,21 +251,36 @@ class GcoreAdapter:
     def _paged(
         self, token: SecretStr, path: str, *, label: str
     ) -> list[Mapping[str, object]]:
-        """Collect every page of one list endpoint as document mappings."""
+        """Collect every page of one list endpoint as document mappings.
+
+        Gcore 的部分端点不包 ``results``/``next`` 而直接返回数组；这种形状同样按
+        ``limit``/``offset`` 分页，装满一页时必须继续拉，否则第 101 条起会被静默截掉。
+        """
         entries: list[Mapping[str, object]] = []
         offset = 0
+        last_ids: tuple[object, ...] = ()
         while True:
             result = self._api_json(
                 "GET", f"{path}?limit={_PAGE_SIZE}&offset={offset}", token=token
             )
             if isinstance(result, list):
-                return [_document(entry, label) for entry in result]
-            page = _document(result, f"{label} list")
-            results = page.get("results")
+                page = [_document(entry, label) for entry in result]
+                page_ids = tuple(entry.get("id") for entry in page)
+                if offset and page_ids == last_ids:
+                    # 端点不认 offset：再拉就是死循环，按已收集的结果收手。
+                    return entries
+                entries.extend(page)
+                if len(page) < _PAGE_SIZE:
+                    return entries
+                last_ids = page_ids
+                offset += _PAGE_SIZE
+                continue
+            page_document = _document(result, f"{label} list")
+            results = page_document.get("results")
             if not isinstance(results, list):
                 raise CloudApiError(f"gcore returned a malformed {label} list")
             entries.extend(_document(entry, label) for entry in results)
-            if not isinstance(page.get("next"), str):
+            if not isinstance(page_document.get("next"), str):
                 return entries
             offset += _PAGE_SIZE
 
@@ -284,6 +308,22 @@ class GcoreAdapter:
         result = self._api_json("GET", "/cdn/clients/me", token=token)
         return json_string_field(result, "cname", "gcore cdn service")
 
+    def fetch_dns_nameservers(self, token: SecretStr) -> tuple[str, ...]:
+        """Read the account's Gcore DNS nameservers, empty when the account has none."""
+        result = self._api_json("GET", "/dns/v2/platform/info", token=token)
+        document = _document(result, "dns platform info")
+        info = document
+        for key in ("settings", "Info", "info"):
+            candidate = document.get(key)
+            if isinstance(candidate, Mapping):
+                info = candidate
+                break
+        names = (info.get("name_server_1"), info.get("name_server_2"))
+        resolved = tuple(
+            name.rstrip(".") for name in names if isinstance(name, str) and name.strip()
+        )
+        return resolved if len(resolved) == 2 else ()
+
     def ensure_origin_group(
         self,
         token: SecretStr,
@@ -292,13 +332,23 @@ class GcoreAdapter:
         origin_domain: str,
         origin_port: int = 443,
     ) -> GcoreOriginGroup:
-        """Reuse the origin group with this name, or create it with a single HTTPS origin."""
+        """Reuse the origin group with this name, converging a drifted origin first."""
         domain = validate_fqdn(origin_domain)
         validate_port(origin_port, label="origin port")
-        for group in self.list_origin_groups(token):
-            if group.name == name:
-                return group
         source = domain if origin_port == 443 else f"{domain}:{origin_port}"
+        for group in self.list_origin_groups(token):
+            if group.name != name:
+                continue
+            if group.origin_domain == domain and group.origin_port == origin_port:
+                return group
+            # 同名但回源漂移（旧域名/旧端口/控制台改过）：按 Gcore 的整组替换语义收敛回来。
+            replaced = self._api_json(
+                "PUT",
+                f"/cdn/origin_groups/{group.group_id}",
+                token=token,
+                payload={"name": name, "use_next": False, "sources": [{"source": source}]},
+            )
+            return _origin_group(_document(replaced, "origin group"))
         created = self._api_json(
             "POST",
             "/cdn/origin_groups",
@@ -347,6 +397,8 @@ class GcoreAdapter:
             },
             "websockets": {"enabled": True, "value": True},
             "edge_cache_settings": {"enabled": True, "value": "0s"},
+            # 默认 30s 内收不到任何回源数据就 504；WS 长连接必须调满 120s。
+            "proxy_read_timeout": {"enabled": True, "value": "120s"},
             "browser_cache_settings": {"enabled": True, "value": "0s"},
             "ignoreQueryString": {"enabled": False, "value": False},
             "allowedHttpMethods": {"enabled": True, "value": ["GET", "HEAD"]},
@@ -359,7 +411,7 @@ class GcoreAdapter:
                 continue
             resource_id = _positive_int(entry.get("id"), "cdn resource id")
             changed = self._api_json(
-                "PUT",
+                "PATCH",
                 f"/cdn/resources/{resource_id}",
                 token=token,
                 payload={
@@ -547,6 +599,7 @@ class GcoreAdapter:
         cert_state: GcoreEdgeCertState = "PENDING"
         cert_detail = ""
         remediations = 0
+        accelerated = False
         ready = False
         while attempts < max_attempts:
             if attempts:
@@ -572,6 +625,20 @@ class GcoreAdapter:
                     f"Gcore 边缘证书签发失败（status=CANCELLED，cert_id={current}）："
                     f"{cert_detail}"
                 )
+            latest_attempt = status_document.get("latest_status")
+            attempt_failed = isinstance(latest_attempt, Mapping) and (
+                latest_attempt.get("status") == "FAILED"
+            )
+            if cert_state == "PENDING" and attempt_failed:
+                # 传播期的 FAILED 只加速一次：纯 force-retry，失败（含 429）直接忽略。
+                # 终态补救额度留给 finished 之后的 FAILED，绝不能在这里重签证书。
+                if not accelerated:
+                    accelerated = True
+                    with contextlib.suppress(CloudApiError):
+                        self._api_json(
+                            "POST", f"/cdn/sslData/{current}/force-retry", token=token
+                        )
+                continue
             if cert_state == "FAILED":
                 if remediations >= GCORE_EDGE_CERT_REISSUE_LIMIT:
                     raise CloudApiError(
@@ -627,7 +694,7 @@ class GcoreAdapter:
         )
 
     def fetch_origin_ip_list(self) -> GcoreOriginIpList:
-        """Read the public CDN network list the nftables allowlist is built from."""
+        """Read the public CDN network list the preferred-IP candidate pool is built from."""
         result = self._api_json("GET", _NET_LIST_PATH, token=None)
         addresses = _document(result, "public net list").get("addresses")
         if not isinstance(addresses, list):

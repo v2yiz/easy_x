@@ -18,7 +18,7 @@
 | **CDN 传输协议** | 无 | VLESS WebSocket | VLESS XHTTP | VLESS WebSocket |
 | **本机监听端口** | `443`、`127.0.0.1:9443` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` |
 | **源站边缘守卫** | 无（订阅仅 Token 鉴权） | `X-Easy-X-Origin-Key`（CloudFront 源站头） | `X-Easy-X-Origin-Key`（Cloudflare 请求头 Transform Rule） | `X-Easy-X-Origin-Key`（Gcore `staticRequestHeaders`） |
-| **回源 IP 管控** | 无 | 无 | 无 | nftables `table inet easy_x_gcore`（interval set + 开机恢复单元） |
+| **回源 IP 管控** | 无 | 无 | 无 | 无（仅 Caddy `X-Easy-X-Origin-Key`） |
 | **证书拓扑** | 双 lineage (`split_le`：直连 + 订阅；不部署订阅时只剩直连) | 单 lineage (`single_le`) | 双 lineage (`split_le`：直连 + 橙云节点) | 单 lineage (`single_le`) + Gcore 边缘 Let's Encrypt 证书 |
 | **985 GiB 流量熔断** | 不适用 | 启用 | 不适用 | 不适用 |
 | **客户端优选节点** | 无 | 无 | `cdnEdgeAddress` 优选域名 | Globalping 大陆三网优选 `CDN-AUTO`（最多 6 节点） |
@@ -47,13 +47,13 @@
 ---
 
 ### 1.4 模式 4：Reality + Gcore（VLESS over WebSocket）
-- **拓扑**：与模式 2 同构——公网单 `443` 由 Xray 监听，合法 Reality 握手走直连；非 Reality 握手（Gcore 回源、订阅、主动探测）回落 `127.0.0.1:9443` 的 Caddy，校验 `X-Easy-X-Origin-Key` 后反代到 `127.0.0.1:10086` 的 VLESS `ws` 入站。证书为单 lineage（`single_le`）：同一张 `easy_x` 证书同时覆盖直连域名与 Gcore 节点域名。
-- **回源鉴权**：仅 Origin-Key（不使用 mTLS）。Gcore 侧 `originProtocol: HTTPS` + 自定义 SNI/Host；源站另用 nftables 集合（`table inet easy_x_gcore`，原子替换，非 UFW 逐条规则）限定来自 Gcore 回源 IP 的 `443` 访问，并有开机恢复单元 `easy_x-gcore-origin-apply.service`。
-- **边缘证书**：Gcore 走 DNS-01（`use_dns01_le_challenge`），需账号开启 Managed DNS；`easy_x` 把 `_acme-challenge.<节点域名>` 以 NS 委派给 `ns1.gcorelabs.net` / `ns2.gcdn.services`。
-- **慢传播**：Gcore 配置与证书下发通常需 15 分钟左右、无承诺上界。安装器轮询上限 `180 × 10s`（30 分钟），**每 30 秒**打一条带真实已等待秒数与 resource 状态的进度；纯传播超时只写入告警并跳过公网验收，**不回滚、不失败**，后续 `sudo easy_x apply-cloud` 收敛。证书进入 `FAILED`/`CANCELLED` 终态则立即报错并指向 Managed DNS 与 `_acme-challenge` NS 委派排查。
-- **客户端优选**：优选池为 Gcore 官方 `AS199524` IPv4，POP 限定 `{ICN, HK, TYO, OSA, SEL}`，每 `/24` 取 1 个候选；用 Globalping 从中国大陆三网（`AS4134` / `AS4837` / `AS9808`，每家 2 探针，`TCP:443`）探测，**不设延迟/丢包筛选**，按 `0.6×p50 + 0.4×p90` 排序后跨运营商去重取前 6。缓存 `/var/lib/easy_x/gcore-cdn-ips.json`（2h 刷新 / 24h TTL，过期只告警不退化），手动刷新用 `easy_x gcore-refresh-ips`（附 p50/p90/loss 诊断，不参与筛选）。
-- **订阅分组与命名**：优选节点名 = 安装时填的前缀 + 运营商 + 槽位，默认前缀 `CDN`，所以出的是 `CDN电信1` / `CDN联通1` / `CDN移动2` 这类名字（缓存里按 `(carrier_tag, slot)` 存，展示时映射成中文）。Mihomo 的 `PROXY` 成员序为 `[直连节点, CDN-AUTO, *优选节点, *外部聚合节点]`，`CDN-AUTO` 为 `url-test` 且 `proxies` 恒非空。
-- **WS 传输的 ALPN 与参数**：模式 4 的每份节点都 pin `alpn: [http/1.1]`（Mihomo）与 `alpn=http/1.1`（URI），因为 WebSocket 的 `Upgrade` 在 h2 上走 extended CONNECT，Gcore 边缘一旦协商到 h2 就建不起来；模式 2 保持原有 ALPN 不加。两种 WS 拓扑（模式 2 / 模式 4）的 URI 都不再携带 XHTTP 专属的 `mode=auto`，只有 xhttp（模式 3）保留。
+- **拓扑**：与模式 2 同构——公网单 `443` 由 Xray 监听，合法 Reality 握手走直连；非 Reality 握手（Gcore 回源、订阅、主动探测）回落 `127.0.0.1:9443` 的 Caddy，校验 `X-Easy-X-Origin-Key` 后反代到 `127.0.0.1:10086` 的 VLESS `ws` 入站。证书为单 lineage（`single_le`）：同一张 `easy_x` 证书同时覆盖**直连域名与回源域名**（默认同域）；节点域名（即订阅域名）的那张由 Gcore 边缘的 Let's Encrypt 证书覆盖。
+- **回源鉴权**：仅 Origin-Key（不使用 mTLS），与模式 2/3 一致。Gcore 侧 `originProtocol: HTTPS` + `Host` 头设为回源域名（`sni_type` 默认 `dynamic`，因此回源 SNI 跟随 `hostHeader`）。`443` 与直连 Reality 共用，传输层不做回源 IP 白名单；真正拦住非 Gcore 回源的是 Caddy 层的 `X-Easy-X-Origin-Key`。
+- **边缘证书**：Gcore 走 DNS-01（`use_dns01_le_challenge`），需账号开启 Managed DNS；安装/`apply-cloud` 先调 `GET /dns/v2/platform/info` 读取账号的 `name_server_1` / `name_server_2`，把 `_acme-challenge.<节点域名>` 委派过去；读取失败时回退到 `ns1.gcorelabs.net` / `ns2.gcdn.services`。
+- **慢传播**：Gcore 配置与证书下发通常需 15 分钟左右、无承诺上界（新建资源首次签发最长约 30 分钟，失败后约 15 分钟自动重试）。安装器轮询上限 `180 × 10s`（30 分钟），**每 30 秒**打一条带真实已等待秒数与 resource 状态的进度；纯传播超时只写入告警并跳过公网验收，**不回滚、不失败**，后续 `sudo easy_x apply-cloud` 收敛。传播期的单次 `FAILED`（`finished` 为空且有 `next_attempt_time`）视为仍在签发，只 `force-retry` 加速一次；只有签发进程结束（`finished` 非空或不再安排重试）后的 `FAILED` 才是终态，`CANCELLED`/`FORBIDDEN` 终态立即报错并指向 Managed DNS 与 `_acme-challenge` NS 委派排查。
+- **客户端优选**：优选池为 Gcore 官方 `AS199524` IPv4，POP 限定 `{ICN, HK, TYO, OSA, SEL}`，每 `/24` 取 1 个候选；用 Globalping 从中国大陆三网（`AS4134` / `AS4837` / `AS9808`，每家 2 探针，`TCP:443`）探测，**平均丢包 >20% 的候选直接剔除**（20% 保留），按 `0.6×p50 + 0.4×p90` 排序；各运营商独立取前 2，允许不同运营商共享同一个最优 Anycast IP，最多 6 个节点。缓存 `/var/lib/easy_x/gcore-cdn-ips.json`（2h 刷新 / 24h TTL，过期只告警不退化），手动刷新用 `easy_x gcore-refresh-ips`（附 p50/p90/loss 诊断）。**本轮一个运营商都没探完时**（额度耗尽、Token 失效、Globalping 不可达）保留原 `updated_at_utc`（TTL 照常过期告警）、不重发订阅，命令以非零码退出；只有部分运营商完成时按已完成部分落盘并以退出码 0 告警。安装末尾写完首份缓存后会**再发布一次订阅产物**，装完立即导入即可看到优选节点。
+- **订阅分组与命名**：优选节点名 = 安装时填的前缀 + 运营商 + 槽位，默认前缀 `CDN`，所以出的是 `CDN电信1` / `CDN联通1` / `CDN移动2` 这类名字（缓存里按 `(carrier_tag, slot)` 存，展示时映射成中文）。这 6 个名字与本地节点名一样参与 `edit-sub` 的重名校验，外部聚合节点取同名会被拒。Mihomo 的 `PROXY` 成员序为 `[直连节点, CDN-AUTO, *优选节点, *外部聚合节点]`，`CDN-AUTO` 为 `url-test` 且 `proxies` 恒非空。
+- **WS 传输的 ALPN 与参数**：模式 4 的每份节点都 pin `alpn: [http/1.1]`（Mihomo）与 `alpn=http/1.1`（URI），因为 WebSocket 的 `Upgrade` 在 h2 上走 extended CONNECT，Gcore 边缘一旦协商到 h2 就建不起来；模式 2 保持原有 ALPN 不加。两种 WS 拓扑（模式 2 / 模式 4）的 URI 都不再携带 XHTTP 专属的 `mode=auto`，只有 xhttp（模式 3）保留。Gcore 资源同时设 `proxy_read_timeout: 120s`（默认仅 30s，空闲 WS 会被边缘 504 掐断）、`edge_cache_settings: 0s` 与 `allowedHttpMethods: [GET, HEAD]`。
 
 ## 2. 防火墙、端口与安全边界
 
@@ -122,7 +122,7 @@
 2. 模式 2 的证书阶段：`ensure_acm_certificate` 以云上现状为准（带 `easy_x-managed` 标签的证书优先，绕过用户自备同域名证书、验证失败与超龄 `PENDING_VALIDATION`）→ 写回验证 `CNAME` → `wait_acm_issued`。`state.json` 里的 ARN 被删或换掉时就在这一步自愈。
 3. 分发收敛：`ensure_distribution` 按 alias 反查（CloudFront alias 在账号内唯一），`_converge_distribution` 要求 `Comment` 与回源域名都属于 easy_x，且只在字段真的漂移时用 `--if-match <ETag>` 写回。
 4. 落盘与 `wait_distribution_deployed`：分布收敛（连同新 ACM ARN）后先**立即写一次** `state.json`，再轮询 `get-distribution` 到 `Status=Deployed`（上限 900s）；即使等待超时或后续 DNS/Transform Rule 失败也不会丢掉已建资源的追踪。
-5. 其余 DNS（直连 `A`）与模式 3 的 Transform Rule；模式 1 同步 `direct_domain` 与 `subscription_domain` 两条灰云 `A` 记录（未部署订阅时只有 `direct_domain`）；模式 4 同步回源 `A`、订阅 `CNAME` 与 `_acme-challenge` NS，幂等收敛 Gcore Origin Group / CDN Resource 后处理边缘证书：`FAILED`/`CANCELLED` 先 `retry_edge_le_certificate` 补救一次，非 `ACTIVE` 或资源非 `active` 时 `wait_edge_ready` 等待收敛（换证书时同步改写 `state.gcore_edge_cert_id`），仍未就绪则以 `VerificationError` 报出 resource/cert 状态与 `error_detail`；最后再写一次 `state.json`。
+5. 其余 DNS（直连 `A`）与模式 3 的 Transform Rule；模式 1 同步 `direct_domain` 与 `subscription_domain` 两条灰云 `A` 记录（未部署订阅时只有 `direct_domain`）；模式 4 同步回源 `A`、订阅 `CNAME`（NS 从 `/dns/v2/platform/info` 读取）与 `_acme-challenge` NS，幂等收敛 Gcore Origin Group / CDN Resource（Origin Group 按名复用，源站域名或端口漂移时用 `PUT` 整组改回；CDN Resource 已有资源用 `PATCH` 局部更新）后处理边缘证书：已有 `sslData` 先读状态复用，缺失才新建；`CANCELLED`/`FORBIDDEN` 终态立即报错、不再 force-retry，终态 `FAILED`（签发进程已结束）先 `retry_edge_le_certificate` 补救一次，非 `ACTIVE` 或资源非 `active` 时 `wait_edge_ready` 等待收敛（传播期的 `FAILED` 只加速一次、不报错；换证书时同步改写 `state.gcore_edge_cert_id`），仍未就绪则以 `VerificationError` 报出 resource/cert 状态与 `error_detail`；最后再写一次 `state.json`。
 6. `verify_public_deployment`：已部署订阅时对公网入口做无效 Token 探活（必须 `403`，模式 2/3 带源站守卫头）；未部署订阅时改为探未知路径 `/__easy_x_404_check__`（必须 `404`，入口分别是模式 1 的直连域名、模式 2 的订阅域名、模式 3 的节点域名），用来证明公网到源站的链路仍然可用。失败报「公网验收失败」（退出码 `7`）并提示先 `apply`。
 
 瞬时错误的重试边界（不靠“重试一切”，因为重试写入可能重复创建）：
@@ -171,8 +171,8 @@ easy_x/
 │   ├── domain/                      # 纯领域层（仅依赖 stdlib）：constants, topology, models, validators, errors, gcore_ip_pool
 │   ├── ports/                       # 抽象端口协议（typing.Protocol）：system, cloud, probe
 │   ├── renderers/                   # 100% 纯函数渲染器（_shared, xray_server, caddy, subscription, camouflage）
-│   ├── adapters/                    # 薄外部适配器（_common, fs, process, http, lock, systemd, firewall, mangle, probe_log, host_init, skyline, zabbly, core_installer, cloudflare, aws_cloudfront, certbot, gcore, globalping, nftables）
-│   ├── workflows/                   # 用例编排与事务状态机（_common, host_init, install, lifecycle, uninstall, cloud_purge, container, state_store, traffic_guard, journal, subscription_txn, verification, gcore_ips, gcore_origins）
+│   ├── adapters/                    # 薄外部适配器（_common, fs, process, http, lock, systemd, firewall, mangle, probe_log, host_init, skyline, zabbly, core_installer, cloudflare, aws_cloudfront, certbot, gcore, globalping）
+│   ├── workflows/                   # 用例编排与事务状态机（_common, host_init, install, lifecycle, uninstall, cloud_purge, container, state_store, traffic_guard, journal, subscription_txn, verification, gcore_ips）
 │   └── cli/                         # 薄 CLI 外壳（app.py, prompts.py）
 └── tests/                           # 架构门禁、纯渲染器、本机/云端适配器、端到端工作流与 CLI 契约测试
 ```

@@ -116,13 +116,5 @@ class PathLayout:
         return self.etc_dir / "globalping.token"
 
     @property
-    def gcore_origin_nft_file(self) -> Path:
-        return self.etc_dir / "nftables" / "gcore-origin.nft"
-
-    @property
     def gcore_cdn_ips_file(self) -> Path:
         return self.var_lib_dir / "gcore-cdn-ips.json"
-
-    @property
-    def gcore_origin_ips_file(self) -> Path:
-        return self.var_lib_dir / "gcore-origin-ipv4.json"

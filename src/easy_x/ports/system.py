@@ -90,33 +90,6 @@ class LockProvider(Protocol):
     def acquire(self, lock_path: Path) -> AbstractContextManager[None]: ...
 
 
-class OriginIpSetGateway(Protocol):
-    """Atomic nftables set manager for high-cardinality CDN origin IPv4 CIDRs."""
-
-    def apply_origin_cidrs(
-        self,
-        table_name: str,
-        set_name: str,
-        cidrs: Sequence[str],
-        *,
-        port: int = 443,
-    ) -> None:
-        """Atomically create/replace table, set, chain and elements via one ``nft -f -``."""
-        ...
-
-    def apply_snapshot_file(self, snapshot_path: Path) -> None:
-        """Restore a persisted nftables ruleset via ``nft -f <snapshot_path>`` (used on boot)."""
-        ...
-
-    def remove_table(self, table_name: str) -> None:
-        """Idempotently delete ``table inet <table_name>`` if present."""
-        ...
-
-    def read_set_count(self, table_name: str, set_name: str) -> int | None:
-        """Return the element count of one set, or None if table/set does not exist."""
-        ...
-
-
 class Clock(Protocol):
     """Injectable time source for reproducible scheduling and backoff."""
 

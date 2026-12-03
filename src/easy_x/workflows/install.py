@@ -57,18 +57,16 @@ from easy_x.workflows._common import (
 from easy_x.workflows.container import (
     CADDY_UNIT,
     GCORE_IP_REFRESH_UNITS,
-    GCORE_ORIGIN_REFRESH_UNITS,
     ServiceContainer,
-    install_gcore_origin_apply_unit,
 )
 from easy_x.workflows.gcore_ips import refresh_gcore_cdn_ips
-from easy_x.workflows.gcore_origins import refresh_gcore_origin_cidrs
 from easy_x.workflows.host_init import run_init
 from easy_x.workflows.journal import InstallJournal
 from easy_x.workflows.state_store import StateStore
 from easy_x.workflows.subscription_txn import (
     SubscriptionPublishResult,
     publish_subscription_transaction,
+    republish_gcore_subscription,
 )
 from easy_x.workflows.traffic_guard import period_end_epoch
 from easy_x.workflows.verification import verify_local_deployment, verify_public_deployment
@@ -433,8 +431,6 @@ def run_install(
         ]
         if spec.cdn_provider == "cloudfront":
             packages.append("awscli")
-        if spec.cdn_provider == "gcore":
-            packages.append("nftables")
         local_warnings: list[str] = []
         try:
             notify("开始：系统依赖安装")
@@ -562,11 +558,18 @@ def run_install(
                     progress, f"cloudflare:dns:{request.subscription_domain}"
                 )
                 delegation_name = f"_acme-challenge.{request.subscription_domain}"
+                try:
+                    nameservers = container.gcore.fetch_dns_nameservers(gcore_token)
+                except CloudApiError as exc:
+                    nameservers = ()
+                    local_warnings.append(
+                        f"读取 Gcore DNS nameserver 失败（{exc}），回退到默认 NS"
+                    )
                 container.cloudflare.ensure_ns_delegation(
                     token,
                     zone_id,
                     name=delegation_name,
-                    nameservers=GCORE_ACME_NS_RECORDS,
+                    nameservers=nameservers or GCORE_ACME_NS_RECORDS,
                 )
                 progress = journal.record_cloud_resource(
                     progress, f"cloudflare:dns:{delegation_name}"
@@ -592,15 +595,39 @@ def run_install(
                     progress, f"gcore:cdn_resource:{cdn_resource.resource_id}"
                 )
                 notify("已完成：Gcore Origin Group 与 CDN Resource")
-                edge_cert = container.gcore.issue_edge_le_certificate(
-                    gcore_token,
-                    cdn_resource.resource_id,
-                    user_cname=request.subscription_domain,
-                )
-                if edge_cert.cert_id is None:
+                if cdn_resource.ssl_data is None:
+                    edge_cert = container.gcore.issue_edge_le_certificate(
+                        gcore_token,
+                        cdn_resource.resource_id,
+                        user_cname=request.subscription_domain,
+                    )
+                else:
+                    edge_cert = container.gcore.get_edge_cert_status(
+                        gcore_token,
+                        cdn_resource.resource_id,
+                        cert_id=cdn_resource.ssl_data,
+                    )
+                cert_id = edge_cert.cert_id
+                if cert_id is None:
+                    raise CloudApiError("Gcore 边缘证书状态未返回有效 cert_id")
+                if edge_cert.status == "CANCELLED":
+                    raise CloudApiError(
+                        "Gcore 边缘证书处于 CANCELLED/FORBIDDEN 终态，已停止 force-retry；"
+                        "请先在 Gcore 控制台核对 Managed DNS 与 _acme-challenge NS 委派，"
+                        "清理残留后重跑安装"
+                    )
+                if edge_cert.status == "FAILED":
+                    edge_cert = container.gcore.retry_edge_le_certificate(
+                        gcore_token,
+                        cdn_resource.resource_id,
+                        cert_id=cert_id,
+                        user_cname=request.subscription_domain,
+                    )
+                    cert_id = edge_cert.cert_id
+                if cert_id is None:
                     raise CloudApiError("Gcore 边缘证书申请未返回有效 cert_id")
                 progress = journal.record_cloud_resource(
-                    progress, f"gcore:edge_cert:{edge_cert.cert_id}"
+                    progress, f"gcore:edge_cert:{cert_id}"
                 )
                 cloud = replace(
                     cloud,
@@ -954,9 +981,7 @@ def run_install(
                 ]
                 timer_names.append(REBOOT_TIMER)
             if spec.cdn_provider == "gcore":
-                install_gcore_origin_apply_unit(container)
                 ip_timer, ip_service = GCORE_IP_REFRESH_UNITS
-                origin_timer, origin_service = GCORE_ORIGIN_REFRESH_UNITS
                 maintenance += [
                     (
                         ip_service,
@@ -977,27 +1002,8 @@ def run_install(
                             randomized_delay_sec="10m",
                         ),
                     ),
-                    (
-                        origin_service,
-                        container.systemd.render_service_unit(
-                            description="easy_x Gcore origin IP refresh",
-                            exec_start=f"{paths.command_path} gcore-refresh-origins",
-                            unit_type="oneshot",
-                            restart="no",
-                        ),
-                    ),
-                    (
-                        origin_timer,
-                        container.systemd.render_timer_unit(
-                            description="easy_x Gcore origin IP refresh timer",
-                            unit=origin_service,
-                            on_unit_active_sec="24h",
-                            on_boot_sec="10m",
-                            randomized_delay_sec="30m",
-                        ),
-                    ),
                 ]
-                timer_names.extend((ip_timer, origin_timer))
+                timer_names.append(ip_timer)
             container.systemd.install_units(maintenance)
             for timer in timer_names:
                 container.systemd.enable_and_start(timer)
@@ -1016,9 +1022,7 @@ def run_install(
                 ensure_probe_log_ready(container)
                 notify("已完成：GFW 探针日志规则启用")
             if spec.cdn_provider == "gcore":
-                progress = journal.record_local_step(progress, "gcore_nft_table")
-                local_warnings.extend(refresh_gcore_origin_cidrs(container))
-                notify("已完成：Gcore 回源白名单加载")
+                progress = journal.record_local_step(progress, "gcore_local_state")
             verify_local_deployment(container, state)
             notify("已完成：本地部署校验")
             edge_ready = True
@@ -1042,7 +1046,6 @@ def run_install(
                         f"{container.clock.monotonic() - wait_started:.0f}s（resource={status}）"
                     ),
                 )
-                elapsed = container.clock.monotonic() - wait_started
                 if edge_wait.cert_id != state.gcore_edge_cert_id:
                     progress = journal.record_cloud_resource(
                         progress, f"gcore:edge_cert:{edge_wait.cert_id}"
@@ -1058,14 +1061,8 @@ def run_install(
                         "请先在 Gcore 控制台核对 Managed DNS 与 _acme-challenge NS "
                         "委派，清理云端残留后重跑安装"
                     )
-                if not edge_wait.ready:
-                    local_warnings.append(
-                        "Gcore 边缘配置/证书在 "
-                        f"{edge_wait.attempts} 次轮询（已等待 {elapsed:.0f}s）后仍未完全就绪"
-                        f"（resource={edge_wait.resource_status}, cert={edge_wait.cert_status}）；"
-                        "已保留本地安装，请数分钟后执行 "
-                        "EASY_X_GCORE_API_TOKEN=... sudo easy_x apply-cloud 复验公网链路"
-                    )
+                if not edge_wait.ready and edge_wait.warning is not None:
+                    local_warnings.append(edge_wait.warning)
                 notify("已完成：Gcore 边缘就绪等待")
             if request.verify_public and edge_ready:
                 verify_public_deployment(
@@ -1080,18 +1077,6 @@ def run_install(
                 store.save_globalping_token(request.globalping_token)
             store.save_state(state)
             notify("已完成：安装状态保存")
-            if spec.cdn_provider == "gcore":
-                try:
-                    local_warnings.extend(
-                        refresh_gcore_cdn_ips(
-                            container, token=request.globalping_token
-                        ).warnings
-                    )
-                except (EasyXError, OSError) as exc:
-                    local_warnings.append(
-                        f"Gcore 优选 IP 刷新失败（{exc}），已保留现有缓存"
-                    )
-                notify("已完成：Gcore 优选 IP 刷新")
         except BaseException as exc:
             latest = store.load_progress()
             report = journal.rollback_local(latest if latest is not None else progress)
@@ -1113,9 +1098,33 @@ def run_install(
                 # Ctrl-C 也要能看到云端残留，退出码仍由 CLI 保 130。
                 raise KeyboardInterrupt(suffix) from exc
             raise
+
         # 收尾删除在事务区外：删失败不能回滚一次已成功的安装。
         store.remove_progress()
         store.remove_identity()
+
+        # 优选刷新要花 1-2 分钟，且在 state.json 落盘之后：放在回滚事务区外，
+        # 这样 Ctrl-C 或与安装成败无关的探测失败都不会把已完成的部署回滚成脑裂态。
+        if spec.cdn_provider == "gcore":
+            try:
+                ip_report = refresh_gcore_cdn_ips(
+                    container, token=request.globalping_token
+                )
+                local_warnings.extend(ip_report.warnings)
+                # 首次发布发生在优选缓存生成之前；重发失败也只告警，不回滚已成功的安装。
+                republish_gcore_subscription(
+                    container,
+                    state,
+                    has_entries=bool(ip_report.entries),
+                    verify=False,
+                    reload_caddyfile=False,
+                )
+            except (EasyXError, OSError) as exc:
+                local_warnings.append(
+                    f"Gcore 优选 IP 刷新或订阅重发失败（{exc}），"
+                    "已保留现有缓存与订阅"
+                )
+            notify("已完成：Gcore 优选 IP 刷新")
     return InstallResult(
         state=state,
         subscription=subscription,

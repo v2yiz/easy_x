@@ -21,11 +21,12 @@ from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
     CERTBOT_LINEAGE_DIRECT,
     CF_MANAGED_COMMENT,
+    GCORE_ACME_NS_RECORDS,
     INSTALL_PROGRESS_SCHEMA_VERSION,
     PORT_PUBLIC_HTTPS,
     STATE_SCHEMA_VERSION,
 )
-from easy_x.domain.errors import CloudApiError, ConfigError, ValidationError
+from easy_x.domain.errors import CloudApiError, ConfigError
 from easy_x.domain.gcore_ip_pool import TcpProbeSample
 from easy_x.domain.models import (
     InstallProgress,
@@ -707,6 +708,9 @@ class _Gcore:
         self.tokens.append(token.reveal())
         return self.account_cname
 
+    def fetch_dns_nameservers(self, token: SecretStr) -> tuple[str, ...]:
+        return GCORE_ACME_NS_RECORDS
+
     def ensure_origin_group(
         self, token: SecretStr, *, name: str, origin_domain: str, origin_port: int = 443
     ) -> GcoreOriginGroup:
@@ -854,6 +858,8 @@ class _Globalping:
         self.calls: list[tuple[str, tuple[int, ...]]] = []
         self.tokens: list[str] = []
         self.remaining: int | None = 500
+        # 每次探测前跑一次：用来在探测进行中改动 state.json，模拟并发 edit-sub / uninstall。
+        self.on_call: Callable[[], None] | None = None
 
     def measure_tcp(
         self,
@@ -862,6 +868,8 @@ class _Globalping:
         token: SecretStr,
         timeout_seconds: float = 30.0,
     ) -> tuple[tuple[TcpProbeSample, ...], GlobalpingQuota]:
+        if self.on_call is not None:
+            self.on_call()
         self.calls.append((request.target_ip, tuple(request.carrier_asns)))
         self.tokens.append(token.reveal())
         cost = len(request.carrier_asns) * request.probe_limit_per_carrier
@@ -882,32 +890,6 @@ class _Globalping:
         return samples, GlobalpingQuota(
             remaining=self.remaining, limit=500, reset_seconds=None
         )
-
-
-class _OriginIpSet:
-    """OriginIpSetGateway double recording what would have been loaded."""
-
-    def __init__(self) -> None:
-        self.applied: list[tuple[str, str, tuple[str, ...]]] = []
-        self.removed: list[str] = []
-        self.snapshots: list[Path] = []
-        self.fail = False
-
-    def apply_origin_cidrs(
-        self, table_name: str, set_name: str, cidrs: Sequence[str], *, port: int = 443
-    ) -> None:
-        if self.fail:
-            raise ValidationError("injected nft failure")
-        self.applied.append((table_name, set_name, tuple(cidrs)))
-
-    def apply_snapshot_file(self, snapshot_path: Path) -> None:
-        self.snapshots.append(snapshot_path)
-
-    def remove_table(self, table_name: str) -> None:
-        self.removed.append(table_name)
-
-    def read_set_count(self, table_name: str, set_name: str) -> int | None:
-        return len(self.applied[-1][2]) if self.applied else None
 
 
 class _Http:
@@ -966,7 +948,6 @@ class _Host:
         self.cloudfront = _CloudFront(self.calls)
         self.gcore = _Gcore()
         self.globalping = _Globalping()
-        self.origin_ip_set = _OriginIpSet()
         self.certbot = _Certbot(self.calls)
         # 已安装的主机总有证书 lineage：验收会校验指纹，缺失即视为故障。
         for lineage in (CERTBOT_LINEAGE_DIRECT, CERTBOT_LINEAGE_CDN):
@@ -994,7 +975,6 @@ class _Host:
             certbot=self.certbot,
             gcore=self.gcore,
             globalping=self.globalping,
-            origin_ip_set=self.origin_ip_set,
             host_root=root,
         )
         self.container = replace(

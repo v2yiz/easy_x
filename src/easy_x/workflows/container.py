@@ -16,7 +16,6 @@ from easy_x.adapters.host_init import HostInitializer
 from easy_x.adapters.http import UrllibHttpClient
 from easy_x.adapters.lock import FlockLockProvider, SystemClock
 from easy_x.adapters.mangle import MangleTrafficCounter
-from easy_x.adapters.nftables import NftablesOriginSetAdapter
 from easy_x.adapters.probe_log import ProbeLogManager
 from easy_x.adapters.process import SubprocessCommandRunner
 from easy_x.adapters.skyline import SkylineManager
@@ -38,7 +37,6 @@ from easy_x.ports.system import (
     FileStore,
     HttpClient,
     LockProvider,
-    OriginIpSetGateway,
 )
 from easy_x.renderers import (
     CaddyPaths,
@@ -59,20 +57,11 @@ CERT_RENEW_UNITS: tuple[str, ...] = (
     "easy_x-certbot-renew.service",
 )
 PROBE_LOG_UNIT = "easy_x-probe-log.service"
-GCORE_ORIGIN_APPLY_UNIT = "easy_x-gcore-origin-apply.service"
 GCORE_IP_REFRESH_UNITS: tuple[str, ...] = (
     "easy_x-gcore-ip-refresh.timer",
     "easy_x-gcore-ip-refresh.service",
 )
-GCORE_ORIGIN_REFRESH_UNITS: tuple[str, ...] = (
-    "easy_x-gcore-origin-refresh.timer",
-    "easy_x-gcore-origin-refresh.service",
-)
-GCORE_UNITS: tuple[str, ...] = (
-    GCORE_ORIGIN_APPLY_UNIT,
-    *GCORE_IP_REFRESH_UNITS,
-    *GCORE_ORIGIN_REFRESH_UNITS,
-)
+GCORE_UNITS: tuple[str, ...] = GCORE_IP_REFRESH_UNITS
 CADDY_ADMIN_SOCKET = "/run/easy_x-caddy/admin.sock"
 
 
@@ -99,7 +88,6 @@ class ServiceContainer:
     skyline: SkylineManager
     gcore: GcoreGateway
     globalping: GlobalpingGateway
-    origin_ip_set: OriginIpSetGateway
 
     @classmethod
     def from_ports(
@@ -117,7 +105,6 @@ class ServiceContainer:
         certbot: CertbotGateway,
         gcore: GcoreGateway | None = None,
         globalping: GlobalpingGateway | None = None,
-        origin_ip_set: OriginIpSetGateway | None = None,
         host_root: Path | None = None,
     ) -> "ServiceContainer":
         """Assemble a container from injected ports, optionally anchoring host paths."""
@@ -165,11 +152,6 @@ class ServiceContainer:
             skyline=SkylineManager(runner, http, fs, paths, host_root=host_prefix),
             gcore=GcoreAdapter(http, clock) if gcore is None else gcore,
             globalping=GlobalpingAdapter(http, clock) if globalping is None else globalping,
-            origin_ip_set=(
-                NftablesOriginSetAdapter(runner, fs, snapshot_file=paths.gcore_origin_nft_file)
-                if origin_ip_set is None
-                else origin_ip_set
-            ),
         )
 
     @classmethod
@@ -295,20 +277,3 @@ def install_probe_log_unit(container: ServiceContainer) -> None:
         ),
     )
     container.systemd.enable(PROBE_LOG_UNIT)
-
-
-def install_gcore_origin_apply_unit(container: ServiceContainer) -> None:
-    """Persist and enable the oneshot unit that reloads the origin allowlist on boot."""
-    paths = container.paths
-    container.systemd.install_unit(
-        GCORE_ORIGIN_APPLY_UNIT,
-        container.systemd.render_service_unit(
-            description="easy_x Gcore origin allowlist restore",
-            exec_start=f"{paths.command_path} gcore-origin-apply",
-            after=("ufw.service",),
-            unit_type="oneshot",
-            restart="no",
-            condition_path_exists=str(paths.gcore_origin_nft_file),
-        ),
-    )
-    container.systemd.enable(GCORE_ORIGIN_APPLY_UNIT)

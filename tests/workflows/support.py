@@ -15,6 +15,7 @@ from easy_x.adapters.fs import AtomicFileStore
 from easy_x.adapters.lock import FlockLockProvider
 from easy_x.domain.constants import (
     CF_MANAGED_COMMENT,
+    GCORE_ACME_NS_RECORDS,
     INSTALL_PROGRESS_SCHEMA_VERSION,
     PORT_LOCAL_CDN_BACKEND,
     PORT_LOCAL_REALITY_CAMOUFLAGE,
@@ -22,7 +23,6 @@ from easy_x.domain.constants import (
 from easy_x.domain.errors import (
     CloudApiError,
     ExternalCommandError,
-    ValidationError,
 )
 from easy_x.domain.gcore_ip_pool import TcpProbeSample
 from easy_x.domain.models import (
@@ -413,6 +413,7 @@ class _Cloudflare:
         self.records: dict[str, DnsRecord] = {}
         self.deleted: list[str] = []
         self.failures: set[str] = set()
+        self.ns_delegations: list[tuple[str, tuple[str, ...]]] = []
         self.ssl_mode = "strict"
         self.zones: tuple[tuple[str, str], ...] = (("zone-1", "example.com"),)
 
@@ -521,6 +522,7 @@ class _Cloudflare:
         comment: str = CF_MANAGED_COMMENT,
     ) -> tuple[DnsRecord, ...]:
         self.calls.append(f"ns_delegation:{name}")
+        self.ns_delegations.append((name, tuple(nameservers)))
         records = tuple(
             DnsRecord(
                 id=f"rec-{name}-{index}",
@@ -774,11 +776,19 @@ class _Gcore:
         self.cert_status_plan: list[GcoreEdgeCertState] = []
         self.waits: list[int] = []
         self.retries: list[int] = []
+        self.dns_nameservers: tuple[str, ...] = GCORE_ACME_NS_RECORDS
+        # 模拟只有 CDN 权限的 Token：/dns/v2/platform/info 直接 403。
+        self.dns_nameservers_error: Exception | None = None
         self.clock = clock
 
     def verify_token_and_get_account_cname(self, token: SecretStr) -> str:
         self.calls.append("verify")
         return self.account_cname
+
+    def fetch_dns_nameservers(self, token: SecretStr) -> tuple[str, ...]:
+        if self.dns_nameservers_error is not None:
+            raise self.dns_nameservers_error
+        return self.dns_nameservers
 
     def ensure_origin_group(
         self, token: SecretStr, *, name: str, origin_domain: str, origin_port: int = 443
@@ -914,7 +924,13 @@ class _Gcore:
             resource_status=status,
             cert_status=wait_cert_status,
             cert_id=cert_id,
-            warning=None if self.ready else "not ready",
+            warning=None
+            if self.ready
+            else (
+                f"Gcore 边缘配置/证书在 {self.wait_attempts} 次轮询（已等待 {elapsed:.0f}s）"
+                f"后仍未完全就绪（resource={status}, cert={wait_cert_status}）；已保留本地安装，"
+                "请数分钟后执行 EASY_X_GCORE_API_TOKEN=... sudo easy_x apply-cloud 复验公网链路"
+            ),
         )
 
     def purge_resource_cache(
@@ -984,33 +1000,6 @@ class _Globalping:
         )
 
 
-class _OriginIpSet:
-    """OriginIpSetGateway double that records what would have been loaded."""
-
-    def __init__(self) -> None:
-        self.applied: list[tuple[str, str, tuple[str, ...]]] = []
-        self.removed: list[str] = []
-        self.snapshots: list[Path] = []
-        self.count: int | None = None
-        self.fail = False
-
-    def apply_origin_cidrs(
-        self, table_name: str, set_name: str, cidrs: Sequence[str], *, port: int = 443
-    ) -> None:
-        if self.fail:
-            raise ValidationError("injected nft failure")
-        self.applied.append((table_name, set_name, tuple(cidrs)))
-
-    def apply_snapshot_file(self, snapshot_path: Path) -> None:
-        self.snapshots.append(snapshot_path)
-
-    def remove_table(self, table_name: str) -> None:
-        self.removed.append(table_name)
-
-    def read_set_count(self, table_name: str, set_name: str) -> int | None:
-        return self.count
-
-
 class _Host:
     """Everything one isolated end-to-end run needs."""
 
@@ -1034,7 +1023,6 @@ class _Host:
         self.cores = _Cores(self.paths.etc_dir)
         self.gcore = _Gcore(self.clock)
         self.globalping = _Globalping()
-        self.origin_ip_set = _OriginIpSet()
         base = ServiceContainer.from_ports(
             paths=self.paths,
             templates_dir=_TEMPLATES,
@@ -1048,7 +1036,6 @@ class _Host:
             certbot=self.certbot,
             gcore=self.gcore,
             globalping=self.globalping,
-            origin_ip_set=self.origin_ip_set,
             host_root=root,
         )
         self.container: ServiceContainer = replace(

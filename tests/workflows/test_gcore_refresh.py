@@ -1,12 +1,13 @@
-"""Preferred-IP refresh, quota budgeting and origin allowlist tests for mode 4."""
+"""Preferred-IP refresh and quota budgeting tests for mode 4."""
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 from easy_x.domain.constants import GCORE_OPTIMIZER_CARRIER_ASNS
 from easy_x.domain.gcore_ip_pool import SelectedEdgeIp
 from easy_x.domain.topology import ProtocolId
-from easy_x.workflows import gcore_ips, gcore_origins
+from easy_x.workflows import gcore_ips
 from tests.workflows.support import _Host, _install
 
 _GEOFEED = "\n".join(
@@ -92,11 +93,9 @@ def test_refresh_slices_carriers_and_keeps_unfinished_cache(tmp_path: Path) -> N
     assert new_cm == old_cm
 
 
-def test_refresh_marks_carriers_pending_when_the_tail_cannot_be_sliced(tmp_path: Path) -> None:
+def test_refresh_spends_the_remaining_budget_on_a_short_tail(tmp_path: Path) -> None:
     host = _install_gcore_with_pool(tmp_path)
-    before = gcore_ips.read_gcore_cdn_cache(host.container)
-    assert before is not None
-    # 24 个候选：合并探测跑到第 20 个时额度被别处抢到只剩 23，尾部 4 个候选不够一次切片。
+    # 24 个候选：合并探测跑到第 20 个时额度被别处抢到只剩 23，尾部只剩 4 个候选。
     host.gcore.geofeed_csv = "\n".join(
         f"198.51.{100 + index}.0/24,HK,,," for index in range(24)
     )
@@ -106,16 +105,15 @@ def test_refresh_marks_carriers_pending_when_the_tail_cannot_be_sliced(tmp_path:
 
     report = gcore_ips.refresh_gcore_cdn_ips(host.container)
 
-    assert len(host.globalping.calls) == 20
-    # 一个运营商都没被完整探完：绝不能拿 0 条样本把它记成“已完成”。
-    assert report.pending_carriers == GCORE_OPTIMIZER_CARRIER_ASNS
+    # 合并段已经把 20 个候选都探到了，剩下的 4 个仍够一次切片：
+    # 已花掉的 120 credits 不能因为“尾部不足 6 个”整笔作废。
+    assert len(host.globalping.calls) == 31
+    assert report.updated_carriers == GCORE_OPTIMIZER_CARRIER_ASNS
+    assert report.pending_carriers == ()
     assert len(report.entries) == 6
-    assert report.warnings and "额度" in report.warnings[0]
     after = gcore_ips.read_gcore_cdn_cache(host.container)
     assert after is not None
-    assert after.entries == before.entries
-    assert after.pending_carriers == GCORE_OPTIMIZER_CARRIER_ASNS
-    assert after.next_retry_after_utc == "2026-05-01T12:30:00Z"
+    assert after.pending_carriers == ()
 
 
 def test_refresh_waits_out_a_short_globalping_reset_window(tmp_path: Path) -> None:
@@ -158,6 +156,7 @@ def test_refresh_keeps_the_old_cache_and_persists_the_retry_time(tmp_path: Path)
     host.globalping.fail_on_call = 3
     host.globalping.error = OSError("network unreachable")
     host.globalping.calls.clear()
+    host.clock.now = datetime(2026, 5, 1, 14, 0, tzinfo=timezone.utc)
 
     report = gcore_ips.refresh_gcore_cdn_ips(host.container)
 
@@ -165,11 +164,14 @@ def test_refresh_keeps_the_old_cache_and_persists_the_retry_time(tmp_path: Path)
     assert host.clock.sleeps == []
     assert len(host.globalping.calls) == 3
     assert report.pending_carriers == GCORE_OPTIMIZER_CARRIER_ASNS
+    assert report.updated_carriers == ()
     assert report.warnings and "network unreachable" in report.warnings[0]
     after = gcore_ips.read_gcore_cdn_cache(host.container)
     assert after is not None
     assert after.entries == before.entries
-    assert after.next_retry_after_utc == "2026-05-01T12:30:00Z"
+    # 一个运营商都没探完：updated_at 保持旧值，24h TTL 告警才能真的触发。
+    assert after.updated_at_utc == before.updated_at_utc == "2026-05-01T12:00:00Z"
+    assert after.next_retry_after_utc == "2026-05-01T14:30:00Z"
 
 
 def test_load_endpoints_warns_for_a_stale_cache_but_keeps_six_nodes(tmp_path: Path) -> None:
@@ -208,26 +210,3 @@ def test_cache_round_trips_through_write_and_read(tmp_path: Path) -> None:
 
     assert loaded == written
     assert loaded is not None and loaded.entries == (entry,)
-
-
-def test_origin_refresh_persists_the_cidrs_and_keeps_them_on_failure(tmp_path: Path) -> None:
-    host = _Host(tmp_path)
-    host.gcore.origin_ipv4_cidrs = ("203.0.113.0/24",)
-
-    assert gcore_origins.refresh_gcore_origin_cidrs(host.container) == ()
-    assert gcore_origins.read_gcore_origin_cidrs(host.container) == ("203.0.113.0/24",)
-    assert host.origin_ip_set.applied
-
-    host.origin_ip_set.fail = True
-    warnings = gcore_origins.refresh_gcore_origin_cidrs(host.container)
-
-    assert warnings and "回源 IP" in warnings[0]
-    assert gcore_origins.read_gcore_origin_cidrs(host.container) == ("203.0.113.0/24",)
-
-
-def test_apply_origin_snapshot_reloads_the_persisted_ruleset(tmp_path: Path) -> None:
-    host = _Host(tmp_path)
-
-    gcore_origins.apply_gcore_origin_snapshot(host.container)
-
-    assert host.origin_ip_set.snapshots == [host.paths.gcore_origin_nft_file]

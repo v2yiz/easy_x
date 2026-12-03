@@ -14,6 +14,7 @@ from easy_x.domain.constants import (
     TOKEN_VALUE_RE,
 )
 from easy_x.domain.errors import StateError, ValidationError
+from easy_x.domain.gcore_ip_pool import gcore_node_names
 from easy_x.domain.topology import ProtocolId, get_topology, required_state_fields
 
 TcpAcceleration = Literal["skyline", "bbr", "default"]
@@ -315,6 +316,12 @@ class State:
                 if (name := _as_optional_str(raw, key)) is not None
             ]
             cf_node_prefix = _as_optional_str(raw, "cf_node_prefix")
+            if (
+                cf_node_prefix is not None
+                and get_topology(_as_str(raw, "protocol")).cdn_provider == "gcore"
+            ):
+                # 模式 4 还会渲染 6 个 CDN<运营商><槽位> 节点：手改 state.json 也要在这里拦住重名。
+                local_names.extend(gcore_node_names(cf_node_prefix))
             raw_direct_node_name = _as_optional_str(raw, "direct_node_name")
             return cls(
                 schema_version=_as_schema_version(raw, STATE_SCHEMA_VERSION),

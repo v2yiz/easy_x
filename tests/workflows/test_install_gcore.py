@@ -1,19 +1,20 @@
 """End-to-end install tests for mode 4 (``reality-gcore``)."""
 
+import base64
 import json
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from easy_x.domain.constants import GCORE_ORIGIN_NFT_TABLE
+from easy_x.domain.constants import ORIGIN_KEY_HEADER
 from easy_x.domain.errors import (
     CloudApiError,
     ExternalCommandError,
     StateError,
     ValidationError,
 )
-from easy_x.domain.models import InstallIdentity
+from easy_x.domain.models import InstallIdentity, SecretStr
 from easy_x.domain.topology import ProtocolId
 from tests.workflows.support import (
     _ACCOUNT_CNAME,
@@ -46,15 +47,7 @@ def test_install_gcore_persists_state_tokens_and_local_units(tmp_path: Path) -> 
     assert host.paths.globalping_token_file.stat().st_mode & 0o777 == 0o600
     assert host.paths.globalping_token_file.read_text(encoding="utf-8").strip() == _GLOBALPING_TOKEN
 
-    assert host.origin_ip_set.applied
-    assert host.origin_ip_set.applied[0][0] == GCORE_ORIGIN_NFT_TABLE
-    unit = host.paths.systemd_dir / "easy_x-gcore-origin-apply.service"
-    content = unit.read_text(encoding="utf-8")
-    assert "After=ufw.service" in content
-    assert "gcore-origin-apply" in content
-    assert "Type=oneshot" in content
-    assert ("systemctl", "enable", "easy_x-gcore-origin-apply.service") in host.runner.calls
-    for timer in ("easy_x-gcore-ip-refresh.timer", "easy_x-gcore-origin-refresh.timer"):
+    for timer in ("easy_x-gcore-ip-refresh.timer",):
         assert (host.paths.systemd_dir / timer).exists()
         assert ("systemctl", "enable", "--now", timer) in host.runner.calls
     assert len(_subscription_products(host)) == 4
@@ -111,14 +104,77 @@ def test_install_gcore_requires_a_matching_subscription_and_node_domain(tmp_path
     assert not host.paths.state_file.exists()
 
 
-def test_install_gcore_origin_refresh_failure_only_warns(tmp_path: Path) -> None:
+def test_install_gcore_republishes_subscriptions_after_the_first_ip_refresh(
+    tmp_path: Path,
+) -> None:
     host = _Host(tmp_path)
-    host.origin_ip_set.fail = True
+    host.gcore.geofeed_csv = "203.0.113.0/24,JP,Tokyo,Tokyo\n"
+    host.gcore.edge_ips = ("203.0.113.1",)
+
+    _install(host, ProtocolId.REALITY_GCORE)
+
+    assert host.paths.gcore_cdn_ips_file.exists()
+    published = base64.b64decode(
+        (host.paths.subscription_dir / "base64.txt").read_bytes()
+    ).decode()
+    # 首次发布发生在优选刷新之前，安装末尾必须用刚写入的缓存再发布一次。
+    assert "@203.0.113.1:443" in published
+
+
+def test_install_gcore_reuses_an_existing_edge_certificate(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    resource = host.gcore.ensure_cdn_resource(
+        SecretStr(_GCORE_TOKEN),
+        user_cname="node.example.com",
+        origin_group_id=101,
+        origin_domain="origin.example.com",
+        origin_header_name=ORIGIN_KEY_HEADER,
+        origin_header_secret=SecretStr("origin-secret-value"),
+    )
+    host.gcore.resources[resource.resource_id] = replace(resource, ssl_data=9001)
 
     result = _install(host, ProtocolId.REALITY_GCORE)
 
-    assert host.paths.state_file.exists()
-    assert any("回源 IP" in warning for warning in result.warnings)
+    # 续装/重装不能无条件新签证书：已有 sslData 直接读状态复用。
+    assert result.state.gcore_edge_cert_id == 9001
+    assert host.gcore.issued_certs == set()
+
+
+def test_install_gcore_refuses_to_force_retry_a_cancelled_certificate(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    resource = host.gcore.ensure_cdn_resource(
+        SecretStr(_GCORE_TOKEN),
+        user_cname="node.example.com",
+        origin_group_id=101,
+        origin_domain="origin.example.com",
+        origin_header_name=ORIGIN_KEY_HEADER,
+        origin_header_secret=SecretStr("origin-secret-value"),
+    )
+    host.gcore.resources[resource.resource_id] = replace(resource, ssl_data=9001)
+    host.gcore.cert_status_plan = ["CANCELLED"]
+
+    with pytest.raises(CloudApiError) as raised:
+        _install(host, ProtocolId.REALITY_GCORE)
+
+    # CANCELLED/FORBIDDEN 不再 force-retry（Gcore 会直接 400）。
+    assert "CANCELLED" in str(raised.value)
+    assert host.gcore.retries == []
+
+
+def test_install_gcore_uses_the_account_dns_nameservers(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.gcore.dns_nameservers = ("ns1.example.net", "ns2.example.net")
+
+    _install(host, ProtocolId.REALITY_GCORE)
+
+    assert host.cloudflare.ns_delegations == [
+        (
+            "_acme-challenge.node.example.com",
+            ("ns1.example.net", "ns2.example.net"),
+        )
+    ]
 
 
 def test_install_gcore_reports_retained_cloud_inventory_on_failure(tmp_path: Path) -> None:

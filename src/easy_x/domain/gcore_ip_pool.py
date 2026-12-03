@@ -15,6 +15,7 @@ from typing import Literal
 from easy_x.domain.constants import (
     GCORE_OPTIMIZER_CARRIER_ASNS,
     GCORE_OPTIMIZER_DEFAULT_MAX_CANDIDATES,
+    GCORE_OPTIMIZER_MAX_LOSS_RATIO,
     GCORE_OPTIMIZER_PER_CARRIER_LIMIT,
     GCORE_OPTIMIZER_POPS,
     GCORE_OPTIMIZER_PROBE_COUNTRY,
@@ -36,6 +37,21 @@ _POP_BY_CITY: Mapping[tuple[str, str], str] = {
     ("JP", "tokyo"): "TYO",
     ("JP", "osaka"): "OSA",
 }
+
+
+def gcore_node_names(
+    prefix: str, *, per_carrier_limit: int = GCORE_OPTIMIZER_PER_CARRIER_LIMIT
+) -> tuple[str, ...]:
+    """Every ``CDN<运营商><槽位>`` node name mode 4 can render at most.
+
+    The rendered names come from the preferred-IP cache, so the subscription editor has to
+    know them even before a cache exists: a same-named external node would collide.
+    """
+    return tuple(
+        f"{prefix}{CARRIER_LABELS[tag]}{slot}"
+        for tag in ("CT", "CU", "CM")
+        for slot in range(1, per_carrier_limit + 1)
+    )
 
 
 @dataclass(frozen=True)
@@ -65,7 +81,7 @@ class CandidateEdgeIp:
 
 @dataclass(frozen=True)
 class ScoredEdgeIp:
-    """One probed ``(carrier, ip)`` pair; ``loss_ratio`` stays a read-only diagnostic."""
+    """One probed ``(carrier, ip)`` pair; samples above the loss ceiling never reach here."""
 
     ip: str
     pop: str
@@ -174,9 +190,9 @@ def evaluate_probe_samples(
 ) -> Mapping[int, tuple[ScoredEdgeIp, ...]]:
     """Score every reachable ``(carrier, ip)`` pair, sorted by ``(score, ip)``.
 
-    Samples from outside mainland China are dropped. Nothing is eliminated on loss or on a
-    latency ceiling: a candidate with 20% packet loss but valid RTTs keeps its slot, and
-    only a 100% unreachable IP (no RTT at all) is skipped because it cannot be ranked.
+    Samples from outside mainland China are dropped. A candidate whose average packet loss is
+    above :data:`GCORE_OPTIMIZER_MAX_LOSS_RATIO` is eliminated before ranking: a low RTT on the
+    surviving packets says nothing about TCP throughput once retransmits dominate.
     """
     rtts: dict[tuple[int, str], list[float]] = {}
     losses: dict[tuple[int, str], list[float]] = {}
@@ -194,6 +210,9 @@ def evaluate_probe_samples(
         p50_ms = compute_percentile(ordered, 0.5)
         p90_ms = compute_percentile(ordered, 0.9)
         observed_losses = losses[(carrier_asn, ip)]
+        loss_ratio = sum(observed_losses) / len(observed_losses)
+        if loss_ratio > GCORE_OPTIMIZER_MAX_LOSS_RATIO:
+            continue
         scored.setdefault(carrier_asn, []).append(
             ScoredEdgeIp(
                 ip=ip,
@@ -201,7 +220,7 @@ def evaluate_probe_samples(
                 carrier_asn=carrier_asn,
                 p50_ms=p50_ms,
                 p90_ms=p90_ms,
-                loss_ratio=sum(observed_losses) / len(observed_losses),
+                loss_ratio=loss_ratio,
                 score_ms=0.6 * p50_ms + 0.4 * p90_ms,
             )
         )
@@ -217,17 +236,14 @@ def select_optimized_ips(
     carrier_order: Sequence[int] = GCORE_OPTIMIZER_CARRIER_ASNS,
     per_carrier_limit: int = GCORE_OPTIMIZER_PER_CARRIER_LIMIT,
 ) -> tuple[SelectedEdgeIp, ...]:
-    """Pure top-N: rank each carrier, skip IPs an earlier carrier took, refill from the tail."""
-    used_ips: set[str] = set()
+    """Pure top-N per carrier; each carrier keeps its own best IPs even if they overlap."""
     selected: list[SelectedEdgeIp] = []
     for carrier_asn in carrier_order:
         ranked = sorted(
             scored_by_carrier.get(carrier_asn, ()),
             key=lambda entry: (entry.score_ms, entry.ip),
         )
-        available = [entry for entry in ranked if entry.ip not in used_ips]
-        for slot, entry in enumerate(available[:per_carrier_limit], start=1):
-            used_ips.add(entry.ip)
+        for slot, entry in enumerate(ranked[:per_carrier_limit], start=1):
             selected.append(
                 SelectedEdgeIp(
                     ip=entry.ip,

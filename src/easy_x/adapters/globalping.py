@@ -140,14 +140,14 @@ class GlobalpingAdapter:
         for item in results:
             probe = item.get("probe") if isinstance(item, Mapping) else None
             outcome = item.get("result") if isinstance(item, Mapping) else None
-            location = probe.get("location") if isinstance(probe, Mapping) else None
-            if not isinstance(location, Mapping) or not isinstance(outcome, Mapping):
+            if not isinstance(probe, Mapping) or not isinstance(outcome, Mapping):
                 continue
-            asn = location.get("asn")
+            # Globalping v1 的 probe 本身就是扁平对象，不嵌套 location。
+            asn = probe.get("asn")
             # 只采纳大陆指定运营商探针：境外 PoP 与其它 ASN 的回包一律忽略。
             if isinstance(asn, bool) or not isinstance(asn, int) or asn not in carriers:
                 continue
-            if location.get("country") != country:
+            if probe.get("country") != country:
                 continue
             timings = outcome.get("timings")
             rtts: tuple[float, ...] = ()
@@ -163,7 +163,17 @@ class GlobalpingAdapter:
                 )
             stats = outcome.get("stats")
             loss = stats.get("loss") if isinstance(stats, Mapping) else None
-            city = location.get("city")
+            if isinstance(loss, (int, float)) and not isinstance(loss, bool):
+                loss_ratio = float(loss)
+            else:
+                # 探针一个包都没回（timings=[]）时 Globalping 常常不给 stats.loss：
+                # 当成 0% 会让它看起来完美，把整条运营商的平均丢包拉回淘汰线以下。
+                loss_ratio = (
+                    max(0.0, (request.packets - len(rtts)) / request.packets * 100.0)
+                    if request.packets > 0
+                    else 100.0
+                )
+            city = probe.get("city")
             samples.append(
                 TcpProbeSample(
                     target_ip=target,
@@ -171,9 +181,7 @@ class GlobalpingAdapter:
                     probe_city=city if isinstance(city, str) else "",
                     probe_country=country,
                     rtts_ms=rtts,
-                    loss_ratio=float(loss)
-                    if isinstance(loss, (int, float)) and not isinstance(loss, bool)
-                    else 0.0,
+                    loss_ratio=loss_ratio,
                 )
             )
         # 额度按“探针执行次数”计，只有提交那一次响应头代表本次消耗。

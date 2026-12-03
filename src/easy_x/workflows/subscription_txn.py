@@ -93,6 +93,22 @@ def publish_subscription_transaction(
     return SubscriptionPublishResult(written_files=tuple(sorted(bundle.files)))
 
 
+def republish_gcore_subscription(
+    container: ServiceContainer,
+    state: State,
+    *,
+    has_entries: bool,
+    verify: bool = True,
+    reload_caddyfile: bool = True,
+) -> tuple[str, ...]:
+    """Re-render subscription products after the Gcore preferred-IP cache changed."""
+    if not state.deploy_subscription or not has_entries:
+        return ()
+    return publish_subscription_transaction(
+        container, state, verify=verify, reload_caddyfile=reload_caddyfile
+    ).written_files
+
+
 def _restore(container: ServiceContainer, path: Path, snapshot: bytes | None) -> None:
     if snapshot is None:
         container.fs.remove(path)

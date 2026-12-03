@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from easy_x.domain.errors import VerificationError
+from easy_x.domain.constants import GCORE_ACME_NS_RECORDS
+from easy_x.domain.errors import CloudApiError, ValidationError, VerificationError
 from easy_x.domain.models import SecretStr
 from easy_x.domain.topology import ProtocolId
 from easy_x.workflows import lifecycle
@@ -64,6 +65,23 @@ def test_edit_subscription_keeps_the_preferred_nodes(tmp_path: Path) -> None:
             assert f"edge{carrier}{slot}" in mihomo
 
 
+def test_edit_subscription_rejects_an_external_node_named_like_a_preferred_node(
+    tmp_path: Path,
+) -> None:
+    host = _install_with_pool(tmp_path)
+    document = _external_node_document()
+    nodes = document["nodes"]
+    assert isinstance(nodes, list)
+    nodes[0]["name"] = "edge电信1"
+
+    with pytest.raises(ValidationError) as raised:
+        lifecycle.edit_subscription(host.container, document)
+
+    # 模式 4 动态渲染的 CDN<运营商><槽位> 节点名也必须参与重名校验，
+    # 否则 Mihomo 会直接报重复 proxy。
+    assert "edge电信1" in str(raised.value)
+
+
 def test_show_falls_back_to_one_node_without_cache(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_GCORE)
@@ -95,6 +113,25 @@ def test_apply_cloud_gcore_converges_the_cname_and_verifies_public(tmp_path: Pat
         if url.startswith("https://node.example.com/subscribe")
     ]
     assert public_probes and all(headers is None for headers in public_probes)
+
+
+def test_apply_cloud_falls_back_to_the_default_ns_when_the_dns_read_is_forbidden(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_GCORE)
+    host.cloudflare.ns_delegations.clear()
+    # 只有 CDN 权限的 Token 读 /dns/v2/platform/info 会直接 403。
+    host.gcore.dns_nameservers_error = CloudApiError(
+        "gcore GET /dns/v2/platform/info returned http 403"
+    )
+
+    lifecycle.apply_cloud(host.container, gcore_api_token=SecretStr(_GCORE_TOKEN))
+
+    # install 早就有这个兜底：apply-cloud 不能因为一次 NS 读取失败就整体中止。
+    assert host.cloudflare.ns_delegations == [
+        ("_acme-challenge.node.example.com", GCORE_ACME_NS_RECORDS)
+    ]
 
 
 def test_apply_cloud_waits_for_a_pending_edge_certificate(tmp_path: Path) -> None:
@@ -129,6 +166,23 @@ def test_apply_cloud_remediates_a_failed_edge_certificate(tmp_path: Path) -> Non
     assert host.gcore.retries == [9001]
     assert host.gcore.waits == [9001]
     assert state.gcore_edge_cert_id == 9001
+
+
+def test_apply_cloud_refuses_to_force_retry_a_cancelled_certificate(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_GCORE)
+    host.gcore.cert_status_plan = ["CANCELLED"]
+    host.gcore.calls.clear()
+    host.gcore.waits.clear()
+
+    with pytest.raises(CloudApiError) as raised:
+        lifecycle.apply_cloud(host.container, gcore_api_token=SecretStr(_GCORE_TOKEN))
+
+    # CANCELLED/FORBIDDEN 不再 force-retry（Gcore 会直接 400）。
+    assert "CANCELLED" in str(raised.value)
+    assert host.gcore.retries == []
 
 
 def test_apply_cloud_fails_when_the_edge_never_becomes_ready(tmp_path: Path) -> None:

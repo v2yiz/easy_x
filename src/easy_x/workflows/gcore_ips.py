@@ -62,6 +62,8 @@ class GcoreIpRefreshReport:
     entries: tuple[SelectedEdgeIp, ...]
     pending_carriers: tuple[int, ...]
     warnings: tuple[str, ...]
+    # 本轮真正探完的运营商：空表示没有任何新样本，调用方不得把它当成“刷新成功”。
+    updated_carriers: tuple[int, ...] = ()
 
 
 def read_gcore_cdn_cache(container: ServiceContainer) -> GcoreCdnCache | None:
@@ -130,10 +132,19 @@ def write_gcore_cdn_cache(
     pending_carriers: tuple[int, ...],
     *,
     next_retry_after_utc: str | None = None,
+    updated_at_utc: str | None = None,
 ) -> GcoreCdnCache:
-    """Atomically persist a preferred-IP snapshot and return the cache it represents."""
+    """Atomically persist a preferred-IP snapshot and return the cache it represents.
+
+    ``updated_at_utc`` 默认取当前时间；本轮一个运营商都没探完时调用方会传旧值，
+    让 TTL 照常过期告警，而不是把一次失败的刷新伪装成“刚刚更新”。
+    """
     cache = GcoreCdnCache(
-        updated_at_utc=container.clock.now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        updated_at_utc=(
+            updated_at_utc
+            if updated_at_utc is not None
+            else container.clock.now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
+        ),
         ttl_seconds=GCORE_IP_CACHE_TTL_SECONDS,
         pending_carriers=tuple(pending_carriers),
         next_retry_after_utc=next_retry_after_utc,
@@ -220,10 +231,12 @@ def refresh_gcore_cdn_ips(
     """Probe China-mainland carriers within the hourly credit budget and persist the top-N.
 
     The budget is read from ``GlobalpingQuota`` after every measurement: a full round is
-    probed while credits are plentiful, then single-carrier slices run only for carriers
-    that still have ``GCORE_OPTIMIZER_MIN_SLICED_CANDIDATES`` worth of budget. Carriers
-    that cannot be probed keep their old cache entries and are written to
-    ``pending_carriers``; no partial carrier result is ever persisted.
+    probed while credits are plentiful, then single-carrier slices run for the rest of the
+    candidates as long as the merged prefix plus that tail still cover
+    ``GCORE_OPTIMIZER_MIN_SLICED_CANDIDATES`` entries. Carriers that cannot be probed keep
+    their old cache entries and are written to ``pending_carriers``; no partial carrier
+    result is ever persisted, and a round where nothing completes keeps the previous
+    ``updated_at_utc`` so the 24h TTL warning still fires.
     """
     notify = (lambda _message: None) if on_step is None else on_step
     store = StateStore(container.fs, container.paths)
@@ -311,7 +324,9 @@ def refresh_gcore_cdn_ips(
             if remaining is None
             else min(len(candidates) - index, remaining // _SLICED_CREDITS_PER_IP)
         )
-        if slice_budget < GCORE_OPTIMIZER_MIN_SLICED_CANDIDATES:
+        # 门槛看累计覆盖而不是尾部长度：合并段已探完的前 index 个同样计入该运营商的样本，
+        # 尾部不足 6 个时继续补完，而不是把这一轮已花掉的额度整笔作废。
+        if slice_budget <= 0 or index + slice_budget < GCORE_OPTIMIZER_MIN_SLICED_CANDIDATES:
             break
         probed = 0
         for candidate in candidates[index : index + slice_budget]:
@@ -385,6 +400,15 @@ def refresh_gcore_cdn_ips(
             ),
         )
     write_gcore_cdn_cache(
-        container, selected, pending, next_retry_after_utc=retry_after
+        container,
+        selected,
+        pending,
+        next_retry_after_utc=retry_after,
+        updated_at_utc=None if completed or previous is None else previous.updated_at_utc,
     )
-    return GcoreIpRefreshReport(tuple(selected), pending, warnings)
+    return GcoreIpRefreshReport(
+        tuple(selected),
+        pending,
+        warnings,
+        tuple(asn for asn in GCORE_OPTIMIZER_CARRIER_ASNS if asn in completed),
+    )

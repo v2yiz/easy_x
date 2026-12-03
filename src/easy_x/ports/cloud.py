@@ -237,7 +237,7 @@ class GcoreEdgeCertStatus:
 
 @dataclass(frozen=True)
 class GcoreOriginIpList:
-    """Official Gcore CDN egress CIDR/IP snapshot for origin allowlisting."""
+    """Official Gcore CDN egress CIDR/IP snapshot for the preferred-IP candidate pool."""
 
     ipv4_cidrs: tuple[str, ...]
     ipv6_cidrs: tuple[str, ...]
@@ -262,6 +262,10 @@ class GcoreGateway(Protocol):
 
     def verify_token_and_get_account_cname(self, token: SecretStr) -> str:
         """Validate an APIKey token via ``GET /cdn/clients/me`` and return the account ``cname``."""
+        ...
+
+    def fetch_dns_nameservers(self, token: SecretStr) -> tuple[str, ...]:
+        """Read the account's Gcore DNS nameservers from ``/dns/v2/platform/info``."""
         ...
 
     def ensure_origin_group(

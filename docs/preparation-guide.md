@@ -192,7 +192,7 @@
 ### 4.1 Gcore API Token
 
 1. 登录 [Gcore 控制台](https://accounts.gcore.com/) → **Profile** → **API tokens** → **Create token**，类型选 **Permanent API token**（安装期一次性需要，**不是**临时 token）。
-2. 权限只勾选 **CDN**（读取资源、Origin Group、边缘证书并写入配置）；本工具不调用 Gcore 的云主机、存储等其它服务。
+2. 权限勾选 **CDN + DNS**（CDN 用于读取资源、Origin Group、边缘证书并写入配置；DNS 只用于 `GET /dns/v2/platform/info` 读取账号 nameserver）；本工具不调用 Gcore 的云主机、存储等其它服务。若只给 CDN，`apply-cloud` / `install` 读取 nameserver 会 403 并回退到默认的 `ns1.gcorelabs.net` / `ns2.gcdn.services`，账号用的不是这两条时边缘证书会签不下来。
 3. 复制生成的 Token 并妥善保存——控制台只在创建时显示一次。
 4. **开启 Managed DNS**：进入 **CDN** → 目标 CDN 资源 → **SSL/TLS**，确认账号已启用 Managed DNS（Free 计划即可）。`easy_x` 会把 `_acme-challenge.<订阅域名>` 以 NS 记录委派给 `ns1.gcorelabs.net` / `ns2.gcdn.services`，由 Gcore 走 DNS-01 自动签发并续签边缘证书；未开启时安装会在云端阶段直接报「Gcore 账号未开启 Managed DNS」并停止。
 5. **AUP 提示**：Gcore CDN 的服务条款对代理类流量有限制，模式 4 因此定位为「直连 Reality 为主、Gcore CDN 为备用」，请自行确认合规性。

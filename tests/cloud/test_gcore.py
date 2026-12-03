@@ -93,14 +93,28 @@ def _origin_group_document(
     return {"id": group_id, "name": name, "sources": [{"source": source}]}
 
 
-def _cert_status_document(status: str | None, *, detail: str = "") -> dict[str, object]:
+def _cert_status_document(
+    status: str | None,
+    *,
+    detail: str = "",
+    finished: str | None = None,
+    next_attempt_time: str | None = None,
+) -> dict[str, object]:
     if status is None:
-        return {"id": 1, "statuses": [], "latest_status": None, "active": True}
+        return {
+            "id": 1,
+            "statuses": [],
+            "latest_status": None,
+            "active": True,
+            "finished": None,
+        }
     return {
         "id": 1,
         "statuses": [{"id": 1, "status": status}],
         "latest_status": {"id": 1, "status": status, "error": detail, "details": ""},
         "active": status != "DONE",
+        "finished": finished,
+        "next_attempt_time": next_attempt_time,
     }
 
 
@@ -123,6 +137,61 @@ def test_gcore_verify_token_reads_the_account_cname() -> None:
     method, _, headers, _ = http.calls[0]
     assert method == "GET"
     assert headers["Authorization"] == f"APIKey {_TOKEN.reveal()}"
+
+
+def test_gcore_fetch_dns_nameservers_reads_the_account_info() -> None:
+    http = _FakeHttpClient(
+        {
+            ("GET", _url("/dns/v2/platform/info")): _json_response(
+                {
+                    "Info": {
+                        "name_server_1": "ns1.example.net",
+                        "name_server_2": "ns2.example.net.",
+                        "contact": "ops@example.net",
+                    }
+                }
+            )
+        }
+    )
+    assert _adapter(http, _FakeClock()).fetch_dns_nameservers(_TOKEN) == (
+        "ns1.example.net",
+        "ns2.example.net",
+    )
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"settings": {"name_server_1": "ns1.example.net", "name_server_2": "ns2.example.net"}},
+        {"name_server_1": "ns1.example.net", "name_server_2": "ns2.example.net"},
+    ],
+)
+def test_gcore_fetch_dns_nameservers_accepts_alternate_shapes(document: object) -> None:
+    http = _FakeHttpClient(
+        {("GET", _url("/dns/v2/platform/info")): _json_response(document)}
+    )
+    assert _adapter(http, _FakeClock()).fetch_dns_nameservers(_TOKEN) == (
+        "ns1.example.net",
+        "ns2.example.net",
+    )
+
+
+def test_gcore_fetch_dns_nameservers_returns_empty_for_a_malformed_document() -> None:
+    http = _FakeHttpClient(
+        {("GET", _url("/dns/v2/platform/info")): _json_response({"Info": {}})}
+    )
+    assert _adapter(http, _FakeClock()).fetch_dns_nameservers(_TOKEN) == ()
+
+
+def test_gcore_fetch_dns_nameservers_requires_both_servers() -> None:
+    http = _FakeHttpClient(
+        {
+            ("GET", _url("/dns/v2/platform/info")): _json_response(
+                {"Info": {"name_server_1": "ns1.example.net"}}
+            )
+        }
+    )
+    assert _adapter(http, _FakeClock()).fetch_dns_nameservers(_TOKEN) == ()
 
 
 def test_gcore_ensure_cdn_resource_create_payload_disables_cache_and_injects_origin_key() -> None:
@@ -159,6 +228,8 @@ def test_gcore_ensure_cdn_resource_create_payload_disables_cache_and_injects_ori
     assert options["hostHeader"] == {"enabled": True, "value": _ORIGIN_DOMAIN}
     assert options["websockets"] == {"enabled": True, "value": True}
     assert options["edge_cache_settings"] == {"enabled": True, "value": "0s"}
+    # CDN 默认 30s 无回源数据就 504；WS 长连接必须调满 120s。
+    assert options["proxy_read_timeout"] == {"enabled": True, "value": "120s"}
     assert options["browser_cache_settings"] == {"enabled": True, "value": "0s"}
     assert options["ignoreQueryString"] == {"enabled": False, "value": False}
     assert options["allowedHttpMethods"] == {"enabled": True, "value": ["GET", "HEAD"]}
@@ -173,7 +244,9 @@ def test_gcore_ensure_cdn_resource_converges_the_resource_that_already_carries_t
             ("GET", _url("/cdn/resources?limit=100&offset=0")): _json_response(
                 [_resource_document()]
             ),
-            ("PUT", _url(f"/cdn/resources/{_RESOURCE_ID}")): _json_response(_resource_document()),
+            ("PATCH", _url(f"/cdn/resources/{_RESOURCE_ID}")): _json_response(
+                _resource_document()
+            ),
         }
     )
     adapter = _adapter(http, _FakeClock())
@@ -185,7 +258,7 @@ def test_gcore_ensure_cdn_resource_converges_the_resource_that_already_carries_t
         origin_header_name=ORIGIN_KEY_HEADER,
         origin_header_secret=_ORIGIN_SECRET,
     )
-    assert [method for method, _, _, _ in http.calls] == ["GET", "GET", "PUT"]
+    assert [method for method, _, _, _ in http.calls] == ["GET", "GET", "PATCH"]
 
 
 def test_gcore_post_is_never_retried_on_a_server_error() -> None:
@@ -344,8 +417,6 @@ def test_gcore_wait_edge_ready_force_retries_a_failed_certificate() -> None:
             _empty_response(),
             _json_response(_resource_document()),
             _json_response(_cert_status_document("DONE")),
-            _json_response(_resource_document()),
-            _json_response(_cert_status_document("DONE")),
         ]
     )
     clock = _FakeClock()
@@ -357,11 +428,45 @@ def test_gcore_wait_edge_ready_force_retries_a_failed_certificate() -> None:
     assert result.attempts == 2
     assert result.cert_id == _CERT_ID
     assert result.warning is None
+    # 传播期只做纯 force-retry（不经过可能重签的 retry_edge_le_certificate）。
     assert http.calls[2] == ("POST", _url(f"/cdn/sslData/{_CERT_ID}/force-retry"))
+    assert ("POST", _url("/cdn/sslData")) not in http.calls
+
+
+def test_gcore_wait_edge_ready_ignores_a_rate_limited_acceleration() -> None:
+    http = _ScriptedHttpClient(
+        [
+            _json_response(_resource_document()),
+            _json_response(
+                _cert_status_document(
+                    "FAILED",
+                    detail="acme challenge not propagated",
+                    next_attempt_time="2026-05-01T00:15:00Z",
+                )
+            ),
+            # 传播期加速遇到 429：三次退避后放弃，但绝不能转去重签证书。
+            HttpResponse(429, {}, b""),
+            HttpResponse(429, {}, b""),
+            HttpResponse(429, {}, b""),
+            _json_response(_resource_document()),
+            _json_response(_cert_status_document("DONE")),
+        ]
+    )
+    result = _adapter(http, _FakeClock()).wait_edge_ready(
+        _TOKEN, _RESOURCE_ID, user_cname=_USER_CNAME, cert_id=_CERT_ID
+    )
+    assert result.ready is True
+    assert result.attempts == 2
+    assert ("POST", _url("/cdn/sslData")) not in http.calls
+    assert all(method != "DELETE" for method, _ in http.calls)
 
 
 def test_gcore_wait_edge_ready_reissues_once_before_giving_up() -> None:
-    failed = _json_response(_cert_status_document("FAILED", detail="rate limited"))
+    failed = _json_response(
+        _cert_status_document(
+            "FAILED", detail="rate limited", finished="2026-05-01T00:10:00Z"
+        )
+    )
     http = _ScriptedHttpClient(
         [
             # 轮询 1：证书 FAILED，唯一的一次补救额度花在 force-retry 上。
@@ -403,7 +508,11 @@ def test_gcore_wait_edge_ready_raises_when_the_last_poll_is_failed() -> None:
                 _resource_document()
             ),
             ("GET", _url(f"/cdn/sslData/{_CERT_ID}/status")): _json_response(
-                _cert_status_document("FAILED", detail="dns-01 not propagated")
+                _cert_status_document(
+                    "FAILED",
+                    detail="dns-01 not propagated",
+                    finished="2026-05-01T00:10:00Z",
+                )
             ),
             ("POST", _url(f"/cdn/sslData/{_CERT_ID}/force-retry")): _empty_response(200),
         }
@@ -417,6 +526,44 @@ def test_gcore_wait_edge_ready_raises_when_the_last_poll_is_failed() -> None:
     assert "status=FAILED" in str(excinfo.value)
     assert "cert_id=42" in str(excinfo.value)
     assert "dns-01 not propagated" in str(excinfo.value)
+
+
+def test_gcore_wait_edge_ready_keeps_polling_while_gcore_schedules_retries() -> None:
+    http = _ScriptedHttpClient(
+        [
+            # 首次传播期：ACME 失败一次，Gcore 已安排 15 分钟后的自动重试。
+            _json_response(_resource_document()),
+            _json_response(
+                _cert_status_document(
+                    "FAILED",
+                    detail="acme challenge not propagated",
+                    next_attempt_time="2026-05-01T00:15:00Z",
+                )
+            ),
+            _empty_response(),
+            # 轮询 2：新尝试尚未完成，绝不能当成终态报错。
+            _json_response(_resource_document()),
+            _json_response(
+                _cert_status_document(
+                    "FAILED",
+                    detail="acme challenge not propagated",
+                    next_attempt_time="2026-05-01T00:30:00Z",
+                )
+            ),
+            _json_response(_resource_document()),
+            _json_response(
+                _cert_status_document("DONE", finished="2026-05-01T00:16:00Z")
+            ),
+        ]
+    )
+    adapter = _adapter(http, _FakeClock())
+    result = adapter.wait_edge_ready(
+        _TOKEN, _RESOURCE_ID, user_cname=_USER_CNAME, cert_id=_CERT_ID
+    )
+    assert result.ready is True
+    assert result.attempts == 3
+    assert result.cert_status == "ACTIVE"
+    assert result.warning is None
 
 
 def test_gcore_issue_certificate_discards_the_certificate_when_attaching_fails() -> None:
@@ -519,11 +666,43 @@ def test_gcore_list_cdn_resources_follows_the_next_cursor() -> None:
     assert resources[-1].resource_id == 101
 
 
+def test_gcore_list_cdn_resources_pages_through_a_bare_array_body() -> None:
+    first_page = [_resource_document(id=index) for index in range(1, 101)]
+    http = _FakeHttpClient(
+        {
+            ("GET", _url("/cdn/clients/me")): _json_response({"cname": _ACCOUNT_CNAME}),
+            ("GET", _url("/cdn/resources?limit=100&offset=0")): _json_response(first_page),
+            ("GET", _url("/cdn/resources?limit=100&offset=100")): _json_response(
+                [_resource_document(id=101)]
+            ),
+        }
+    )
+    adapter = _adapter(http, _FakeClock())
+    resources = adapter.list_cdn_resources(_TOKEN)
+    # 不带 results/next 的数组响应也得翻页，否则第 101 条起会被静默截掉。
+    assert len(resources) == 101
+    assert resources[-1].resource_id == 101
+
+
+def test_gcore_list_cdn_resources_stops_when_the_endpoint_ignores_the_offset() -> None:
+    page = [_resource_document(id=index) for index in range(1, 101)]
+    http = _FakeHttpClient(
+        {
+            ("GET", _url("/cdn/clients/me")): _json_response({"cname": _ACCOUNT_CNAME}),
+            ("GET", _url("/cdn/resources?limit=100&offset=0")): _json_response(page),
+            ("GET", _url("/cdn/resources?limit=100&offset=100")): _json_response(page),
+        }
+    )
+
+    # 端点不认 offset 时重复页必须马上收手，不能一直拉到死循环。
+    assert len(_adapter(http, _FakeClock()).list_cdn_resources(_TOKEN)) == 100
+
+
 def test_gcore_ensure_origin_group_reuses_the_group_with_the_same_name() -> None:
     http = _FakeHttpClient(
         {
             ("GET", _url("/cdn/origin_groups?limit=100&offset=0")): _json_response(
-                [_origin_group_document(source="direct.example.com:8443")]
+                [_origin_group_document(source=_ORIGIN_DOMAIN)]
             )
         }
     )
@@ -533,8 +712,34 @@ def test_gcore_ensure_origin_group_reuses_the_group_with_the_same_name() -> None
     )
     assert group.group_id == 17
     assert group.origin_domain == _ORIGIN_DOMAIN
-    assert group.origin_port == 8443
+    assert group.origin_port == 443
     assert [method for method, _, _, _ in http.calls] == ["GET"]
+
+
+def test_gcore_ensure_origin_group_converges_a_drifted_source() -> None:
+    http = _FakeHttpClient(
+        {
+            ("GET", _url("/cdn/origin_groups?limit=100&offset=0")): _json_response(
+                [_origin_group_document(source="old.example.com:8443")]
+            ),
+            ("PUT", _url("/cdn/origin_groups/17")): _json_response(
+                _origin_group_document(source=_ORIGIN_DOMAIN)
+            ),
+        }
+    )
+    adapter = _adapter(http, _FakeClock())
+    group = adapter.ensure_origin_group(
+        _TOKEN, name="easy_x-origin", origin_domain=_ORIGIN_DOMAIN
+    )
+    # 同名但回源漂移的组必须拉回本次安装的源站，否则 Gcore 会带着新的 Host 头回错源。
+    assert group.origin_domain == _ORIGIN_DOMAIN
+    assert group.origin_port == 443
+    assert http.methods() == ["GET", "PUT"]
+    assert json.loads(http.calls[-1][3] or b"{}") == {
+        "name": "easy_x-origin",
+        "use_next": False,
+        "sources": [{"source": _ORIGIN_DOMAIN}],
+    }
 
 
 def test_gcore_ensure_origin_group_creates_a_custom_port_origin() -> None:
@@ -633,6 +838,30 @@ def test_gcore_rejects_an_invalid_token_before_any_request() -> None:
         adapter.verify_token_and_get_account_cname(SecretStr("short"))
     assert "short" not in str(excinfo.value)
     assert http.calls == []
+
+
+def test_gcore_resource_document_with_disabled_static_headers_reports_no_origin_header() -> None:
+    http = _FakeHttpClient(
+        {
+            ("GET", _url("/cdn/clients/me")): _json_response({"cname": _ACCOUNT_CNAME}),
+            ("GET", _url("/cdn/resources?limit=100&offset=0")): _json_response(
+                [
+                    _resource_document(
+                        options={
+                            "staticRequestHeaders": {
+                                "enabled": False,
+                                "value": {ORIGIN_KEY_HEADER: _ORIGIN_SECRET.reveal()},
+                            }
+                        }
+                    )
+                ]
+            ),
+        }
+    )
+    adapter = _adapter(http, _FakeClock())
+    resources = adapter.list_cdn_resources(_TOKEN)
+    # enabled=false 的 headers 不会真的发给源站，不能算“已收敛”。
+    assert resources[0].origin_header_present is False
 
 
 def test_gcore_resource_document_without_options_reports_no_origin_header() -> None:

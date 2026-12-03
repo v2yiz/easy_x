@@ -96,11 +96,9 @@ sudo easy_x show
 | `easy_x status` | 查看服务状态、本月 CDN 流量与脱敏配置 |
 | `easy_x show` | 查看订阅链接与节点 URI |
 | `easy_x apply` | 仅在本地重建代理与订阅配置 |
-| `easy_x apply-cloud` | 同步收敛 DNS、CloudFront 与 Transform Rule |
+| `easy_x apply-cloud` | 同步收敛 DNS、CloudFront 与 Transform Rule（模式 4 同步回源/订阅 DNS、Gcore Origin Group / CDN Resource 与边缘证书） |
 | `easy_x renew-cert` | 续期 TLS 证书并重载 Caddy |
-| `easy_x gcore-refresh-ips` | （仅模式 4）用 Globalping 探测并刷新 Gcore 优选边缘 IP，随后重发订阅（附 p50/p90/loss 只读诊断） |
-| `easy_x gcore-refresh-origins` | （仅模式 4）刷新 Gcore 回源 IP 清单并原子加载 nftables 白名单 |
-| `easy_x gcore-origin-apply` | （仅模式 4）从快照恢复 Gcore 回源白名单（开机单元调用） |
+| `easy_x gcore-refresh-ips` | （仅模式 4）用 Globalping 探测并刷新 Gcore 优选边缘 IP，随后重发订阅（丢包 >20% 直接淘汰，附 p50/p90/loss 诊断） |
 | `easy_x upgrade` | 更新 easy_x 自身代码，之后按需 `apply` |
 | `easy_x update-core` | 重新校验更新 Xray / Caddy 核心并重启 |
 | `easy_x uninstall` | 清理关联云端资源并回滚本机配置与防火墙 |
@@ -111,6 +109,6 @@ sudo easy_x show
 
 - **防失联**：模式 1 为纯 Reality 单链路；模式 2/3/4 的直连（VLESS Reality）与 CDN 回源共用 `443` 端口，日常可按网络状况切换。
 - **源站隔离与防爆破**：模式 2/3/4 仅校验通过的 CDN 回源请求进入代理，其余流量静默回落伪装站；所有模式都集成 UFW 与 Fail2ban。
-- **流量与网段保护**：模式 2 内置 985 GiB CloudFront 流量熔断；模式 4 用 nftables 集合维护 Gcore 回源白名单（不进 UFW）；服务端拦截回环与保留网段以防 SSRF。
+- **流量与网段保护**：模式 2 内置 985 GiB CloudFront 流量熔断；模式 4 与模式 2/3 一样仅靠 Caddy 的 `X-Easy-X-Origin-Key` 守卫回源（无网络层白名单）；服务端拦截回环与保留网段以防 SSRF。
 - **主动探测分析**：记录直连 `443` 异常探测日志，可通过 `sudo easy_x hellogfw` 排查。
 - **SSH 端口可迁移**：`sudo easy_x init` 交互迁移端口（默认 22222），迁移前挡掉占用/常见端口，迁移后轮询确认真实监听、失败自动回滚；迁移结束时可将旧端口的 UFW 放行规则就地替换为 deny 并重启。

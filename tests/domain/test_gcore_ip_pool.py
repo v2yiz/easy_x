@@ -186,7 +186,7 @@ def test_compute_percentile_rejects_an_empty_sample() -> None:
         compute_percentile([], 0.5)
 
 
-def test_evaluate_keeps_a_lossy_candidate_and_drops_overseas_or_unreachable_ones() -> None:
+def test_evaluate_drops_candidates_above_the_loss_ceiling() -> None:
     samples = [
         _sample(_host(_BLOCK_A), 4134, (40.0, 50.0, 60.0), 0.0),
         _sample(_host(_BLOCK_A), 4134, (60.0,), 20.0),
@@ -198,17 +198,21 @@ def test_evaluate_keeps_a_lossy_candidate_and_drops_overseas_or_unreachable_ones
         samples,
         pop_by_ip={_host(_BLOCK_A): "TYO", _host(_BLOCK_C, 5): "ICN"},
     )
-    assert set(scored) == {4134, 9808}
+    # 40% 丢包的 CM 候选即使 RTT 再低也必须剔除；10% 均值的 CT 样本保留。
+    assert set(scored) == {4134}
     ct = scored[4134][0]
     assert (ct.ip, ct.pop, ct.carrier_asn) == (_host(_BLOCK_A), "TYO", 4134)
     assert ct.p50_ms == 55.0
     assert ct.p90_ms == 60.0
     assert ct.score_ms == pytest.approx(0.6 * 55.0 + 0.4 * 60.0)
-    # 20% 丢包仍留在可排序列表里，丢包率只作只读诊断值。
     assert ct.loss_ratio == 10.0
-    cm = scored[9808][0]
-    assert (cm.ip, cm.loss_ratio) == (_host(_BLOCK_C, 5), 40.0)
-    assert cm.score_ms == pytest.approx(90.0)
+
+
+def test_evaluate_keeps_a_candidate_at_exactly_the_loss_ceiling() -> None:
+    scored = evaluate_probe_samples(
+        [_sample(_host(_BLOCK_A), 4134, (50.0,), 20.0)], pop_by_ip={}
+    )
+    assert scored[4134][0].loss_ratio == 20.0
 
 
 def test_evaluate_ranks_each_carrier_by_score_then_ip() -> None:
@@ -226,7 +230,7 @@ def test_evaluate_ranks_each_carrier_by_score_then_ip() -> None:
     assert scored[4134][0].pop == ""
 
 
-def test_select_optimized_ips_refills_from_the_tail_when_an_earlier_carrier_took_the_ip() -> None:
+def test_select_optimized_ips_lets_carriers_share_the_same_best_ip() -> None:
     scored = {
         4134: [
             _scored(_host(_BLOCK_A), 10.0, 4134),
@@ -243,15 +247,16 @@ def test_select_optimized_ips_refills_from_the_tail_when_an_earlier_carrier_took
         ],
     }
     selected = select_optimized_ips(scored)
+    # 每个运营商独立取自己的前 2；联通的最优 IP 与电信相同也照常保留。
     assert [(entry.carrier_tag, entry.slot, entry.ip) for entry in selected] == [
         ("CT", 1, _host(_BLOCK_A)),
         ("CT", 2, _host(_BLOCK_A, 2)),
-        ("CU", 1, _host(_BLOCK_B)),
-        ("CU", 2, _host(_BLOCK_B, 2)),
+        ("CU", 1, _host(_BLOCK_A)),
+        ("CU", 2, _host(_BLOCK_B)),
         ("CM", 1, _host(_BLOCK_C)),
         ("CM", 2, _host(_BLOCK_C, 2)),
     ]
-    assert len({entry.ip for entry in selected}) == 6
+    assert len({entry.ip for entry in selected}) == 5
 
 
 def test_select_optimized_ips_returns_fewer_than_six_without_failing() -> None:

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from easy_x.cli.app import main
-from easy_x.domain.constants import CF_MANAGED_COMMENT, GCORE_ORIGIN_NFT_TABLE
+from easy_x.domain.constants import CF_MANAGED_COMMENT
 from easy_x.domain.models import SecretStr, State
 from easy_x.ports.cloud import DnsRecord, GcoreCdnResource, GcoreOriginGroup
 from tests.cli.support import (
@@ -100,11 +100,9 @@ def test_install_mode4_collects_tokens_skips_cdn_prefix_and_prints_cname(
     state = host.state_store.load_state()
     assert state.cf_node_domain == "node.example.com"
     assert state.cf_origin_domain == "direct.example.com"
-    # 完整走完云端 + 本地阶段：Gcore 资源已建、回源集合已加载、开机单元已装。
+    # 完整走完云端 + 本地阶段：Gcore 资源已建、优选 timer 已装。
     assert "cdn_resource:node.example.com" in host.gcore.calls
     assert (state.gcore_cdn_resource_id, state.gcore_edge_cert_id) == (4242, 9001)
-    assert host.origin_ip_set.applied
-    assert "easy_x-gcore-origin-apply.service" in host.systemd.units
 
 
 def test_install_mode4_reads_both_tokens_from_the_environment(tmp_path: Path) -> None:
@@ -468,7 +466,7 @@ def test_gcore_refresh_ips_prints_read_only_diagnostics_and_republishes(
     )
 
 
-def test_gcore_refresh_ips_text_output_labels_the_diagnostics_as_read_only(
+def test_gcore_refresh_ips_text_output_reports_the_loss_ceiling(
     tmp_path: Path,
 ) -> None:
     host = _Host(tmp_path / "root")
@@ -481,9 +479,54 @@ def test_gcore_refresh_ips_text_output_labels_the_diagnostics_as_read_only(
     code, out, err = _run_gcore_command(host, ["gcore-refresh-ips"])
 
     assert code == 0, err or out
-    assert "只读诊断指标" in out and "未参与筛选" in out
+    assert "平均丢包 >20% 已在排序前剔除" in out and "20% 保留" in out
     assert "p50=" in out and "p90=" in out and "loss=" in out
     assert "电信1" in out and "移动2" in out
+
+
+def test_gcore_refresh_ips_fails_when_no_carrier_was_updated(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode4_state())
+    _seed_camouflage(host)
+    host.state_store.save_globalping_token(SecretStr(_GLOBALPING_TOKEN))
+    host.gcore.geofeed_csv = _GEOFEED
+    host.gcore.origin_ipv4_cidrs = _CDN_NETS
+    # 合并探测一轮就把额度花到不够覆盖任何运营商。
+    host.globalping.remaining = 10
+
+    code, out, err = _run_gcore_command(host, ["gcore-refresh-ips", "--json"])
+
+    # 一个运营商都没探完：必须非零退出，否则 24h TTL 告警永远不会触发。
+    assert code == 6
+    assert "未完整完成" in json.loads(out)["error"]
+    assert not host.paths.caddy_config.exists()
+
+
+def test_gcore_refresh_ips_never_republishes_with_a_state_deleted_mid_probe(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode4_state())
+    _seed_camouflage(host)
+    host.state_store.save_globalping_token(SecretStr(_GLOBALPING_TOKEN))
+    host.gcore.geofeed_csv = _GEOFEED
+    host.gcore.origin_ipv4_cidrs = _CDN_NETS
+
+    def _uninstall_during_the_probe() -> None:
+        host.globalping.on_call = None
+        host.paths.state_file.unlink()
+
+    host.globalping.on_call = _uninstall_during_the_probe
+
+    code, out, err = _run_gcore_command(host, ["gcore-refresh-ips", "--json"])
+
+    # 探测期间 state.json 被删（uninstall）：不握锁的探测不能把刚删的订阅与 Caddyfile 写回去。
+    assert code == 4
+    assert "uninstall" in json.loads(out)["error"]
+    assert host.globalping.calls
+    assert not host.paths.caddy_config.exists()
+    # 本轮解析出的缓存也不留孤儿文件。
+    assert not host.paths.gcore_cdn_ips_file.exists()
 
 
 def test_gcore_refresh_ips_without_a_globalping_token_fails_loudly(tmp_path: Path) -> None:
@@ -497,53 +540,7 @@ def test_gcore_refresh_ips_without_a_globalping_token_fails_loudly(tmp_path: Pat
     assert host.globalping.calls == []
 
 
-def test_gcore_refresh_origins_loads_the_nftables_set(tmp_path: Path) -> None:
-    host = _Host(tmp_path / "root")
-    host.state_store.save_state(_mode4_state())
-
-    code, out, err = _run_gcore_command(host, ["gcore-refresh-origins", "--json"])
-
-    assert code == 0, err or out
-    assert json.loads(out)["ipv4_cidrs"] == ["203.0.113.0/24"]
-    assert host.origin_ip_set.applied == [
-        (GCORE_ORIGIN_NFT_TABLE, "gcore_origin_v4", ("203.0.113.0/24",))
-    ]
-    assert host.paths.gcore_origin_ips_file.exists()
-
-
-def test_gcore_refresh_origins_failure_keeps_the_old_set_and_exits_nonzero(
-    tmp_path: Path,
-) -> None:
-    host = _Host(tmp_path / "root")
-    host.state_store.save_state(_mode4_state())
-    host.origin_ip_set.fail = True
-
-    code, out, err = _run_gcore_command(host, ["gcore-refresh-origins", "--json"])
-
-    assert code == 6
-    assert "已保留现有" in json.loads(out)["error"]
-    assert not host.paths.gcore_origin_ips_file.exists()
-
-
-def test_gcore_origin_apply_restores_the_snapshot(tmp_path: Path) -> None:
-    host = _Host(tmp_path / "root")
-    host.state_store.save_state(_mode4_state())
-
-    code, out, err = _run_gcore_command(host, ["gcore-origin-apply", "--json"])
-
-    assert code == 0, err or out
-    assert json.loads(out) == {"restored": True}
-    assert host.origin_ip_set.snapshots == [host.paths.gcore_origin_nft_file]
-
-
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["gcore-refresh-ips", "--json"],
-        ["gcore-refresh-origins", "--json"],
-        ["gcore-origin-apply", "--json"],
-    ],
-)
+@pytest.mark.parametrize("argv", [["gcore-refresh-ips", "--json"]])
 @pytest.mark.parametrize("state", [_mode1_state(), _mode2_state()])
 def test_gcore_commands_refuse_other_modes(
     tmp_path: Path, argv: list[str], state: State
@@ -556,4 +553,3 @@ def test_gcore_commands_refuse_other_modes(
     assert code == 4
     assert "只适用于 reality-gcore 模式" in json.loads(out)["error"]
     assert host.globalping.calls == []
-    assert host.origin_ip_set.applied == []

@@ -12,12 +12,14 @@ from easy_x.domain.constants import (
     ORIGIN_KEY_HEADER,
 )
 from easy_x.domain.errors import (
+    CloudApiError,
     ConfigError,
     StateError,
     UserInputError,
     ValidationError,
     VerificationError,
 )
+from easy_x.domain.gcore_ip_pool import gcore_node_names
 from easy_x.domain.models import SecretStr, State
 from easy_x.domain.topology import ProtocolId, get_topology
 from easy_x.domain.validators import (
@@ -337,11 +339,18 @@ def apply_cloud(
                 proxied=False,
                 confirm_takeover=confirm_takeover,
             )
+            nameservers: tuple[str, ...] = ()
+            try:
+                nameservers = container.gcore.fetch_dns_nameservers(gcore_api_token)
+            except CloudApiError:
+                # 只有 CDN 权限的 Token 在这里 403；与 install 一致退回默认 NS，
+                # 不让一次 NS 读取失败把整个 apply-cloud 拦在鉴权错误上。
+                nameservers = ()
             container.cloudflare.ensure_ns_delegation(
                 token,
                 zone_id,
                 name=f"_acme-challenge.{subscription_domain}",
-                nameservers=GCORE_ACME_NS_RECORDS,
+                nameservers=nameservers or GCORE_ACME_NS_RECORDS,
             )
             origin_group = container.gcore.ensure_origin_group(
                 gcore_api_token,
@@ -367,15 +376,21 @@ def apply_cloud(
             cert_id = edge_cert.cert_id
             if cert_id is None:
                 raise StateError(f"{state.protocol.value} 缺少有效的边缘证书 ID")
-            if edge_cert.status in {"FAILED", "CANCELLED"}:
+            if edge_cert.status == "CANCELLED":
+                raise CloudApiError(
+                    "Gcore 边缘证书处于 CANCELLED/FORBIDDEN 终态，已停止 force-retry；"
+                    "请先在 Gcore 控制台核对 Managed DNS 与 _acme-challenge NS 委派，"
+                    "清理残留后再跑 apply-cloud"
+                )
+            if edge_cert.status == "FAILED":
                 # 上次签发已失败：先补救一次，否则后面的公网验收只能撞在一张废证书上。
-                retried = container.gcore.retry_edge_le_certificate(
+                edge_cert = container.gcore.retry_edge_le_certificate(
                     gcore_api_token,
                     resource.resource_id,
                     cert_id=cert_id,
                     user_cname=subscription_domain,
                 )
-                cert_id = retried.cert_id
+                cert_id = edge_cert.cert_id
                 if cert_id is None:
                     raise StateError(f"{state.protocol.value} 补救签发未返回有效证书 ID")
             state = replace(
@@ -489,6 +504,10 @@ def edit_subscription(
         local_names = tuple(
             name for name in (state.cf_node_prefix, state.direct_node_name) if name is not None
         )
+        spec = get_topology(state.protocol)
+        if spec.cdn_provider == "gcore" and state.cf_node_prefix is not None:
+            # 模式 4 另外渲染 6 个 CDN<运营商><槽位> 节点：同名外部节点会让 Mihomo 直接报重名。
+            local_names = (*local_names, *gcore_node_names(state.cf_node_prefix))
         config = validate_subscription_config(raw, local_node_names=local_names)
         updated = replace(
             state,
@@ -499,11 +518,7 @@ def edit_subscription(
                 else validate_sub_download_name(sub_download_name)
             ),
         )
-        usage = (
-            read_traffic_usage(container)
-            if get_topology(state.protocol).traffic_guard
-            else None
-        )
+        usage = read_traffic_usage(container) if spec.traffic_guard else None
         if usage is not None and not usage.enforced:
             _, result = apply_cdn_traffic_state(
                 container, updated, usage, blocked=usage.blocked, verify=True
