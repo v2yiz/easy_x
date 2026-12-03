@@ -489,6 +489,100 @@ def test_install_seeds_the_userinfo_header_with_a_month_end_expiry(tmp_path: Pat
     )
 
 
+def test_gcore_traffic_guard_blocks_the_cdn_inbound_and_rolls_over(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_GCORE)
+    state = host.state_store.load_state()
+    # Gcore 的免费额度是 1 TB 十进制（≈931 GiB），所以默认上限比 CloudFront 的 985 GiB 低。
+    assert state.cdn_traffic_protection_gb == 911
+    assert (host.paths.systemd_dir / "easy_x-cdn-traffic-guard.timer").exists()
+    assert host.container.userinfo_file().read_text(encoding="utf-8") == (
+        f"upload=0; download=0; total={911 * _GIB}; expire=1780272000"
+    )
+
+    state = replace(state, cdn_traffic_protection_gb=1)
+    host.state_store.save_state(state)
+    limit = 1 * _GIB
+    host.runner.downlink_bytes = limit
+    baseline = traffic_guard.sync_cdn_traffic(host.container, state)
+    assert (baseline.usage.used_bytes, baseline.usage.blocked) == (0, False)
+    assert PORT_LOCAL_CDN_BACKEND in host.runner.listen_ports
+
+    host.runner.downlink_bytes = limit * 2
+    blocked = traffic_guard.sync_cdn_traffic(host.container, state)
+    assert blocked.transition == "blocked"
+    assert blocked.usage.blocked is True and blocked.usage.enforced is True
+    assert blocked.limit_bytes == limit
+    # 本地下行 1 GiB，Gcore 官方口径（回源 + 回端）计 2 GiB。
+    assert blocked.usage.used_bytes == 2 * limit
+    assert _xray_tags(host) == ["vless-reality-in"]
+    assert PORT_LOCAL_CDN_BACKEND not in host.runner.listen_ports
+    assert _caddy_is_blocked(host)
+    caddy = host.paths.caddy_config.read_text(encoding="utf-8")
+    assert f"reverse_proxy 127.0.0.1:{PORT_LOCAL_CDN_BACKEND}" not in caddy
+    userinfo = host.container.userinfo_file().read_text(encoding="utf-8")
+    # 阻断态仍下发订阅头：download 不再为 0，上限与到期日不变。
+    assert userinfo.startswith("upload=0; download=")
+    assert "download=0;" not in userinfo
+    assert userinfo.endswith(f"total={limit}; expire=1780272000")
+
+    host.clock.now = datetime(2026, 6, 1, 0, 30, tzinfo=timezone.utc)
+    host.runner.downlink_bytes = limit * 2 + 700
+    rolled = traffic_guard.sync_cdn_traffic(host.container, state)
+    assert rolled.transition == "unblocked_new_period"
+    assert rolled.usage.blocked is False and rolled.usage.enforced is True
+    assert rolled.usage.used_bytes == 0
+    assert _xray_tags(host) == ["vless-reality-in", "vless-cdn-in"]
+    assert PORT_LOCAL_CDN_BACKEND in host.runner.listen_ports
+    assert not _caddy_is_blocked(host)
+    assert host.container.userinfo_file().read_text(encoding="utf-8") == (
+        f"upload=0; download=0; total={limit}; expire=1782864000"
+    )
+
+
+def test_gcore_meters_both_cdn_legs_like_the_provider(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_GCORE)
+    state = replace(host.state_store.load_state(), cdn_traffic_protection_gb=1000)
+    host.state_store.save_state(state)
+    host.runner.downlink_bytes = _GIB
+    traffic_guard.sync_cdn_traffic(host.container, state)
+
+    host.runner.downlink_bytes = 3 * _GIB
+    outcome = traffic_guard.sync_cdn_traffic(host.container, state)
+
+    # 本机回环下行 2 GiB，Gcore 官方把回源与回端两段都算进套餐额度，所以计 4 GiB；
+    # CloudFront 的免费额度只算回端（模式 2 的 legs=1）。
+    assert outcome.usage.used_bytes == 4 * _GIB
+    assert outcome.usage.blocked is False
+    assert outcome.limit_bytes == 1000 * _GIB
+
+
+def test_apply_local_converges_the_guard_units_and_userinfo(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_GCORE)
+    # 0.12.x 的模式 4 没有这两个单元与 userinfo 文件：apply 必须补齐，否则熔断静默不生效。
+    for unit in ("easy_x-cdn-traffic-guard.service", "easy_x-cdn-traffic-guard.timer"):
+        (host.paths.systemd_dir / unit).unlink()
+    host.container.userinfo_file().unlink()
+    host.runner.calls.clear()
+
+    lifecycle.apply_local(host.container)
+
+    for unit in ("easy_x-cdn-traffic-guard.service", "easy_x-cdn-traffic-guard.timer"):
+        assert (host.paths.systemd_dir / unit).exists()
+    assert (
+        "systemctl",
+        "enable",
+        "--now",
+        "easy_x-cdn-traffic-guard.timer",
+    ) in host.runner.calls
+    assert host.container.userinfo_file().read_text(encoding="utf-8") == (
+        f"upload=0; download=0; total={911 * _GIB}; expire=1780272000"
+    )
+    assert "Subscription-Userinfo" in host.paths.caddy_config.read_text(encoding="utf-8")
+
+
 def test_without_a_subscription_no_userinfo_file_is_maintained(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     host.http.override = {"token=invalid": 404}

@@ -1118,6 +1118,7 @@ def _mode4_state() -> State:
         gcore_cdn_resource_id=4242,
         gcore_cdn_cname=_GCORE_ACCOUNT_CNAME,
         gcore_edge_cert_id=9001,
+        cdn_traffic_protection_gb=911,
     )
 
 

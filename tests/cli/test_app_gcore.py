@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from easy_x.cli.app import main
-from easy_x.domain.constants import CF_MANAGED_COMMENT
+from easy_x.domain.constants import CF_MANAGED_COMMENT, PORT_LOCAL_CDN_BACKEND
 from easy_x.domain.models import SecretStr, State
 from easy_x.ports.cloud import DnsRecord, GcoreCdnResource, GcoreOriginGroup
 from tests.cli.support import (
@@ -464,6 +464,41 @@ def test_gcore_refresh_ips_prints_read_only_diagnostics_and_republishes(
     assert "CDN-AUTO" in host.paths.subscription_dir.joinpath("mihomo.yaml").read_text(
         encoding="utf-8"
     )
+
+
+@pytest.mark.parametrize("enforced", [True, False])
+def test_gcore_refresh_ips_keeps_the_traffic_block(tmp_path: Path, enforced: bool) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode4_state())
+    _seed_camouflage(host)
+    host.state_store.save_globalping_token(SecretStr(_GLOBALPING_TOKEN))
+    host.gcore.geofeed_csv = _GEOFEED
+    host.gcore.origin_ipv4_cidrs = _CDN_NETS
+    host.paths.traffic_state_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.traffic_state_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "period": "2026-05",
+                "used_bytes": 999999999999,
+                "last_uplink": 0,
+                "last_downlink": 0,
+                "blocked": True,
+                "enforced": enforced,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code, out, err = _run_gcore_command(host, ["gcore-refresh-ips", "--json"])
+
+    # 熔断期间的两小时优选刷新不能把 Caddy 改回放行，也不能把检查点写成已解封。
+    assert code == 0, err or out
+    caddy = host.paths.caddy_config.read_text(encoding="utf-8")
+    assert "respond 503" in caddy
+    assert f"reverse_proxy 127.0.0.1:{PORT_LOCAL_CDN_BACKEND}" not in caddy
+    usage = json.loads(host.paths.traffic_state_file.read_text(encoding="utf-8"))
+    assert usage["blocked"] is True and usage["enforced"] is True
 
 
 def test_gcore_refresh_ips_text_output_reports_the_loss_ceiling(

@@ -65,6 +65,7 @@ def _gcore_payload() -> dict[str, object]:
         "gcore_cdn_resource_id": 4242,
         "gcore_cdn_cname": _ACCOUNT_CNAME,
         "gcore_edge_cert_id": 9001,
+        "cdn_traffic_protection_gb": 911,
     }
 
 
@@ -79,7 +80,7 @@ def test_gcore_topology_matches_the_capability_matrix() -> None:
     assert spec.edge_guard == "origin_secret"
     assert spec.cf_rule_kind == "none"
     assert spec.cert_topology == "single_le"
-    assert spec.traffic_guard is False
+    assert spec.traffic_guard is True
     assert spec.probe_log is True
 
 
@@ -98,12 +99,12 @@ def test_gcore_required_state_fields_follow_its_capabilities() -> None:
         "cf_node_prefix",
         "direct_domain",
         "direct_node_name",
+        "cdn_traffic_protection_gb",
     } <= required
     assert {
         "aws_cloudfront_distribution_id",
         "aws_cloudfront_domain",
         "aws_acm_certificate_arn",
-        "cdn_traffic_protection_gb",
         "cloudflare_transform_ruleset_id",
         "cloudflare_transform_rule_id",
     }.isdisjoint(required)

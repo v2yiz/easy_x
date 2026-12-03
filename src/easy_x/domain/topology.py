@@ -44,6 +44,8 @@ class TopologySpec:
     cf_rule_kind: CfRuleKind
     cert_topology: CertTopology
     traffic_guard: bool
+    # 供应商计费覆盖的链路数：本机只数回环下行一段，Gcore 把回源与回端两段都计入。
+    cdn_traffic_legs: int
     probe_log: bool
 
 
@@ -59,6 +61,7 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
         cf_rule_kind="none",
         cert_topology="split_le",
         traffic_guard=False,
+        cdn_traffic_legs=1,
         probe_log=True,
     ),
     ProtocolId.REALITY_CLOUDFRONT: TopologySpec(
@@ -72,6 +75,7 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
         cf_rule_kind="none",
         cert_topology="single_le",
         traffic_guard=True,
+        cdn_traffic_legs=1,
         probe_log=True,
     ),
     ProtocolId.REALITY_CLOUDFLARE: TopologySpec(
@@ -85,6 +89,7 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
         cf_rule_kind="transform_rule_header",
         cert_topology="split_le",
         traffic_guard=False,
+        cdn_traffic_legs=1,
         probe_log=True,
     ),
     ProtocolId.REALITY_GCORE: TopologySpec(
@@ -97,7 +102,8 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
         edge_guard="origin_secret",
         cf_rule_kind="none",
         cert_topology="single_le",
-        traffic_guard=False,
+        traffic_guard=True,
+        cdn_traffic_legs=2,
         probe_log=True,
     ),
 }
@@ -140,9 +146,11 @@ _CLOUDFRONT_FIELDS: frozenset[str] = frozenset(
         "aws_cloudfront_distribution_id",
         "aws_cloudfront_domain",
         "aws_acm_certificate_arn",
-        "cdn_traffic_protection_gb",
     }
 )
+
+# 模式 2 与模式 4 都按月份计量 CDN 流量，各自保存本机的熔断上限（GiB）。
+_TRAFFIC_GUARD_FIELDS: frozenset[str] = frozenset({"cdn_traffic_protection_gb"})
 
 _GCORE_FIELDS: frozenset[str] = frozenset(
     {
@@ -189,6 +197,8 @@ def required_state_fields(
         fields |= _CLOUDFRONT_FIELDS
     if spec.cdn_provider == "gcore":
         fields |= _GCORE_FIELDS
+    if spec.traffic_guard:
+        fields |= _TRAFFIC_GUARD_FIELDS
     if spec.edge_guard == "origin_secret":
         fields.add("origin_header_secret")
     if spec.cf_rule_kind == "transform_rule_header":

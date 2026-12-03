@@ -98,14 +98,18 @@ def republish_gcore_subscription(
     state: State,
     *,
     has_entries: bool,
+    blocked: bool = False,
     verify: bool = True,
     reload_caddyfile: bool = True,
 ) -> tuple[str, ...]:
-    """Re-render subscription products after the Gcore preferred-IP cache changed."""
+    """Re-render subscription products after the Gcore preferred-IP cache changed.
+
+    ``blocked`` 必须由调用方按流量检查点传入：熔断期间重发订阅不能把 Caddy 改回放行。
+    """
     if not state.deploy_subscription or not has_entries:
         return ()
     return publish_subscription_transaction(
-        container, state, verify=verify, reload_caddyfile=reload_caddyfile
+        container, state, blocked=blocked, verify=verify, reload_caddyfile=reload_caddyfile
     ).written_files
 
 

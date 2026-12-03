@@ -47,10 +47,9 @@ from easy_x.renderers import (
 CADDY_UNIT = "easy_x-caddy.service"
 XRAY_UNIT = "easy_x-xray.service"
 CORE_UNITS: tuple[str, ...] = (CADDY_UNIT, XRAY_UNIT)
-TRAFFIC_GUARD_UNITS: tuple[str, ...] = (
-    "easy_x-cdn-traffic-guard.timer",
-    "easy_x-cdn-traffic-guard.service",
-)
+TRAFFIC_GUARD_SERVICE = "easy_x-cdn-traffic-guard.service"
+TRAFFIC_GUARD_TIMER = "easy_x-cdn-traffic-guard.timer"
+TRAFFIC_GUARD_UNITS: tuple[str, ...] = (TRAFFIC_GUARD_TIMER, TRAFFIC_GUARD_SERVICE)
 REBOOT_UNITS: tuple[str, ...] = ("easy_x-reboot.timer", "easy_x-reboot.service")
 CERT_RENEW_UNITS: tuple[str, ...] = (
     "easy_x-certbot-renew.timer",

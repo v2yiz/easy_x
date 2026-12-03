@@ -20,7 +20,7 @@
 | **源站边缘守卫** | 无（订阅仅 Token 鉴权） | `X-Easy-X-Origin-Key`（CloudFront 源站头） | `X-Easy-X-Origin-Key`（Cloudflare 请求头 Transform Rule） | `X-Easy-X-Origin-Key`（Gcore `staticRequestHeaders`） |
 | **回源 IP 管控** | 无 | 无 | 无 | 无（仅 Caddy `X-Easy-X-Origin-Key`） |
 | **证书拓扑** | 双 lineage (`split_le`：直连 + 订阅；不部署订阅时只剩直连) | 单 lineage (`single_le`) | 双 lineage (`split_le`：直连 + 橙云节点) | 单 lineage (`single_le`) + Gcore 边缘 Let's Encrypt 证书 |
-| **985 GiB 流量熔断** | 不适用 | 启用 | 不适用 | 不适用 |
+| **本机流量熔断** | 不适用 | 启用（985 GiB） | 不适用 | 启用（911 GiB） |
 | **客户端优选节点** | 无 | 无 | `cdnEdgeAddress` 优选域名 | Globalping 大陆三网优选 `CDN-AUTO`（最多 6 节点） |
 | **443 主动探测日志** | 启用 | 启用 | 启用 | 启用 |
 
@@ -132,11 +132,11 @@
 
 ---
 
-## 4. CDN 流量计量与双层阻断（模式 2）
+## 4. CDN 流量计量与双层阻断（模式 2/4）
 
-1. **计量来源**：`adapters/mangle.py` 读取 iptables `mangle` 链上针对 `127.0.0.1:10086` 的字节计数器，仅累计下行出站字节。
-2. **状态文件**：`/var/lib/easy_x/cdn-traffic.json` 记录 `schema_version`、`period`（UTC `YYYY-MM`）、`used_bytes`、`last_uplink`、`last_downlink`、`blocked`、`enforced`。同时还写 `/etc/easy_x/caddy/subscription-userinfo`（0600，无结尾换行，内容未变则不重写）：`upload=0; download=<按 10^9→2^30 映射后的已用>; total=<GiB 上限>; expire=<下月 1 日 00:00 UTC 时间戳>`——`expire` 由 `period` 推出（`workflows/traffic_guard.py::period_end_epoch`），不需要任何安装问答或配置项；首次安装时 `install.py` 也会先写入同一格式的种子值。
-3. **双层阻断**：达到 `cdn_traffic_protection_gb`（默认 `985` GiB）时，同步重写并重载 Xray 配置（移除 CDN 入站）且发布 `503` 阻断态订阅。首次或后续读取计数器失败均立即 fail-closed 阻断（瞬时故障可用 `easy_x apply --unblock` 恢复）；首次采样即失败时以当前 UTC 月份 `used_bytes=0` 建立基准后照样阻断，不留计数盲区。
+1. **计量来源**：`adapters/mangle.py` 读取 iptables `mangle` 链上针对 `127.0.0.1:10086` 的字节计数器，仅累计下行出站字节。模式 2（`cdn_traffic_legs=1`）按这一段计入；模式 4 按 `2` 计入——Gcore 的套餐流量包含 origin→CDN 与 CDN→user 两段，而回环下行就是这两段共用的负载，因此 `used_bytes` 与 Gcore 控制台的计费口径一致（客户端按 911 GiB 显示 100% 时，Gcore 控制台也刚好 911 GiB）。
+2. **状态文件**：`/var/lib/easy_x/cdn-traffic.json` 记录 `schema_version`、`period`（UTC `YYYY-MM`）、`used_bytes`、`last_uplink`、`last_downlink`、`blocked`、`enforced`。同时还写 `/etc/easy_x/caddy/subscription-userinfo`（0600，无结尾换行，内容未变则不重写）：`upload=0; download=<按 10^9→2^30 映射后的已用>; total=<GiB 上限>; expire=<下月 1 日 00:00 UTC 时间戳>`——`expire` 由 `period` 推出（`workflows/traffic_guard.py::period_end_epoch`），不需要任何安装问答或配置项；首次安装时 `install.py` 会先写入同一格式的种子值，`apply` 在文件缺失时（如从旧版本升级）也会补写。
+3. **双层阻断**：达到 `cdn_traffic_protection_gb`（模式 2 默认 `985` GiB；模式 4 默认 `911` GiB，因为 Gcore 免费额度 1 TB = 10¹² 字节 ≈ 931.3 GiB（911 GiB 约占 97.8%））时，同步重写并重载 Xray 配置（移除 CDN 入站）且重渲染 Caddyfile 把 CDN 回源路径改成 `503`（直连、订阅接口与伪装站不受影响）。首次或后续读取计数器失败均立即 fail-closed 阻断（瞬时故障可用 `easy_x apply --unblock` 恢复）；首次采样即失败时以当前 UTC 月份 `used_bytes=0` 建立基准后照样阻断，不留计数盲区。
 4. **检查点先行**：`apply --blocked` / `--unblock` 都先写 `cdn-traffic.json`（`blocked=<目标>, enforced=false`）再改写运行态；`enforced` 是**目标完成标志**——订阅头、Xray、Caddy/订阅全部成功后才置 `enforced=true`（**两个方向都是如此**，成功解封同样落为 `false,true`）。`cdn-traffic-sync` 依据上一检查点的 `enforced=false` 决定是否重放，实际目标恒取本期已计算出的 `blocked`，因此同月 `true,false` 重放阻断、跨月 `true,false` 随新期解封、跨月/同月 `false,false` 重放解封；首次采样、无需切换的普通采样都在成功保存前规范化为 `enforced=true`，收敛完成后的下一次同步不再重载 Xray/Caddy。任意一步崩溃由下一次 `cdn-traffic-sync`、无参 `apply` 或 `edit-sub` 收敛。`status --json` 的 `traffic_usage.enforced` 与 `cdn-traffic-sync --json` 的 `enforced` 使用同一语义：`false` 表示待收敛，与 `blocked` 组合可看出方向。
 5. **模式 1 与模式 3 无流量保护**：`reality` 与 `reality-cloudflare` 没有流量检查点概念，也不读取游离的 `cdn-traffic.json`（`status` 同样不读，`traffic_usage` 恒为 `null`）；`apply --blocked` 与 `apply --unblock` 均以 `ConfigError` 拒绝（CLI 退出码 4，不创建检查点、不调用云端、不改写 Xray）。
 6. **跨月重置**：采样按 UTC 月份切分，月份变化时新建检查点会把 `blocked` 重置为 `false`（阻断是月度配额语义，不跨月保留）；手工 `--blocked` 也会被该重置解除。

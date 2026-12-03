@@ -229,6 +229,7 @@ def test_required_state_fields_follow_topology_capabilities() -> None:
         "cf_node_domain",
         "cf_node_prefix",
         "origin_header_secret",
+        "cdn_traffic_protection_gb",
         "gcore_origin_group_id",
         "gcore_cdn_resource_id",
         "gcore_cdn_cname",
@@ -238,7 +239,6 @@ def test_required_state_fields_follow_topology_capabilities() -> None:
         "aws_cloudfront_distribution_id",
         "aws_cloudfront_domain",
         "aws_acm_certificate_arn",
-        "cdn_traffic_protection_gb",
         "cloudflare_transform_ruleset_id",
         "cloudflare_transform_rule_id",
     }.isdisjoint(reality_gcore)

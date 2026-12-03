@@ -10,6 +10,7 @@ from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
     CERTBOT_LINEAGE_DIRECT,
     DEFAULT_CDN_TRAFFIC_PROTECTION_GB,
+    DEFAULT_GCORE_TRAFFIC_PROTECTION_GB,
     GCORE_ACME_NS_RECORDS,
     ORIGIN_KEY_HEADER,
     PORT_PUBLIC_HTTPS,
@@ -68,16 +69,13 @@ from easy_x.workflows.subscription_txn import (
     publish_subscription_transaction,
     republish_gcore_subscription,
 )
-from easy_x.workflows.traffic_guard import period_end_epoch
+from easy_x.workflows.traffic_guard import ensure_sampling_units, seed_userinfo
 from easy_x.workflows.verification import verify_local_deployment, verify_public_deployment
 
-TRAFFIC_GUARD_SERVICE = "easy_x-cdn-traffic-guard.service"
-TRAFFIC_GUARD_TIMER = "easy_x-cdn-traffic-guard.timer"
 REBOOT_SERVICE = "easy_x-reboot.service"
 REBOOT_TIMER = "easy_x-reboot.timer"
 CERT_RENEW_SERVICE = "easy_x-certbot-renew.service"
 CERT_RENEW_TIMER = "easy_x-certbot-renew.timer"
-_TRAFFIC_POLL_SECONDS = "15s"
 
 
 @dataclass(frozen=True)
@@ -822,6 +820,7 @@ def run_install(
                             cloud.gcore_cdn_cname, field_name="gcore_cdn_cname"
                         ),
                         "gcore_edge_cert_id": cloud.gcore_edge_cert_id,
+                        "cdn_traffic_protection_gb": DEFAULT_GCORE_TRAFFIC_PROTECTION_GB,
                     }
                 )
             if spec.edge_guard == "origin_secret":
@@ -890,19 +889,8 @@ def run_install(
             )
             container.systemd.enable_and_start(container.proxy_unit(state))
             notify("已完成：代理服务启动")
-            if spec.traffic_guard and state.deploy_subscription and not container.fs.exists(
-                container.userinfo_file()
-            ):
-                limit_bytes = DEFAULT_CDN_TRAFFIC_PROTECTION_GB * (1024**3)
-                period = container.clock.now_utc().strftime("%Y-%m")
-                container.fs.write_atomic(
-                    container.userinfo_file(),
-                    (
-                        f"upload=0; download=0; total={limit_bytes}; "
-                        f"expire={period_end_epoch(period)}"
-                    ).encode(),
-                    mode=0o600,
-                )
+            if spec.traffic_guard:
+                seed_userinfo(container, state)
             subscription = publish_subscription_transaction(
                 container, state, verify=False, reload_caddyfile=False
             )
@@ -935,28 +923,7 @@ def run_install(
             ]
             timer_names = [CERT_RENEW_TIMER]
             if spec.traffic_guard:
-                maintenance += [
-                    (
-                        TRAFFIC_GUARD_SERVICE,
-                        container.systemd.render_service_unit(
-                            description="easy_x CDN traffic guard",
-                            exec_start=f"{paths.command_path} cdn-traffic-sync",
-                            unit_type="oneshot",
-                            restart="no",
-                        ),
-                    ),
-                    (
-                        TRAFFIC_GUARD_TIMER,
-                        container.systemd.render_timer_unit(
-                            description="easy_x CDN traffic guard timer",
-                            unit=TRAFFIC_GUARD_SERVICE,
-                            on_unit_active_sec=_TRAFFIC_POLL_SECONDS,
-                            on_boot_sec=_TRAFFIC_POLL_SECONDS,
-                            accuracy_sec="1s",
-                        ),
-                    ),
-                ]
-                timer_names.append(TRAFFIC_GUARD_TIMER)
+                ensure_sampling_units(container)
             if request.scheduled_reboot_enabled:
                 if request.scheduled_reboot_hour is None:
                     raise ValidationError("启用定时重启时必须给出 0..23 的小时")

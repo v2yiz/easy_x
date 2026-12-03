@@ -4,12 +4,12 @@
 
 ## 凭据需求一览
 
-| 部署模式 | Cloudflare API Token 权限要求 | AWS 访问密钥（IAM） |
-| :--- | :--- | :---: |
+| 部署模式 | Cloudflare API Token 权限要求 | 其它凭据 |
+| :--- | :--- | :--- |
 | **模式 1 纯 Reality** | Zone Read + DNS Edit | 不需要 |
-| **模式 2 Reality + CloudFront** | Zone Read + DNS Edit | **需要** |
+| **模式 2 Reality + CloudFront** | Zone Read + DNS Edit | AWS IAM 访问密钥 |
 | **模式 3 Reality + CloudFlare** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | 不需要 |
-| **模式 4 Reality + Gcore** | Zone Read + DNS Edit（另需 Gcore API Token、Globalping Token） | 不需要 |
+| **模式 4 Reality + Gcore** | Zone Read + DNS Edit | Gcore Permanent API Token + Globalping API Token |
 
 > [!NOTE]
 > **订阅访问密码（Owner Token）无需提前准备**：`easy_x install` 会提示输入；直接回车自动生成单个 Token。需要多用户时粘贴 `{"user1": "token1", "user2": "token2"}`（单行或多行均可；用户名 1-64 位字母/数字/`._-`，Token 8-128 位字母/数字/`._~-`）。该提示明文回显（便于粘贴与核对）；安装后增删改 Token 用 `easy_x edit-sub`（见[运维手册 §5](operations-guide.md)）。
@@ -187,22 +187,27 @@
 
 ## 4. Gcore 与 Globalping 凭据准备（仅模式 4）
 
-模式 4（`reality-gcore`）在 Cloudflare 之外还要两个凭据：**Gcore Permanent API Token**（CDN 编排与边缘证书）与 **Globalping API Token**（中国大陆三网优选探测）。两者都在安装问答里隐藏输入，也支持先用环境变量给出。
-
-### 4.1 Gcore API Token
-
-1. 登录 [Gcore 控制台](https://accounts.gcore.com/) → **Profile** → **API tokens** → **Create token**，类型选 **Permanent API token**（安装期一次性需要，**不是**临时 token）。
-2. 权限勾选 **CDN + DNS**（CDN 用于读取资源、Origin Group、边缘证书并写入配置；DNS 只用于 `GET /dns/v2/platform/info` 读取账号 nameserver）；本工具不调用 Gcore 的云主机、存储等其它服务。若只给 CDN，`apply-cloud` / `install` 读取 nameserver 会 403 并回退到默认的 `ns1.gcorelabs.net` / `ns2.gcdn.services`，账号用的不是这两条时边缘证书会签不下来。
-3. 复制生成的 Token 并妥善保存——控制台只在创建时显示一次。
-4. **开启 Managed DNS**：进入 **CDN** → 目标 CDN 资源 → **SSL/TLS**，确认账号已启用 Managed DNS（Free 计划即可）。`easy_x` 会把 `_acme-challenge.<订阅域名>` 以 NS 记录委派给 `ns1.gcorelabs.net` / `ns2.gcdn.services`，由 Gcore 走 DNS-01 自动签发并续签边缘证书；未开启时安装会在云端阶段直接报「Gcore 账号未开启 Managed DNS」并停止。
-5. **AUP 提示**：Gcore CDN 的服务条款对代理类流量有限制，模式 4 因此定位为「直连 Reality 为主、Gcore CDN 为备用」，请自行确认合规性。
+模式 4（`reality-gcore`）在 Cloudflare Token 之外，只需再准备两个 API Token，无需在 Gcore 手动创建任何 CDN 资源或 DNS 记录。
 
 > [!NOTE]
-> Gcore Token 只存在于当前进程内存：不写入 `state.json`、日志或订阅产物，安装后如需再次收敛云端（`apply-cloud` / `uninstall` / `purge-cloud`）要重新通过环境变量 `EASY_X_GCORE_API_TOKEN` 或交互输入提供。
+> **额度保护**：Gcore 免费额度为每月 1 TB 流量（1 GB = 10⁹ 字节，1 TB = 10¹² 字节 ≈ 931.3 GiB）与 10 亿请求，超额按 €0.01/GB、€0.75/百万请求计费。安装后本机内置 911 GiB 计费流量熔断（按 Gcore 官方口径把回源与回端两段合并计量，即本地下行 ×2），达到阈值自动阻断 CDN 入口（直连、订阅与伪装站不受影响）；请求数量不在本机计量范围内。
+
+### 4.1 Gcore Permanent API Token
+
+1. 注册并登录 [Gcore 控制台](https://portal.gcore.com/)，在左侧菜单确认 **CDN** 与 **DNS（Managed DNS）** 两项服务均已开通（选 **Free** 计划即可；未开通 Managed DNS 时无法自动签发边缘证书）。
+2. 点击右上角头像 → **Profile** → **API tokens** → **Create token**。
+3. 填写名称，选择 **Permanent API token**（有效期按需选长期或不过期），权限角色直接选 **Administrators**（覆盖 CDN 与 DNS 权限），点击创建。
+4. **立刻复制保存 Token**（仅创建时显示一次）。
+
+> [!NOTE]
+> - 该 Token **不落盘**，仅在当前命令内存中使用；后续执行 `apply-cloud`、`uninstall` 或 `purge-cloud` 时需通过交互输入或环境变量 `EASY_X_GCORE_API_TOKEN` 再次提供。
+> - Gcore CDN 服务条款对代理流量有限制，模式 4 定位为「直连 Reality 为主、Gcore CDN 为备用」，请自行确认合规性。
 
 ### 4.2 Globalping API Token
 
-1. 打开 [Globalping Dashboard](https://dash.globalping.io/)，用 GitHub 账号登录，进入 **Tokens** 生成 API Token。
-2. 认证后额度为 **500 探针测试（tests）/小时**，单次 measurement 最多 500 探针。`easy_x` 的默认一轮探测是 24 个候选 IP × 3 家运营商 × 2 探针 = **144 tests**，即每小时最多 3 个满轮，常规 2 小时定时刷新只占小时额度的约 14%。
-3. 这个 Token 是**必填**的：没有它 `easy_x` 不做优选探测（订阅里只剩单节点回落）。安装时以 `0600` 权限落盘到 `/etc/easy_x/globalping.token`，供 `easy_x-gcore-ip-refresh.timer` 与手动 `sudo easy_x gcore-refresh-ips` 读取，卸载时删除。
-4. 额度不足时 `gcore-refresh-ips` 会按运营商切片排队、保留上一份缓存并把待补运营商写进 `pending_carriers`，不会写残缺结果；报错与告警里会带上 `remaining` 与 `reset_seconds`，等窗口重置或下一次定时器再跑即可。
+1. 打开 [Globalping Dashboard](https://dash.globalping.io/)，使用 GitHub 账号登录。
+2. 进入左侧 **Tokens** → 点击 **Generate a new token**。
+3. **立刻复制保存 Token**（仅生成时显示一次；认证后免费额度 500 tests/小时，足够定时优选使用）。
+
+> [!NOTE]
+> 该 Token 为模式 4 必填项，安装时会以 `0600` 权限保存至 `/etc/easy_x/globalping.token` 供后台每 2 小时自动刷新优选 IP，卸载时自动删除。

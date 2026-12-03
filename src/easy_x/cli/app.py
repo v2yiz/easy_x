@@ -69,7 +69,7 @@ from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.12.2"
+DEFAULT_VERSION = "0.13.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -934,9 +934,21 @@ def _cmd_gcore_refresh_ips(
             raise StateError(
                 "state.json 已在探测期间被删除（可能刚执行过 uninstall），本轮不发布订阅"
             )
-        written = subscription_txn.republish_gcore_subscription(
-            container, store.load_state(), has_entries=bool(report.entries)
-        )
+        locked_state = store.load_state()
+        usage = traffic_guard.read_traffic_usage(container)
+        if usage is not None and not usage.enforced:
+            # 熔断目标尚未落实：先按检查点收敛，不能把 Caddy 改回放行。
+            _, settled = traffic_guard.apply_cdn_traffic_state(
+                container, locked_state, usage, blocked=usage.blocked, verify=True
+            )
+            written = settled.written_files
+        else:
+            written = subscription_txn.republish_gcore_subscription(
+                container,
+                locked_state,
+                has_entries=bool(report.entries),
+                blocked=bool(usage is not None and usage.blocked),
+            )
     if args.json:
         _write_json(
             out,

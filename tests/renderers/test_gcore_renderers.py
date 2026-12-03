@@ -188,6 +188,7 @@ def _state(protocol: str) -> State:
                 "gcore_cdn_resource_id": 4242,
                 "gcore_cdn_cname": _ACCOUNT_CNAME,
                 "gcore_edge_cert_id": 9001,
+                "cdn_traffic_protection_gb": 911,
             }
         )
     if spec.cdn_provider == "cloudfront":
@@ -281,7 +282,7 @@ def test_gcore_caddyfile_renders_exactly_one_loopback_site(blocked: bool) -> Non
     assert "http.request.header.X-Easy-X-Origin-Key" in content
     assert (f"reverse_proxy 127.0.0.1:{10086}" in content) is (not blocked)
     assert "h2c://" not in content
-    assert "Subscription-Userinfo" not in content
+    assert "Subscription-Userinfo" in content
     assert "@easy_x_sub path /subscribe /sub" in content
     assert "/etc/letsencrypt/live/easy_x/fullchain.pem" in content
     assert "easy_x-cdn" not in content

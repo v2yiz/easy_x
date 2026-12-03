@@ -51,9 +51,11 @@ from easy_x.workflows.subscription_txn import (
 from easy_x.workflows.traffic_guard import (
     TrafficUsage,
     apply_cdn_traffic_state,
+    ensure_sampling_units,
     limit_bytes_for,
     quarantine_traffic_usage,
     read_traffic_usage,
+    seed_userinfo,
 )
 from easy_x.workflows.verification import verify_public_deployment
 
@@ -167,8 +169,13 @@ def apply_local(
             if status == "pending_reboot":
                 install_skyline_setup_unit(container)
             notify("已完成：Skyline Speeder 调优")
-        if spec.traffic_guard and not counters_ready:
-            container.mangle.ensure_rules()
+        if spec.traffic_guard:
+            # 0.12.x 的模式 4 没有这两个单元与 userinfo 文件：apply 负责补齐，
+            # 否则旧节点升级后本机熔断静默不生效。
+            ensure_sampling_units(container)
+            seed_userinfo(container, state)
+            if not counters_ready:
+                container.mangle.ensure_rules()
             notify("已完成：流量计数规则")
         if spec.probe_log:
             ensure_probe_log_ready(container)
