@@ -307,12 +307,10 @@ def test_gcore_caddyfile_without_subscription_keeps_the_guarded_site() -> None:
     assert "handle @easy_x_valid_origin" in content
 
 
-def test_gcore_proxy_group_is_direct_then_cdn_auto_then_every_node() -> None:
+def test_gcore_proxy_group_is_direct_then_cdn_auto_without_individual_gcore_nodes() -> None:
     files = _bundle_text(_state("reality-gcore"), _ENDPOINTS)
     content = files["mihomo.yaml"]
-    proxy = _group(
-        "PROXY", "select", ("direct-node", "CDN-AUTO", *_CDN_NAMES, *_EXTERNAL_NAMES)
-    )
+    proxy = _group("PROXY", "select", ("direct-node", "CDN-AUTO", *_EXTERNAL_NAMES))
     auto = _group("CDN-AUTO", "url-test", _CDN_NAMES)
     assert proxy in content
     assert auto in content
@@ -334,9 +332,7 @@ def test_gcore_ws_nodes_pin_http11_and_drop_the_xhttp_mode_param() -> None:
 def test_gcore_cold_start_keeps_cdn_auto_non_empty() -> None:
     files = _bundle_text(_state("reality-gcore"))
     content = files["mihomo.yaml"]
-    assert _group(
-        "PROXY", "select", ("direct-node", "CDN-AUTO", "edge", *_EXTERNAL_NAMES)
-    ) in content
+    assert _group("PROXY", "select", ("direct-node", "CDN-AUTO", *_EXTERNAL_NAMES)) in content
     assert _group("CDN-AUTO", "url-test", ("edge",)) in content
     decoded = base64.b64decode(files["base64.txt"]).decode("utf-8").splitlines()
     assert len(decoded) == 4

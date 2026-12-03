@@ -40,9 +40,9 @@ def test_apply_local_keeps_every_preferred_node(tmp_path: Path) -> None:
     assert len(products.splitlines()) == 7
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
     assert "CDN-AUTO" in mihomo
-    for carrier in ("电信", "联通", "移动"):
-        for slot in (1, 2):
-            assert f"edge{carrier}{slot}" in mihomo
+    for index in range(1, 7):
+        assert f"edge{index}" in mihomo
+    assert not any(carrier in mihomo for carrier in ("电信", "联通", "移动"))
 
 
 def test_show_lists_all_preferred_endpoints(tmp_path: Path) -> None:
@@ -60,9 +60,8 @@ def test_edit_subscription_keeps_the_preferred_nodes(tmp_path: Path) -> None:
     lifecycle.edit_subscription(host.container, _external_node_document())
 
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
-    for carrier in ("电信", "联通", "移动"):
-        for slot in (1, 2):
-            assert f"edge{carrier}{slot}" in mihomo
+    for index in range(1, 7):
+        assert f"edge{index}" in mihomo
 
 
 def test_edit_subscription_rejects_an_external_node_named_like_a_preferred_node(
@@ -72,14 +71,14 @@ def test_edit_subscription_rejects_an_external_node_named_like_a_preferred_node(
     document = _external_node_document()
     nodes = document["nodes"]
     assert isinstance(nodes, list)
-    nodes[0]["name"] = "edge电信1"
+    nodes[0]["name"] = "edge1"
 
     with pytest.raises(ValidationError) as raised:
         lifecycle.edit_subscription(host.container, document)
 
-    # 模式 4 动态渲染的 CDN<运营商><槽位> 节点名也必须参与重名校验，
+    # 模式 4 动态渲染的 <前缀><序号> 节点名也必须参与重名校验，
     # 否则 Mihomo 会直接报重复 proxy。
-    assert "edge电信1" in str(raised.value)
+    assert "edge1" in str(raised.value)
 
 
 def test_show_falls_back_to_one_node_without_cache(tmp_path: Path) -> None:

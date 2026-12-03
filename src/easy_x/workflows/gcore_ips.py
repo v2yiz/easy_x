@@ -19,7 +19,6 @@ from easy_x.domain.constants import (
 )
 from easy_x.domain.errors import EasyXError
 from easy_x.domain.gcore_ip_pool import (
-    CARRIER_LABELS,
     CandidateEdgeIp,
     CarrierTag,
     ScoredEdgeIp,
@@ -206,8 +205,8 @@ def load_gcore_cdn_endpoints(
             "仍沿用现有节点，不做降级"
         )
     return tuple(
-        (f"{state.cf_node_prefix}{CARRIER_LABELS[entry.carrier_tag]}{entry.slot}", entry.ip)
-        for entry in cache.entries
+        (f"{state.cf_node_prefix}{index}", entry.ip)
+        for index, entry in enumerate(cache.entries, start=1)
     )
 
 

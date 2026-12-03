@@ -133,7 +133,7 @@ def test_gcore_masked_view_hides_secrets_and_keeps_resource_ids() -> None:
     assert masked["gcore_edge_cert_id"] == 9001
 
 
-@pytest.mark.parametrize("name", ["edge电信1", "edge联通2", "edge移动1"])
+@pytest.mark.parametrize("name", ["edge1", "edge4", "edge6"])
 def test_gcore_state_rejects_an_external_node_named_like_a_preferred_node(name: str) -> None:
     payload = _gcore_payload()
     payload["subscription_config"] = {

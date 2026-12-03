@@ -42,16 +42,13 @@ _POP_BY_CITY: Mapping[tuple[str, str], str] = {
 def gcore_node_names(
     prefix: str, *, per_carrier_limit: int = GCORE_OPTIMIZER_PER_CARRIER_LIMIT
 ) -> tuple[str, ...]:
-    """Every ``CDN<运营商><槽位>`` node name mode 4 can render at most.
+    """Every ``<prefix><序号>`` node name mode 4 can render at most.
 
     The rendered names come from the preferred-IP cache, so the subscription editor has to
     know them even before a cache exists: a same-named external node would collide.
     """
-    return tuple(
-        f"{prefix}{CARRIER_LABELS[tag]}{slot}"
-        for tag in ("CT", "CU", "CM")
-        for slot in range(1, per_carrier_limit + 1)
-    )
+    total = len(GCORE_OPTIMIZER_CARRIER_ASNS) * per_carrier_limit
+    return tuple(f"{prefix}{index}" for index in range(1, total + 1))
 
 
 @dataclass(frozen=True)

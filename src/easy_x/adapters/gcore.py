@@ -472,6 +472,14 @@ class GcoreAdapter:
     def delete_cdn_resource(self, token: SecretStr, resource_id: int) -> None:
         identifier = _positive_int(resource_id, "cdn resource id")
         try:
+            # Gcore 要求先停用（active=false）才能 DELETE；同时解绑 sslData，
+            # 确保紧随其后的 DELETE /cdn/sslData/{id} 不会因仍被引用而报 400。
+            self._api_json(
+                "PATCH",
+                f"/cdn/resources/{identifier}",
+                token=token,
+                payload={"active": False, "sslEnabled": False, "sslData": None},
+            )
             self._api_json("DELETE", f"/cdn/resources/{identifier}", token=token)
         except CloudApiError as exc:
             if not _is_not_found(exc):

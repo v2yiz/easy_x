@@ -113,8 +113,15 @@ def render_subscription_bundle(
         uris = [uri for _, _, uri, _ in chosen]
         names = [name for _, name, _, _ in chosen]
         if spec.cdn_provider == "gcore":
-            # 直连 Reality 排第一，CDN-AUTO 紧随其后，其后才是各优选节点与外部节点。
-            names = [*names[:1], _CDN_AUTO_GROUP, *names[1:]]
+            # 直连 Reality 排第一，CDN-AUTO 紧随其后；单个 Gcore 优选节点仅留在 CDN-AUTO 内，
+            # 不平铺进 PROXY 组，避免主选择列表被多个边缘节点刷屏。
+            cdn_set = set(cdn_node_names)
+            non_cdn = [name for name in names if name not in cdn_set]
+            names = (
+                [non_cdn[0], _CDN_AUTO_GROUP, *non_cdn[1:]]
+                if spec.direct_reality and non_cdn
+                else [_CDN_AUTO_GROUP, *non_cdn]
+            )
         blocks = [block for _, _, _, block in chosen]
         files[f"base64{suffix}.txt"] = base64.b64encode("\n".join(uris).encode()) + b"\n"
         output: list[str] = []

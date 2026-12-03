@@ -416,13 +416,29 @@ def test_gcore_get_retries_a_transport_timeout() -> None:
 def test_gcore_delete_routes_treat_404_as_already_deleted() -> None:
     http = _FakeHttpClient(
         {
-            ("DELETE", _url(f"/cdn/resources/{_RESOURCE_ID}")): HttpResponse(404, {}, b""),
+            ("PATCH", _url(f"/cdn/resources/{_RESOURCE_ID}")): HttpResponse(404, {}, b""),
             ("DELETE", _url("/cdn/origin_groups/17")): HttpResponse(404, {}, b""),
         }
     )
     adapter = _adapter(http, _FakeClock())
     adapter.delete_cdn_resource(_TOKEN, _RESOURCE_ID)
     adapter.delete_origin_group(_TOKEN, 17)
+
+
+def test_gcore_delete_cdn_resource_deactivates_and_unlinks_ssl_before_deleting() -> None:
+    http = _FakeHttpClient(
+        {
+            ("PATCH", _url(f"/cdn/resources/{_RESOURCE_ID}")): _json_response(
+                _resource_document(active=False, sslEnabled=False, sslData=None)
+            ),
+            ("DELETE", _url(f"/cdn/resources/{_RESOURCE_ID}")): _empty_response(204),
+        }
+    )
+    adapter = _adapter(http, _FakeClock())
+    adapter.delete_cdn_resource(_TOKEN, _RESOURCE_ID)
+    assert http.methods() == ["PATCH", "DELETE"]
+    patch_payload = json.loads(http.calls[0][3] or b"{}")
+    assert patch_payload == {"active": False, "sslEnabled": False, "sslData": None}
 
 
 def test_gcore_delete_edge_certificate_retries_the_409_busy_response() -> None:
