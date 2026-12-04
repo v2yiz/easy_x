@@ -11,7 +11,12 @@ from easy_x.adapters.globalping import GlobalpingAdapter
 from easy_x.domain.constants import GLOBALPING_API_BASE_URL
 from easy_x.domain.errors import CloudApiError, ValidationError
 from easy_x.domain.models import SecretStr
-from easy_x.ports.probe import GlobalpingGateway, GlobalpingQuota, TcpProbeRequest
+from easy_x.ports.probe import (
+    GlobalpingGateway,
+    GlobalpingQuota,
+    HttpProbeRequest,
+    TcpProbeRequest,
+)
 from easy_x.ports.system import HttpResponse
 
 _TOKEN = SecretStr("gp-" + "t" * 30)
@@ -310,3 +315,49 @@ def test_globalping_rate_limit_response_reports_the_status_without_the_token() -
         )
     assert "http 429" in str(excinfo.value)
     assert _TOKEN.reveal() not in str(excinfo.value)
+
+
+def test_globalping_measure_http_parses_ttfb_and_filters_failed_or_foreign() -> None:
+    results = [
+        {
+            "probe": {"country": "CN", "asn": 4134, "city": "Shanghai"},
+            "result": {
+                "status": "finished",
+                "statusCode": 404,
+                "timings": {"tcp": 40, "tls": 80, "firstByte": 130, "total": 260},
+            },
+        },
+        {
+            "probe": {"country": "CN", "asn": 4837, "city": "Beijing"},
+            "result": {
+                "status": "finished",
+                "statusCode": 522,
+                "timings": {"tcp": 40, "tls": 80, "firstByte": 900, "total": 1020},
+            },
+        },
+        {
+            "probe": {"country": "HK", "asn": 4134, "city": "Hong Kong"},
+            "result": {
+                "status": "finished",
+                "statusCode": 200,
+                "timings": {"tcp": 10, "tls": 20, "firstByte": 30, "total": 60},
+            },
+        },
+    ]
+    http = _StepHttpClient([_created(), _json_response(_measurement(*results))])
+    samples, _ = _adapter(http, _ProbeClock()).measure_http(
+        HttpProbeRequest(target_ip=_TARGET_IP, host="node.example.com"),
+        token=_TOKEN,
+    )
+    payload = json.loads(http.calls[0][3] or b"{}")
+    assert payload["type"] == "http"
+    assert payload["target"] == _TARGET_IP
+    assert payload["measurementOptions"] == {
+        "protocol": "HTTPS",
+        "port": 443,
+        "request": {"host": "node.example.com", "path": "/__easy_x_404_check__", "method": "GET"},
+    }
+    assert [(s.carrier_asn, s.http_ok, s.ttfb_ms) for s in samples] == [
+        (4134, True, 250.0),
+        (4837, False, None),
+    ]

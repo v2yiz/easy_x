@@ -13,8 +13,10 @@ from itertools import zip_longest
 from typing import Literal
 
 from easy_x.domain.constants import (
+    CDN_OPTIMIZER_BANDWIDTH_CAP_MBPS,
     CDN_OPTIMIZER_CARRIER_ASNS,
     CDN_OPTIMIZER_MAX_LOSS_RATIO,
+    CDN_OPTIMIZER_MIN_BANDWIDTH_MBPS,
     CDN_OPTIMIZER_PER_CARRIER_LIMIT,
     CDN_OPTIMIZER_PROBE_COUNTRY,
     CLOUDFLARE_EXCLUDED_EGRESS_CIDRS,
@@ -46,7 +48,7 @@ def preferred_node_names(
 
 @dataclass(frozen=True)
 class TcpProbeSample:
-    """Aggregated probe result from one China-mainland vantage point.
+    """Aggregated TCP probe result from one China-mainland vantage point.
 
     Lives in the domain layer because :func:`evaluate_probe_samples` is a pure function;
     the probe port re-uses this type instead of declaring a second sample shape.
@@ -61,6 +63,23 @@ class TcpProbeSample:
 
 
 @dataclass(frozen=True)
+class HttpProbeSample:
+    """Aggregated HTTPS GET probe result from one China-mainland vantage point.
+
+    ``bandwidth_mbps`` is reserved for future measured-bandwidth sources (Globalping
+    measurements leave it ``None``).
+    """
+
+    target_ip: str
+    carrier_asn: int
+    probe_city: str
+    probe_country: str
+    http_ok: bool
+    ttfb_ms: float | None = None
+    bandwidth_mbps: float | None = None
+
+
+@dataclass(frozen=True)
 class CandidateEdgeIp:
     """One representative edge IP for a ``/24`` inside the Cloudflare edge prefix space."""
 
@@ -71,7 +90,7 @@ class CandidateEdgeIp:
 
 @dataclass(frozen=True)
 class ScoredEdgeIp:
-    """One probed ``(carrier, ip)`` pair; samples above the loss ceiling never reach here."""
+    """One probed ``(carrier, ip)`` pair; eliminated candidates never reach here."""
 
     ip: str
     pop: str
@@ -79,7 +98,9 @@ class ScoredEdgeIp:
     p50_ms: float
     p90_ms: float
     loss_ratio: float
-    score_ms: float
+    score: float
+    ttfb_ms: float | None = None
+    bandwidth_mbps: float | None = None
 
 
 @dataclass(frozen=True)
@@ -94,7 +115,9 @@ class SelectedEdgeIp:
     p50_ms: float
     p90_ms: float
     loss_ratio: float
-    score_ms: float
+    score: float
+    ttfb_ms: float | None = None
+    bandwidth_mbps: float | None = None
 
 
 def sample_candidates(
@@ -214,18 +237,81 @@ def compute_percentile(sorted_values: Sequence[float], percentile: float) -> flo
     return sorted_values[lower] * (1 - weight) + sorted_values[upper] * weight
 
 
+def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
+    return max(low, min(high, value))
+
+
+def score_edge_ip(
+    *,
+    p50_ms: float,
+    p90_ms: float,
+    loss_ratio: float,
+    ttfb_ms: float | None = None,
+    http_ok: bool = True,
+    http_success_ratio: float = 1.0,
+    bandwidth_mbps: float | None = None,
+) -> float | None:
+    """Return the 0..100 composite score (higher is better), or None when eliminated.
+
+    ``bandwidth_mbps`` is a reserved slot; when ``None`` (the current Globalping path),
+    scoring uses the 3 measured dimensions (0.45 / 0.30 / 0.25).
+    """
+    if not http_ok or loss_ratio > CDN_OPTIMIZER_MAX_LOSS_RATIO:
+        return None
+    if bandwidth_mbps is not None and bandwidth_mbps < CDN_OPTIMIZER_MIN_BANDWIDTH_MBPS:
+        return None
+    # 分段丢包曲线：拐点取 BBR/Skyline 的经验值（1%、2.5%、5%、20%）。
+    if loss_ratio <= 1.0:
+        loss_score = 100.0 - 8.0 * loss_ratio
+    elif loss_ratio <= 2.5:
+        loss_score = 92.0 - (17.0 / 1.5) * (loss_ratio - 1.0)
+    elif loss_ratio <= 5.0:
+        loss_score = 75.0 - 16.0 * (loss_ratio - 2.5)
+    else:
+        loss_score = max(0.0, 35.0 - (35.0 / 15.0) * (loss_ratio - 5.0))
+    jitter = max(0.0, p90_ms - p50_ms)
+    s_stab = max(0.0, loss_score - min(30.0, max(0.0, jitter - 10.0) * 0.5))
+    effective_lat = 0.6 * p50_ms + 0.4 * p90_ms
+    s_lat = _clamp((350.0 - effective_lat) / (350.0 - 60.0) * 100.0)
+    s_bw = (
+        _clamp(math.log1p(bandwidth_mbps) / math.log1p(CDN_OPTIMIZER_BANDWIDTH_CAP_MBPS) * 100.0)
+        if bandwidth_mbps is not None
+        else None
+    )
+    # 权重固定：缺少 HTTP 样本时 s_http=0，确保“未测到 HTTPS”不会反而排在已验证节点前面。
+    if ttfb_ms is None:
+        s_http = 0.0
+    else:
+        ratio = _clamp(http_success_ratio, 0.0, 1.0)
+        s_http = _clamp((1200.0 - ttfb_ms) / (1200.0 - 150.0) * 100.0) * ratio
+    if s_bw is None:
+        return 0.45 * s_stab + 0.30 * s_lat + 0.25 * s_http
+    return 0.40 * s_stab + 0.20 * s_lat + 0.20 * s_http + 0.20 * s_bw
+
+
+def _rank_key(entry: ScoredEdgeIp) -> tuple[float, float, float, float, str]:
+    return (
+        -round(entry.score, 4),
+        entry.loss_ratio,
+        entry.p50_ms,
+        entry.ttfb_ms if entry.ttfb_ms is not None else float("inf"),
+        entry.ip,
+    )
+
+
 def evaluate_probe_samples(
     samples: Sequence[TcpProbeSample],
     *,
     pop_by_ip: Mapping[str, str],
-    loss_penalty_ms: float = 0.0,
+    http_samples: Sequence[HttpProbeSample] = (),
 ) -> Mapping[int, tuple[ScoredEdgeIp, ...]]:
-    """Score every reachable ``(carrier, ip)`` pair, sorted by score and latency.
+    """Score every reachable ``(carrier, ip)`` pair, sorted by composite score descending.
 
-    Samples from outside mainland China are dropped. A candidate whose average packet loss is
-    above :data:`CDN_OPTIMIZER_MAX_LOSS_RATIO` is eliminated before ranking; callers may
-    pass ``loss_penalty_ms`` (15 ms per 1% loss for Cloudflare edges) to penalise
-    surviving packet loss directly in ``score_ms``.
+    Samples from outside mainland China are dropped. Candidates above
+    :data:`CDN_OPTIMIZER_MAX_LOSS_RATIO`, failing all HTTPS probes for that
+    ``(carrier, ip)`` or below :data:`CDN_OPTIMIZER_MIN_BANDWIDTH_MBPS` are eliminated;
+    a candidate whose HTTPS probe was not collected receives 0 for the HTTPS dimension
+    under the fixed weights (so it never outranks verified HTTPS candidates).
     """
     rtts: dict[tuple[int, str], list[float]] = {}
     losses: dict[tuple[int, str], list[float]] = {}
@@ -235,6 +321,13 @@ def evaluate_probe_samples(
         key = (sample.carrier_asn, sample.target_ip)
         rtts.setdefault(key, []).extend(sample.rtts_ms)
         losses.setdefault(key, []).append(sample.loss_ratio)
+    http_by_key: dict[tuple[int, str], list[HttpProbeSample]] = {}
+    for http_sample in http_samples:
+        if http_sample.probe_country != CDN_OPTIMIZER_PROBE_COUNTRY:
+            continue
+        http_by_key.setdefault((http_sample.carrier_asn, http_sample.target_ip), []).append(
+            http_sample
+        )
     scored: dict[int, list[ScoredEdgeIp]] = {}
     for (carrier_asn, ip), values in rtts.items():
         if not values:
@@ -244,7 +337,38 @@ def evaluate_probe_samples(
         p90_ms = compute_percentile(ordered, 0.9)
         observed_losses = losses[(carrier_asn, ip)]
         loss_ratio = sum(observed_losses) / len(observed_losses)
-        if loss_ratio > CDN_OPTIMIZER_MAX_LOSS_RATIO:
+        ttfb_ms: float | None = None
+        bandwidth_mbps: float | None = None
+        http_ok = True
+        http_success_ratio = 1.0
+        key_http = http_by_key.get((carrier_asn, ip))
+        if key_http:
+            ok_http = [
+                entry for entry in key_http if entry.http_ok and entry.ttfb_ms is not None
+            ]
+            if not ok_http:
+                http_ok = False
+            else:
+                http_success_ratio = len(ok_http) / len(key_http)
+                ttfb_ms = compute_percentile(
+                    sorted(entry.ttfb_ms for entry in ok_http if entry.ttfb_ms is not None),
+                    0.5,
+                )
+                bws = sorted(
+                    entry.bandwidth_mbps for entry in ok_http if entry.bandwidth_mbps is not None
+                )
+                if bws:
+                    bandwidth_mbps = compute_percentile(bws, 0.5)
+        composite = score_edge_ip(
+            p50_ms=p50_ms,
+            p90_ms=p90_ms,
+            loss_ratio=loss_ratio,
+            ttfb_ms=ttfb_ms,
+            http_ok=http_ok,
+            http_success_ratio=http_success_ratio,
+            bandwidth_mbps=bandwidth_mbps,
+        )
+        if composite is None:
             continue
         scored.setdefault(carrier_asn, []).append(
             ScoredEdgeIp(
@@ -254,16 +378,13 @@ def evaluate_probe_samples(
                 p50_ms=p50_ms,
                 p90_ms=p90_ms,
                 loss_ratio=loss_ratio,
-                score_ms=0.6 * p50_ms + 0.4 * p90_ms + loss_penalty_ms * loss_ratio,
+                score=composite,
+                ttfb_ms=ttfb_ms,
+                bandwidth_mbps=bandwidth_mbps,
             )
         )
     return {
-        carrier_asn: tuple(
-            sorted(
-                entries,
-                key=lambda entry: (entry.score_ms, entry.loss_ratio, entry.p50_ms, entry.ip),
-            )
-        )
+        carrier_asn: tuple(sorted(entries, key=_rank_key))
         for carrier_asn, entries in scored.items()
     }
 
@@ -277,10 +398,7 @@ def select_optimized_ips(
     """Pure top-N per carrier; each carrier keeps its own best IPs even if they overlap."""
     selected: list[SelectedEdgeIp] = []
     for carrier_asn in carrier_order:
-        ranked = sorted(
-            scored_by_carrier.get(carrier_asn, ()),
-            key=lambda entry: (entry.score_ms, entry.loss_ratio, entry.p50_ms, entry.ip),
-        )
+        ranked = sorted(scored_by_carrier.get(carrier_asn, ()), key=_rank_key)
         for slot, entry in enumerate(ranked[:per_carrier_limit], start=1):
             selected.append(
                 SelectedEdgeIp(
@@ -292,7 +410,9 @@ def select_optimized_ips(
                     p50_ms=entry.p50_ms,
                     p90_ms=entry.p90_ms,
                     loss_ratio=entry.loss_ratio,
-                    score_ms=entry.score_ms,
+                    score=entry.score,
+                    ttfb_ms=entry.ttfb_ms,
+                    bandwidth_mbps=entry.bandwidth_mbps,
                 )
             )
     return tuple(selected)

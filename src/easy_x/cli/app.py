@@ -67,7 +67,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.15.0"
+DEFAULT_VERSION = "0.16.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -1039,7 +1039,9 @@ def _cmd_refresh_ips(
                         "p50_ms": entry.p50_ms,
                         "p90_ms": entry.p90_ms,
                         "loss_ratio": entry.loss_ratio,
-                        "score_ms": entry.score_ms,
+                        "ttfb_ms": entry.ttfb_ms,
+                        "bandwidth_mbps": entry.bandwidth_mbps,
+                        "score": entry.score,
                     }
                     for entry in report.entries
                 ],
@@ -1055,16 +1057,18 @@ def _cmd_refresh_ips(
         slot = f"{CARRIER_LABELS[entry.carrier_tag]}{entry.slot}"
         node = node_by_ip.get(entry.ip)
         head = f"{node}（{slot}）" if node is not None else slot
+        ttfb = f" ttfb={entry.ttfb_ms:.0f}ms" if entry.ttfb_ms is not None else ""
+        bw = f" bw={entry.bandwidth_mbps:.1f}Mbps" if entry.bandwidth_mbps is not None else ""
         detail.append(
             f"  {head} {entry.ip} pop={entry.pop} p50={entry.p50_ms:.2f}ms "
-            f"p90={entry.p90_ms:.2f}ms loss={entry.loss_ratio:.1f}% "
-            f"score={entry.score_ms:.2f}"
+            f"p90={entry.p90_ms:.2f}ms loss={entry.loss_ratio:.1f}%{ttfb}{bw} "
+            f"score={entry.score:.2f}"
         )
     _write_lines(
         out,
         [
             f"Cloudflare 优选节点：{len(report.entries)} 个"
-            "（平均丢包 >20% 已在排序前剔除，20% 保留；p50/p90/loss 仅供参考）",
+            "（丢包 >20% 或 HTTPS 不可用已剔除；按稳定性/延迟/TTFB 0–100 综合分降序）",
             *detail,
             *(
                 f"待补探测运营商：{'、'.join(str(asn) for asn in report.pending_carriers)}"

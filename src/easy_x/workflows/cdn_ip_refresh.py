@@ -10,22 +10,23 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import cast
+from typing import TypeVar, cast
 
 from easy_x.domain.cdn_ip_pool import (
     CandidateEdgeIp,
     CarrierTag,
+    HttpProbeSample,
     ScoredEdgeIp,
     SelectedEdgeIp,
     TcpProbeSample,
     evaluate_probe_samples,
     sample_candidates,
+    score_edge_ip,
     select_optimized_ips,
 )
 from easy_x.domain.constants import (
     CDN_IP_CACHE_TTL_SECONDS,
     CDN_OPTIMIZER_CARRIER_ASNS,
-    CDN_OPTIMIZER_LOSS_PENALTY_MS,
     CDN_OPTIMIZER_MIN_SLICED_CANDIDATES,
     CLOUDFLARE_OPTIMIZER_INITIAL_CANDIDATES,
     CLOUDFLARE_OPTIMIZER_INITIAL_PRECHECK,
@@ -34,14 +35,16 @@ from easy_x.domain.constants import (
 )
 from easy_x.domain.errors import CloudApiError, EasyXError
 from easy_x.domain.models import SecretStr, State
-from easy_x.ports.probe import GlobalpingQuota, TcpProbeRequest
+from easy_x.ports.probe import GlobalpingQuota, HttpProbeRequest, TcpProbeRequest
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-_CACHE_SCHEMA_VERSION = 1
-_MERGED_CREDITS_PER_IP = 6
-_SLICED_CREDITS_PER_IP = 2
-_TIER3_REMAINING_FLOOR = 12
+_T = TypeVar("_T")
+_CACHE_SCHEMA_VERSION = 2
+# 每候选 IP 同轮执行 TCP Ping（6 额度）+ HTTPS GET（6 额度）= 12 额度；单运营商切片 4 额度。
+_MERGED_CREDITS_PER_IP = 12
+_SLICED_CREDITS_PER_IP = 4
+_TIER3_REMAINING_FLOOR = 24
 # 档位 3 只等“一眼就能重置”的窗口：更长的冷却交给下一次定时器，绝不阻塞进程。
 _TIER3_MAX_WAIT_SECONDS = 60
 _CARRIER_TAGS = ("CT", "CU", "CM")
@@ -69,6 +72,14 @@ class IpRefreshReport:
     updated_carriers: tuple[int, ...] = ()
 
 
+def _optional_float(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
+
+
 def read_preferred_ip_cache(container: ServiceContainer) -> PreferredIpCache | None:
     """Parse the preferred-IP cache; None when it is absent, corrupt or empty."""
     path = container.paths.cloudflare_cdn_ips_file
@@ -92,6 +103,28 @@ def read_preferred_ip_cache(container: ServiceContainer) -> PreferredIpCache | N
             tag = item["carrier_tag"]
             if not isinstance(tag, str) or tag not in _CARRIER_TAGS:
                 continue
+            p50_ms = float(item["p50_ms"])
+            p90_ms = float(item["p90_ms"])
+            loss_ratio = float(item["loss_ratio"])
+            ttfb_ms = _optional_float(item.get("ttfb_ms"))
+            bandwidth_mbps = _optional_float(item.get("bandwidth_mbps"))
+            # 兼容 schema v1 旧缓存：旧 score_ms 是毫秒（越小越好），不能直接当 0-100 综合分；
+            # 按新公式重算为 0-100（越大越好），避免兜底沿用旧缓存时 slot 顺序反转。
+            if "score" not in item and "score_ms" not in item:
+                continue
+            if "score" in item:
+                score = float(item["score"])
+            else:
+                recomputed = score_edge_ip(
+                    p50_ms=p50_ms,
+                    p90_ms=p90_ms,
+                    loss_ratio=loss_ratio,
+                    ttfb_ms=ttfb_ms,
+                    bandwidth_mbps=bandwidth_mbps,
+                )
+                if recomputed is None:
+                    continue
+                score = recomputed
             entries.append(
                 SelectedEdgeIp(
                     ip=ip,
@@ -99,10 +132,12 @@ def read_preferred_ip_cache(container: ServiceContainer) -> PreferredIpCache | N
                     carrier_asn=int(item["carrier_asn"]),
                     carrier_tag=cast(CarrierTag, tag),
                     slot=int(item["slot"]),
-                    p50_ms=float(item["p50_ms"]),
-                    p90_ms=float(item["p90_ms"]),
-                    loss_ratio=float(item["loss_ratio"]),
-                    score_ms=float(item["score_ms"]),
+                    p50_ms=p50_ms,
+                    p90_ms=p90_ms,
+                    loss_ratio=loss_ratio,
+                    score=score,
+                    ttfb_ms=ttfb_ms,
+                    bandwidth_mbps=bandwidth_mbps,
                 )
             )
         except (KeyError, TypeError, ValueError):
@@ -170,7 +205,9 @@ def write_preferred_ip_cache(
                     "p50_ms": entry.p50_ms,
                     "p90_ms": entry.p90_ms,
                     "loss_ratio": entry.loss_ratio,
-                    "score_ms": entry.score_ms,
+                    "ttfb_ms": entry.ttfb_ms,
+                    "bandwidth_mbps": entry.bandwidth_mbps,
+                    "score": entry.score,
                 }
                 for entry in cache.entries
             ],
@@ -260,15 +297,10 @@ def refresh_preferred_cdn_ips(
     sni: str | None = None,
     max_candidates: int | None = None,
 ) -> IpRefreshReport:
-    """Probe China-mainland carriers within the hourly credit budget and persist the top-N.
+    """Probe China-mainland carriers (TCP + HTTPS) within the hourly budget and persist top-N.
 
-    The budget is read from ``GlobalpingQuota`` after every measurement: a full round is
-    probed while credits are plentiful, then single-carrier slices run for the rest of the
-    candidates as long as the merged prefix plus that tail still cover
-    ``CDN_OPTIMIZER_MIN_SLICED_CANDIDATES`` entries. Carriers that cannot be probed keep
-    their old cache entries and are written to ``pending_carriers``; no partial carrier
-    result is ever persisted, and a round where nothing completes keeps the previous
-    ``updated_at_utc`` so the 24h TTL warning still fires.
+    Every probed candidate gets both a TCP ping (p50/p90/loss) and an HTTPS GET (status +
+    TTFB) in the same round so all dimensions enter :func:`evaluate_probe_samples` together.
     """
     notify = (lambda _message: None) if on_step is None else on_step
     with container.lock.acquire(container.paths.preferred_ip_refresh_lock):
@@ -280,13 +312,14 @@ def refresh_preferred_cdn_ips(
         try:
             if not sni:
                 raise EasyXError("Cloudflare 优选缺少节点域名 SNI")
+            resolved_sni: str = sni
             prior_ips = (
                 tuple(dict.fromkeys(entry.ip for entry in previous.entries))
                 if previous is not None
                 else ()
             )
             candidates = build_candidate_pool(
-                container, sni=sni, previous_ips=prior_ips, max_candidates=max_candidates
+                container, sni=resolved_sni, previous_ips=prior_ips, max_candidates=max_candidates
             )
         except (EasyXError, OSError) as exc:
             kept = () if previous is None else previous.entries
@@ -298,16 +331,20 @@ def refresh_preferred_cdn_ips(
             return IpRefreshReport(kept, (), ("Cloudflare 候选 IP 池为空，已保留现有缓存",))
         pop_by_ip = {candidate.ip: candidate.pop for candidate in candidates}
         samples: list[TcpProbeSample] = []
+        http_samples: list[HttpProbeSample] = []
         completed: set[int] = set()
         quota = GlobalpingQuota(remaining=None, limit=None, reset_seconds=None)
         failure: str | None = None
 
-        def measure(request: TcpProbeRequest) -> bool:
+        def run_measurement(
+            call: Callable[[], tuple[Sequence[_T], GlobalpingQuota]],
+            sink: list[_T],
+        ) -> bool:
             """Spend one measurement, waiting out a short reset window once; False stops."""
             nonlocal quota, failure
             for attempt in (0, 1):
                 try:
-                    batch, reported = container.globalping.measure_tcp(request, token=token)
+                    batch, reported = call()
                 except (EasyXError, OSError) as exc:
                     failure = str(exc)
                     exc_reset = exc.retry_after_seconds if isinstance(exc, CloudApiError) else None
@@ -323,16 +360,38 @@ def refresh_preferred_cdn_ips(
                             container.clock.sleep(exc_reset + 1)
                             continue
                     return False
-                samples.extend(batch)
+                sink.extend(batch)
                 quota = reported
                 failure = None
                 return True
             return False
 
+        def measure_candidate(
+            target_ip: str, *, carrier_asns: tuple[int, ...] = CDN_OPTIMIZER_CARRIER_ASNS
+        ) -> bool:
+            tcp_ok = run_measurement(
+                lambda: container.globalping.measure_tcp(
+                    TcpProbeRequest(target_ip=target_ip, carrier_asns=carrier_asns),
+                    token=token,
+                ),
+                samples,
+            )
+            if not tcp_ok:
+                return False
+            return run_measurement(
+                lambda: container.globalping.measure_http(
+                    HttpProbeRequest(
+                        target_ip=target_ip, host=resolved_sni, carrier_asns=carrier_asns
+                    ),
+                    token=token,
+                ),
+                http_samples,
+            )
+
         index = 0
         waits = 0
         while index < len(candidates):
-            if not measure(TcpProbeRequest(target_ip=candidates[index].ip)):
+            if not measure_candidate(candidates[index].ip):
                 break
             index += 1
             notify(f"已合并探测 {index}/{len(candidates)} 个候选 IP（剩余额度 {quota.remaining}）")
@@ -379,7 +438,7 @@ def refresh_preferred_cdn_ips(
                 break
             probed = 0
             for candidate in candidates[index : index + slice_budget]:
-                if not measure(TcpProbeRequest(target_ip=candidate.ip, carrier_asns=(asn,))):
+                if not measure_candidate(candidate.ip, carrier_asns=(asn,)):
                     break
                 probed += 1
             if probed < slice_budget:
@@ -398,7 +457,9 @@ def refresh_preferred_cdn_ips(
             degraded = f"Globalping 额度耗尽（remaining={remaining}）"
         scored = dict(
             evaluate_probe_samples(
-                samples, pop_by_ip=pop_by_ip, loss_penalty_ms=CDN_OPTIMIZER_LOSS_PENALTY_MS
+                samples,
+                pop_by_ip=pop_by_ip,
+                http_samples=http_samples,
             )
         )
         for asn in CDN_OPTIMIZER_CARRIER_ASNS:
@@ -418,7 +479,9 @@ def refresh_preferred_cdn_ips(
                         p50_ms=entry.p50_ms,
                         p90_ms=entry.p90_ms,
                         loss_ratio=entry.loss_ratio,
-                        score_ms=entry.score_ms,
+                        score=entry.score,
+                        ttfb_ms=entry.ttfb_ms,
+                        bandwidth_mbps=entry.bandwidth_mbps,
                     )
                     for entry in old
                 )
@@ -447,10 +510,6 @@ def refresh_preferred_cdn_ips(
             )
         )
         if not selected:
-            # 一个节点都没选出来（首次就 429、Globalping 不可达或全部候选丢包超限）时
-            # 故意不落盘：空缓存无处可存（read_preferred_ip_cache 对空 entries 返回 None），
-            # pending_carriers 与冷却时点只经告警 / 退出码露出，由 2h 定时器下一轮重试。
-            # 首次失败时本来也没有旧节点要保留，“优先补齐”提示在这里没有意义。
             kept = () if previous is None else previous.entries
             return IpRefreshReport(
                 kept,

@@ -11,10 +11,12 @@ from pathlib import Path
 import pytest
 
 from easy_x.domain.cdn_ip_pool import (
+    HttpProbeSample,
     ScoredEdgeIp,
     TcpProbeSample,
     compute_percentile,
     evaluate_probe_samples,
+    score_edge_ip,
     select_optimized_ips,
 )
 from easy_x.domain.errors import ValidationError
@@ -53,10 +55,10 @@ def _scored(ip: str, score: float, asn: int, pop: str = "TYO") -> ScoredEdgeIp:
         ip=ip,
         pop=pop,
         carrier_asn=asn,
-        p50_ms=score,
-        p90_ms=score,
+        p50_ms=50.0,
+        p90_ms=55.0,
         loss_ratio=0.0,
-        score_ms=score,
+        score=score,
     )
 
 
@@ -90,7 +92,9 @@ def test_evaluate_drops_candidates_above_the_loss_ceiling() -> None:
     assert (ct.ip, ct.pop, ct.carrier_asn) == (_host(_BLOCK_A), "TYO", 4134)
     assert ct.p50_ms == 55.0
     assert ct.p90_ms == 60.0
-    assert ct.score_ms == pytest.approx(0.6 * 55.0 + 0.4 * 60.0)
+    expected = score_edge_ip(p50_ms=55.0, p90_ms=60.0, loss_ratio=10.0)
+    assert expected is not None
+    assert ct.score == pytest.approx(expected)
     assert ct.loss_ratio == 10.0
 
 
@@ -101,11 +105,11 @@ def test_evaluate_keeps_a_candidate_at_exactly_the_loss_ceiling() -> None:
     assert scored[4134][0].loss_ratio == 20.0
 
 
-def test_evaluate_ranks_each_carrier_by_score_then_ip() -> None:
+def test_evaluate_ranks_each_carrier_by_score_descending_then_ip() -> None:
     samples = [
-        _sample(_host(_BLOCK_B, 2), 4134, (80.0,), 0.0),
-        _sample(_host(_BLOCK_B), 4134, (80.0,), 0.0),
-        _sample(_host(_BLOCK_B, 3), 4134, (10.0,), 0.0),
+        _sample(_host(_BLOCK_B, 2), 4134, (180.0,), 0.0),
+        _sample(_host(_BLOCK_B), 4134, (180.0,), 0.0),
+        _sample(_host(_BLOCK_B, 3), 4134, (80.0,), 0.0),
     ]
     scored = evaluate_probe_samples(samples, pop_by_ip={})
     assert [entry.ip for entry in scored[4134]] == [
@@ -113,23 +117,24 @@ def test_evaluate_ranks_each_carrier_by_score_then_ip() -> None:
         _host(_BLOCK_B),
         _host(_BLOCK_B, 2),
     ]
+    assert scored[4134][0].score > scored[4134][1].score
     assert scored[4134][0].pop == ""
 
 
 def test_select_optimized_ips_lets_carriers_share_the_same_best_ip() -> None:
     scored = {
         4134: [
-            _scored(_host(_BLOCK_A), 10.0, 4134),
-            _scored(_host(_BLOCK_A, 2), 20.0, 4134),
+            _scored(_host(_BLOCK_A), 90.0, 4134),
+            _scored(_host(_BLOCK_A, 2), 80.0, 4134),
         ],
         4837: [
-            _scored(_host(_BLOCK_A), 5.0, 4837),
-            _scored(_host(_BLOCK_B), 30.0, 4837),
-            _scored(_host(_BLOCK_B, 2), 40.0, 4837),
+            _scored(_host(_BLOCK_A), 95.0, 4837),
+            _scored(_host(_BLOCK_B), 70.0, 4837),
+            _scored(_host(_BLOCK_B, 2), 60.0, 4837),
         ],
         9808: [
             _scored(_host(_BLOCK_C), 50.0, 9808),
-            _scored(_host(_BLOCK_C, 2), 60.0, 9808),
+            _scored(_host(_BLOCK_C, 2), 40.0, 9808),
         ],
     }
     selected = select_optimized_ips(scored)
@@ -148,12 +153,12 @@ def test_select_optimized_ips_lets_carriers_share_the_same_best_ip() -> None:
 def test_select_optimized_ips_returns_fewer_than_six_without_failing() -> None:
     scored = {
         4134: [
-            _scored(_host(_BLOCK_A), 10.0, 4134),
-            _scored(_host(_BLOCK_A, 2), 20.0, 4134),
+            _scored(_host(_BLOCK_A), 90.0, 4134),
+            _scored(_host(_BLOCK_A, 2), 80.0, 4134),
         ],
         9808: [
             _scored(_host(_BLOCK_C), 50.0, 9808),
-            _scored(_host(_BLOCK_C, 2), 60.0, 9808),
+            _scored(_host(_BLOCK_C, 2), 40.0, 9808),
         ],
     }
     selected = select_optimized_ips(scored)
@@ -172,14 +177,14 @@ def test_select_optimized_ips_returns_nothing_when_no_candidate_was_scored() -> 
 
 def test_select_optimized_ips_honours_a_custom_carrier_order_and_limit() -> None:
     scored = {
-        4134: [_scored(_host(_BLOCK_A), 10.0, 4134)],
-        4837: [_scored(_host(_BLOCK_B), 20.0, 4837)],
+        4134: [_scored(_host(_BLOCK_A), 90.0, 4134)],
+        4837: [_scored(_host(_BLOCK_B), 80.0, 4837)],
     }
     selected = select_optimized_ips(scored, carrier_order=(4837, 4134), per_carrier_limit=1)
     assert [entry.carrier_tag for entry in selected] == ["CU", "CT"]
 
 
-def test_probe_sample_is_owned_by_the_domain_layer() -> None:
+def test_probe_samples_are_owned_by_the_domain_layer() -> None:
     defined = {
         node.name
         for path in sorted(_PORTS_ROOT.glob("*.py"))
@@ -187,4 +192,6 @@ def test_probe_sample_is_owned_by_the_domain_layer() -> None:
         if isinstance(node, ast.ClassDef)
     }
     assert "TcpProbeSample" not in defined
+    assert "HttpProbeSample" not in defined
     assert TcpProbeSample.__module__ == "easy_x.domain.cdn_ip_pool"
+    assert HttpProbeSample.__module__ == "easy_x.domain.cdn_ip_pool"

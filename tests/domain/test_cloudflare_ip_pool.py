@@ -1,16 +1,17 @@
-"""Unit tests for Mode 3 Cloudflare candidate sampling and loss-penalised scoring."""
+"""Unit tests for Mode 3 Cloudflare candidate sampling and multi-dimensional scoring."""
 
 import ipaddress
 
 import pytest
 
 from easy_x.domain.cdn_ip_pool import (
+    HttpProbeSample,
     TcpProbeSample,
     evaluate_probe_samples,
     sample_candidates,
+    score_edge_ip,
 )
 from easy_x.domain.constants import (
-    CDN_OPTIMIZER_LOSS_PENALTY_MS,
     CLOUDFLARE_OPTIMIZER_INITIAL_CANDIDATES,
     CLOUDFLARE_OPTIMIZER_REGULAR_CANDIDATES,
 )
@@ -45,6 +46,25 @@ def _sample(ip: str, asn: int, rtts: tuple[float, ...], loss: float) -> TcpProbe
     )
 
 
+def _http_sample(
+    ip: str,
+    asn: int,
+    *,
+    http_ok: bool = True,
+    ttfb_ms: float | None = 350.0,
+    bandwidth_mbps: float | None = None,
+) -> HttpProbeSample:
+    return HttpProbeSample(
+        target_ip=ip,
+        carrier_asn=asn,
+        probe_city="Shanghai",
+        probe_country="CN",
+        http_ok=http_ok,
+        ttfb_ms=ttfb_ms,
+        bandwidth_mbps=bandwidth_mbps,
+    )
+
+
 def test_sample_candidates_intersects_official_and_excludes_egress() -> None:
     candidates = sample_candidates(
         _OFFICIAL_CIDRS,
@@ -59,7 +79,7 @@ def test_sample_candidates_intersects_official_and_excludes_egress() -> None:
         addr = ipaddress.IPv4Address(candidate.ip)
         assert any(addr in net for net in official_nets)
         assert addr not in excluded
-    # 第一档经典小段与第二档主力大段都必须进入前 48 候选。
+    # 第一档经典小段与第二档主力大段都必须进入初始候选。
     tiers = {candidate.pop for candidate in candidates}
     assert {"T1", "T2"} <= tiers
     assert len({candidate.cidr24 for candidate in candidates}) == len(candidates)
@@ -111,27 +131,85 @@ def test_sample_candidates_early_returns_on_empty_or_non_positive_limit() -> Non
     assert sample_candidates(("not-a-cidr",)) == ()
 
 
-def test_evaluate_with_cloudflare_loss_penalty_ranks_zero_loss_ahead_of_lossy_low_rtt() -> None:
-    samples = [
-        _sample("104.16.1.10", 4134, (90.0, 100.0), 10.0),
-        _sample("104.16.2.10", 4134, (145.0, 155.0), 0.0),
-        _sample("104.16.3.10", 4134, (80.0, 90.0), 20.0),
-    ]
-    scored = evaluate_probe_samples(
-        samples,
-        pop_by_ip={},
-        loss_penalty_ms=CDN_OPTIMIZER_LOSS_PENALTY_MS,
+def test_score_edge_ip_enforces_hard_gates_and_four_tier_ordering() -> None:
+    assert score_edge_ip(p50_ms=100.0, p90_ms=110.0, loss_ratio=20.1, ttfb_ms=300.0) is None
+    assert (
+        score_edge_ip(p50_ms=100.0, p90_ms=110.0, loss_ratio=0.0, ttfb_ms=300.0, http_ok=False)
+        is None
+    )
+    assert (
+        score_edge_ip(
+            p50_ms=100.0, p90_ms=110.0, loss_ratio=0.0, ttfb_ms=300.0, bandwidth_mbps=4.9
+        )
+        is None
     )
 
+    # 同延迟/同 TTFB 下：0 丢包 40M > 1.5% 丢包 150M > 0 丢包 8M > 5% 丢包 150M。
+    s_a = score_edge_ip(
+        p50_ms=156.0, p90_ms=166.0, loss_ratio=0.0, ttfb_ms=350.0, bandwidth_mbps=40.0
+    )
+    s_b = score_edge_ip(
+        p50_ms=156.0, p90_ms=166.0, loss_ratio=1.5, ttfb_ms=350.0, bandwidth_mbps=150.0
+    )
+    s_c = score_edge_ip(
+        p50_ms=156.0, p90_ms=166.0, loss_ratio=0.0, ttfb_ms=350.0, bandwidth_mbps=8.0
+    )
+    s_d = score_edge_ip(
+        p50_ms=156.0, p90_ms=166.0, loss_ratio=5.0, ttfb_ms=350.0, bandwidth_mbps=150.0
+    )
+    assert s_a is not None and s_b is not None and s_c is not None and s_d is not None
+    assert s_a > s_b > s_c > s_d
+    assert s_a == pytest.approx(86.2, abs=0.2)
+    assert s_b == pytest.approx(83.8, abs=0.2)
+    assert s_c == pytest.approx(79.3, abs=0.2)
+    assert s_d == pytest.approx(63.3, abs=0.2)
+
+
+def test_evaluate_eliminates_failed_https_and_ranks_zero_loss_ahead_of_lossy_low_rtt() -> None:
+    tcp_samples = [
+        _sample("104.16.1.10", 4134, (90.0, 100.0), 10.0),
+        _sample("104.16.2.10", 4134, (145.0, 155.0), 0.0),
+        _sample("104.16.3.10", 4134, (80.0, 90.0), 0.0),
+    ]
+    http_samples = [
+        _http_sample("104.16.1.10", 4134, http_ok=True, ttfb_ms=300.0),
+        _http_sample("104.16.2.10", 4134, http_ok=True, ttfb_ms=320.0),
+        # 104.16.3.10 虽然 TCP 延迟最低且 0 丢包，但 HTTPS 失败必须被淘汰。
+        _http_sample("104.16.3.10", 4134, http_ok=False, ttfb_ms=None),
+    ]
+    scored = evaluate_probe_samples(
+        tcp_samples,
+        pop_by_ip={},
+        http_samples=http_samples,
+    )
+
+    assert [entry.ip for entry in scored[4134]] == ["104.16.2.10", "104.16.1.10"]
+    assert scored[4134][0].score > scored[4134][1].score
+    assert scored[4134][0].ttfb_ms == 320.0
+
+
+def test_evaluate_penalises_partial_http_failures_and_keeps_unprobed_http_keys() -> None:
+    tcp_samples = [
+        _sample("104.16.1.10", 4134, (100.0, 100.0), 0.0),
+        _sample("104.16.2.10", 4134, (100.0, 100.0), 0.0),
+        _sample("104.16.3.10", 4134, (100.0, 100.0), 0.0),
+    ]
+    http_samples = [
+        # 104.16.1.10：2 个 HTTPS 探针全成功
+        _http_sample("104.16.1.10", 4134, http_ok=True, ttfb_ms=300.0),
+        _http_sample("104.16.1.10", 4134, http_ok=True, ttfb_ms=300.0),
+        # 104.16.2.10：2 个 HTTPS 探针 1 成功 1 失败，应扣减 HTTP 分
+        _http_sample("104.16.2.10", 4134, http_ok=True, ttfb_ms=300.0),
+        _http_sample("104.16.2.10", 4134, http_ok=False, ttfb_ms=None),
+        # 104.16.3.10：无 HTTP 样本（例如 HTTPS 提交被限流中断），按 TCP 降级保留而不误杀
+    ]
+    scored = evaluate_probe_samples(tcp_samples, pop_by_ip={}, http_samples=http_samples)
+    # 排序必须严格满足：2/2 HTTPS 全成功 > 1/2 部分失败 > 未采到 HTTP 样本（不淘汰也不加分）。
     assert [entry.ip for entry in scored[4134]] == [
-        "104.16.2.10",
         "104.16.1.10",
+        "104.16.2.10",
         "104.16.3.10",
     ]
-    assert scored[4134][0].score_ms == pytest.approx(0.6 * 150.0 + 0.4 * 154.0)
-    assert scored[4134][1].score_ms == pytest.approx(
-        0.6 * 95.0 + 0.4 * 99.0 + CDN_OPTIMIZER_LOSS_PENALTY_MS * 10.0
-    )
-    assert scored[4134][2].score_ms == pytest.approx(
-        0.6 * 85.0 + 0.4 * 89.0 + CDN_OPTIMIZER_LOSS_PENALTY_MS * 20.0
-    )
+    by_ip = {entry.ip: entry for entry in scored[4134]}
+    assert by_ip["104.16.1.10"].score > by_ip["104.16.2.10"].score > by_ip["104.16.3.10"].score
+    assert by_ip["104.16.3.10"].ttfb_ms is None

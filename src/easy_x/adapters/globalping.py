@@ -1,10 +1,10 @@
-"""Globalping v1 adapter: authenticated China-mainland TCP measurements."""
+"""Globalping v1 adapter: authenticated China-mainland TCP and HTTPS measurements."""
 
 import json
 from collections.abc import Mapping
 
 from easy_x.adapters._common import failure_message, json_string_field, validate_port
-from easy_x.domain.cdn_ip_pool import TcpProbeSample
+from easy_x.domain.cdn_ip_pool import HttpProbeSample, TcpProbeSample
 from easy_x.domain.constants import (
     CDN_OPTIMIZER_PROBE_COUNTRY,
     GLOBALPING_API_BASE_URL,
@@ -12,8 +12,8 @@ from easy_x.domain.constants import (
 )
 from easy_x.domain.errors import CloudApiError, ExternalCommandError, ValidationError
 from easy_x.domain.models import SecretStr
-from easy_x.domain.validators import validate_globalping_token, validate_ipv4
-from easy_x.ports.probe import GlobalpingQuota, TcpProbeRequest
+from easy_x.domain.validators import validate_fqdn, validate_globalping_token, validate_ipv4
+from easy_x.ports.probe import GlobalpingQuota, HttpProbeRequest, TcpProbeRequest
 from easy_x.ports.system import Clock, HttpClient
 
 _POLL_INTERVAL_SECONDS = 0.5
@@ -30,6 +30,13 @@ def _int_header(headers: Mapping[str, str], name: str) -> int | None:
         return None
     # 负数不是有效额度或窗口：留着会让等待时长变负（sleep 报 ValueError）。
     return value if value >= 0 else None
+
+
+def _non_negative_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    result = float(value)
+    return result if result >= 0.0 else None
 
 
 class GlobalpingAdapter:
@@ -89,44 +96,41 @@ class GlobalpingAdapter:
             raise CloudApiError(f"globalping {method} {path} returned a malformed document")
         return document, response.headers
 
-    def measure_tcp(
+    def _validate_scope(
         self,
-        request: TcpProbeRequest,
         *,
-        token: SecretStr,
-        timeout_seconds: float = 30.0,
-    ) -> tuple[tuple[TcpProbeSample, ...], GlobalpingQuota]:
-        """Run one TCP ping measurement and return the China-mainland samples plus the quota."""
-        target = validate_ipv4(request.target_ip)
-        country = request.country.strip().upper()
-        if country != CDN_OPTIMIZER_PROBE_COUNTRY:
+        target_ip: str,
+        country: str,
+        carrier_asns: tuple[int, ...],
+        probe_limit_per_carrier: int,
+        port: int,
+    ) -> tuple[str, str, tuple[int, ...]]:
+        target = validate_ipv4(target_ip)
+        normalized_country = country.strip().upper()
+        if normalized_country != CDN_OPTIMIZER_PROBE_COUNTRY:
             raise ValidationError("Globalping 探测必须限定中国大陆探针（country=CN）")
-        carriers = tuple(request.carrier_asns)
+        carriers = tuple(carrier_asns)
         if not carriers or any(
             isinstance(asn, bool) or not isinstance(asn, int) or asn <= 0 for asn in carriers
         ):
             raise ValidationError("globalping carrier asn list must hold positive integers")
-        if request.probe_limit_per_carrier <= 0 or request.packets <= 0:
-            raise ValidationError("globalping probe limit and packet count must be positive")
-        validate_port(request.port)
-        if len(carriers) * request.probe_limit_per_carrier > GLOBALPING_MAX_PROBES_PER_MEASUREMENT:
+        if probe_limit_per_carrier <= 0:
+            raise ValidationError("globalping probe limit must be positive")
+        validate_port(port)
+        if len(carriers) * probe_limit_per_carrier > GLOBALPING_MAX_PROBES_PER_MEASUREMENT:
             raise ValidationError(
                 "globalping measurement exceeds "
                 f"{GLOBALPING_MAX_PROBES_PER_MEASUREMENT} probes per request"
             )
-        payload: dict[str, object] = {
-            "type": "ping",
-            "target": target,
-            "locations": [
-                {"country": country, "asn": asn, "limit": request.probe_limit_per_carrier}
-                for asn in carriers
-            ],
-            "measurementOptions": {
-                "protocol": "TCP",
-                "port": request.port,
-                "packets": request.packets,
-            },
-        }
+        return target, normalized_country, carriers
+
+    def _submit_and_poll(
+        self,
+        payload: Mapping[str, object],
+        *,
+        token: SecretStr,
+        timeout_seconds: float,
+    ) -> tuple[list[object], GlobalpingQuota]:
         created, created_headers = self._api_json(
             "POST", "/measurements", token=token, payload=payload
         )
@@ -145,6 +149,48 @@ class GlobalpingAdapter:
         results = document.get("results")
         if not isinstance(results, list):
             raise CloudApiError("globalping measurement returned a malformed result list")
+        # 额度按“探针执行次数”计，只有提交那一次响应头代表本次消耗。
+        normalized = {name.lower(): value for name, value in created_headers.items()}
+        quota = GlobalpingQuota(
+            remaining=_int_header(normalized, "x-ratelimit-remaining"),
+            limit=_int_header(normalized, "x-ratelimit-limit"),
+            reset_seconds=_int_header(normalized, "x-ratelimit-reset"),
+        )
+        return results, quota
+
+    def measure_tcp(
+        self,
+        request: TcpProbeRequest,
+        *,
+        token: SecretStr,
+        timeout_seconds: float = 30.0,
+    ) -> tuple[tuple[TcpProbeSample, ...], GlobalpingQuota]:
+        """Run one TCP ping measurement and return the China-mainland samples plus the quota."""
+        target, country, carriers = self._validate_scope(
+            target_ip=request.target_ip,
+            country=request.country,
+            carrier_asns=request.carrier_asns,
+            probe_limit_per_carrier=request.probe_limit_per_carrier,
+            port=request.port,
+        )
+        if request.packets <= 0:
+            raise ValidationError("globalping probe limit and packet count must be positive")
+        payload: dict[str, object] = {
+            "type": "ping",
+            "target": target,
+            "locations": [
+                {"country": country, "asn": asn, "limit": request.probe_limit_per_carrier}
+                for asn in carriers
+            ],
+            "measurementOptions": {
+                "protocol": "TCP",
+                "port": request.port,
+                "packets": request.packets,
+            },
+        }
+        results, quota = self._submit_and_poll(
+            payload, token=token, timeout_seconds=timeout_seconds
+        )
         samples: list[TcpProbeSample] = []
         for item in results:
             probe = item.get("probe") if isinstance(item, Mapping) else None
@@ -193,13 +239,87 @@ class GlobalpingAdapter:
                     loss_ratio=loss_ratio,
                 )
             )
-        # 额度按“探针执行次数”计，只有提交那一次响应头代表本次消耗。
-        normalized = {name.lower(): value for name, value in created_headers.items()}
-        return (
-            tuple(samples),
-            GlobalpingQuota(
-                remaining=_int_header(normalized, "x-ratelimit-remaining"),
-                limit=_int_header(normalized, "x-ratelimit-limit"),
-                reset_seconds=_int_header(normalized, "x-ratelimit-reset"),
-            ),
+        return tuple(samples), quota
+
+    def measure_http(
+        self,
+        request: HttpProbeRequest,
+        *,
+        token: SecretStr,
+        timeout_seconds: float = 30.0,
+    ) -> tuple[tuple[HttpProbeSample, ...], GlobalpingQuota]:
+        """Run one HTTPS GET measurement with ``Host`` header to measure edge TTFB."""
+        target, country, carriers = self._validate_scope(
+            target_ip=request.target_ip,
+            country=request.country,
+            carrier_asns=request.carrier_asns,
+            probe_limit_per_carrier=request.probe_limit_per_carrier,
+            port=request.port,
         )
+        host = validate_fqdn(request.host, field_name="host")
+        path = request.path if request.path.startswith("/") else f"/{request.path}"
+        payload: dict[str, object] = {
+            "type": "http",
+            "target": target,
+            "locations": [
+                {"country": country, "asn": asn, "limit": request.probe_limit_per_carrier}
+                for asn in carriers
+            ],
+            "measurementOptions": {
+                "protocol": "HTTPS",
+                "port": request.port,
+                "request": {
+                    "host": host,
+                    "path": path,
+                    "method": "GET",
+                },
+            },
+        }
+        results, quota = self._submit_and_poll(
+            payload, token=token, timeout_seconds=timeout_seconds
+        )
+        samples: list[HttpProbeSample] = []
+        for item in results:
+            probe = item.get("probe") if isinstance(item, Mapping) else None
+            outcome = item.get("result") if isinstance(item, Mapping) else None
+            if not isinstance(probe, Mapping) or not isinstance(outcome, Mapping):
+                continue
+            asn = probe.get("asn")
+            if isinstance(asn, bool) or not isinstance(asn, int) or asn not in carriers:
+                continue
+            if probe.get("country") != country:
+                continue
+            status = outcome.get("status")
+            code = outcome.get("statusCode")
+            timings = outcome.get("timings")
+            ttfb_ms: float | None = None
+            if isinstance(timings, Mapping):
+                # Globalping 的 timings 是分段增量：以 IP 为目标时 dns 为空，
+                # TCP 握手 + TLS + 首字节就是 TTFB；首字节缺失时退到总耗时。
+                tcp = _non_negative_float(timings.get("tcp"))
+                tls = _non_negative_float(timings.get("tls"))
+                first_byte = _non_negative_float(timings.get("firstByte"))
+                ttfb_ms = (
+                    (tcp or 0.0) + (tls or 0.0) + first_byte
+                    if first_byte is not None
+                    else _non_negative_float(timings.get("total"))
+                )
+            http_ok = (
+                status == "finished"
+                and isinstance(code, int)
+                and not isinstance(code, bool)
+                and 200 <= code < 500
+                and ttfb_ms is not None
+            )
+            city = probe.get("city")
+            samples.append(
+                HttpProbeSample(
+                    target_ip=target,
+                    carrier_asn=asn,
+                    probe_city=city if isinstance(city, str) else "",
+                    probe_country=country,
+                    http_ok=http_ok,
+                    ttfb_ms=ttfb_ms if http_ok else None,
+                )
+            )
+        return tuple(samples), quota

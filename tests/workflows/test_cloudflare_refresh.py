@@ -11,7 +11,7 @@ import pytest
 from easy_x.adapters.cloudflare import CloudflareAdapter, probe_tls_h2
 from easy_x.adapters.globalping import GlobalpingAdapter
 from easy_x.cli.app import main
-from easy_x.domain.cdn_ip_pool import SelectedEdgeIp, TcpProbeSample
+from easy_x.domain.cdn_ip_pool import HttpProbeSample, SelectedEdgeIp, TcpProbeSample
 from easy_x.domain.constants import (
     CDN_OPTIMIZER_CARRIER_ASNS,
     CLOUDFLARE_OPTIMIZER_INITIAL_CANDIDATES,
@@ -20,7 +20,7 @@ from easy_x.domain.constants import (
 from easy_x.domain.errors import CloudApiError, StateError, ValidationError
 from easy_x.domain.models import SecretStr, State
 from easy_x.domain.topology import ProtocolId, required_listen_ports
-from easy_x.ports.probe import GlobalpingQuota, TcpProbeRequest
+from easy_x.ports.probe import GlobalpingQuota, HttpProbeRequest, TcpProbeRequest
 from easy_x.ports.system import HttpResponse
 from easy_x.workflows import cdn_ip_refresh, install, uninstall
 from tests.cli.support import (
@@ -64,8 +64,9 @@ def test_cloudflare_cold_start_and_regular_refresh_budget_sizes(tmp_path: Path) 
         globalping_token=SecretStr(_GLOBALPING_TOKEN),
     )
 
-    # 首次冷启动：无历史缓存，按 48 候选做 H2 预检和 Globalping 探测。
+    # 首次冷启动：无历史缓存，按 30 候选做 H2 预检和 Globalping TCP+HTTPS 探测。
     assert len(host.globalping.calls) == CLOUDFLARE_OPTIMIZER_INITIAL_CANDIDATES
+    assert len(host.globalping.http_calls) == CLOUDFLARE_OPTIMIZER_INITIAL_CANDIDATES
     assert host.cloudflare.h2_checked_sni == ["node.example.com"]
     assert host.paths.cloudflare_cdn_ips_file.exists()
     timer = host.paths.systemd_dir / "easy_x-cloudflare-ip-refresh.timer"
@@ -79,8 +80,9 @@ def test_cloudflare_cold_start_and_regular_refresh_budget_sizes(tmp_path: Path) 
     assert "lazy: false" in cdn_auto
     assert "tolerance: 25" in cdn_auto
 
-    # 二次日常刷新：已有缓存，按 36 候选（含历史精英复检）探测。
+    # 二次日常刷新：已有缓存，按 24 候选（含历史精英复检）探测。
     host.globalping.calls.clear()
+    host.globalping.http_calls.clear()
     host.globalping.remaining = 500
     state = host.state_store.load_state()
     report = cdn_ip_refresh.refresh_preferred_cdn_ips(
@@ -89,6 +91,7 @@ def test_cloudflare_cold_start_and_regular_refresh_budget_sizes(tmp_path: Path) 
     )
 
     assert len(host.globalping.calls) == CLOUDFLARE_OPTIMIZER_REGULAR_CANDIDATES
+    assert len(host.globalping.http_calls) == CLOUDFLARE_OPTIMIZER_REGULAR_CANDIDATES
     assert report.updated_carriers == CDN_OPTIMIZER_CARRIER_ASNS
     assert report.pending_carriers == ()
     endpoints = cdn_ip_refresh.load_preferred_cdn_endpoints(host.container, state)
@@ -354,9 +357,12 @@ def test_refresh_slices_carriers_and_keeps_unfinished_cache(tmp_path: Path) -> N
     host = _Host(tmp_path)
     old = _seed_old_cache(host)
     host.state_store.save_globalping_token(SecretStr(_GLOBALPING_TOKEN))
-    # 合并段探完 4 个后余额跌到 16：够为 1 家运营商（4134）补完剩余 8 个（16/2=8），
-    # 其余两家（4837、9808）保留旧缓存并记入 pending_carriers。
-    host.globalping.remaining_plan = [100, 94, 88, 16, 14, 12, 10, 8, 6, 4, 2, 0]
+    # 每候选 2 次测量（TCP+HTTP）：合并段探完 4 个（8 次调用）后余额跌到 32，
+    # 够为 1 家运营商（4134）补完剩余 8 个（32/4=8，16 次切片调用），其余两家保留旧缓存。
+    host.globalping.remaining_plan = [
+        200, 194, 188, 182, 176, 170, 164, 32,
+        30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0,
+    ]
 
     report = cdn_ip_refresh.refresh_preferred_cdn_ips(
         host.container, sni="node.example.com", max_candidates=12
@@ -375,8 +381,8 @@ def test_refresh_slices_carriers_and_keeps_unfinished_cache(tmp_path: Path) -> N
 def test_refresh_waits_out_a_short_globalping_reset_window(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     host.state_store.save_globalping_token(SecretStr(_GLOBALPING_TOKEN))
-    # 第 1 次上报 12（不够探完 5 个候选）触发等待；窗口重置后第 2 次起额度回到 500。
-    host.globalping.remaining_plan = [12, 500, 494, 488, 482, 476]
+    # 第 1 个候选探完（第 2 次调用）上报 12（不够剩余 5×12=60）触发等待；窗口重置后回到 500。
+    host.globalping.remaining_plan = [18, 12, 500, 494, 488, 482, 476, 470, 464, 458, 452, 446]
     host.globalping.reset_seconds = 15
 
     report = cdn_ip_refresh.refresh_preferred_cdn_ips(
@@ -449,6 +455,26 @@ def test_refresh_keeps_old_carrier_entries_when_all_candidates_exceed_loss_ceili
                 for asn in request.carrier_asns
             )
             return samples, GlobalpingQuota(remaining=400, limit=500, reset_seconds=None)
+
+        def measure_http(
+            self,
+            request: HttpProbeRequest,
+            *,
+            token: SecretStr,
+            timeout_seconds: float = 30.0,
+        ) -> tuple[tuple[HttpProbeSample, ...], GlobalpingQuota]:
+            samples = tuple(
+                HttpProbeSample(
+                    target_ip=request.target_ip,
+                    carrier_asn=asn,
+                    probe_city="",
+                    probe_country="CN",
+                    http_ok=asn != 4134,
+                    ttfb_ms=None if asn == 4134 else 250.0,
+                )
+                for asn in request.carrier_asns
+            )
+            return samples, GlobalpingQuota(remaining=394, limit=500, reset_seconds=None)
 
     host = _Host(tmp_path)
     old = _seed_old_cache(host)
@@ -605,10 +631,10 @@ def test_cold_start_refresh_announces_progress_after_state_is_saved(tmp_path: Pa
 def test_refresh_does_not_retry_with_a_stale_reset_after_a_hard_error(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     host.state_store.save_globalping_token(SecretStr(_GLOBALPING_TOKEN))
-    # 第 1 次成功（额度充足）但窗口 15s 后重置；第 2 次是 500 而非限流，
+    # 第 1 个 IP 成功（2 次调用）但窗口 15s 后重置；第 3 次（第 2 个 IP 的 TCP）是 500 而非限流，
     # 不能拿上一次成功探测留下的窗口再等一轮。
     host.globalping.reset_seconds = 15
-    host.globalping.fail_on_call = 2
+    host.globalping.fail_on_call = 3
     host.globalping.error = CloudApiError("globalping returned http 500")
 
     report = cdn_ip_refresh.refresh_preferred_cdn_ips(
@@ -618,6 +644,72 @@ def test_refresh_does_not_retry_with_a_stale_reset_after_a_hard_error(tmp_path: 
     assert host.clock.sleeps == []
     assert report.updated_carriers == ()
     assert any("500" in warning for warning in report.warnings)
+
+
+def test_refresh_reads_legacy_v1_cache_and_excludes_failed_https_candidates(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    host.paths.cloudflare_cdn_ips_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.cloudflare_cdn_ips_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "updated_at_utc": "2026-04-30T10:00:00Z",
+                "ttl_seconds": 86400,
+                "pending_carriers": [],
+                "entries": [
+                    {
+                        "ip": "104.16.1.10",
+                        "pop": "T2",
+                        "carrier_asn": 4134,
+                        "carrier_tag": "CT",
+                        "slot": 1,
+                        "p50_ms": 50.0,
+                        "p90_ms": 60.0,
+                        "loss_ratio": 0.0,
+                        "score_ms": 54.0,
+                    },
+                    {
+                        "ip": "104.16.2.10",
+                        "pop": "T2",
+                        "carrier_asn": 4134,
+                        "carrier_tag": "CT",
+                        "slot": 2,
+                        "p50_ms": 150.0,
+                        "p90_ms": 160.0,
+                        "loss_ratio": 0.0,
+                        "score_ms": 154.0,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy = cdn_ip_refresh.read_preferred_ip_cache(host.container)
+    assert legacy is not None
+    # 旧 v1 score_ms（越小越好）必须重算为 0-100 综合分（越大越好），不能反转顺序。
+    assert 0.0 <= legacy.entries[1].score < legacy.entries[0].score <= 100.0
+    assert legacy.entries[0].ttfb_ms is None
+
+    # 本轮直接 429 走旧缓存兜底时，slot 1 仍是 50ms 节点，不能被旧 score_ms 反转成 150ms 在前。
+    host.state_store.save_globalping_token(SecretStr(_GLOBALPING_TOKEN))
+    host.globalping.fail_on_call = 1
+    fallback = cdn_ip_refresh.refresh_preferred_cdn_ips(
+        host.container, sni="node.example.com", max_candidates=6
+    )
+    assert [(e.slot, e.ip) for e in fallback.entries] == [
+        (1, "104.16.1.10"),
+        (2, "104.16.2.10"),
+    ]
+
+    host.globalping.fail_on_call = None
+    host.globalping.http_failed_ips.add("104.16.1.10")
+    report = cdn_ip_refresh.refresh_preferred_cdn_ips(
+        host.container, sni="node.example.com", max_candidates=6
+    )
+    assert "104.16.1.10" not in {entry.ip for entry in report.entries}
+    assert all(entry.ttfb_ms is not None for entry in report.entries)
 
 
 def test_refresh_ignores_a_negative_retry_after_header(tmp_path: Path) -> None:

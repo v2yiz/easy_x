@@ -14,7 +14,7 @@ from easy_x.adapters.core_installer import ArchName, CoreInstallResult, CoreName
 from easy_x.adapters.fs import AtomicFileStore
 from easy_x.adapters.host_init import _PORT_LINE_RE
 from easy_x.adapters.lock import FlockLockProvider
-from easy_x.domain.cdn_ip_pool import TcpProbeSample
+from easy_x.domain.cdn_ip_pool import HttpProbeSample, TcpProbeSample
 from easy_x.domain.constants import (
     INSTALL_PROGRESS_SCHEMA_VERSION,
     PORT_LOCAL_CDN_BACKEND,
@@ -38,7 +38,7 @@ from easy_x.ports.cloud import (
     DnsRecord,
     ZoneSettingsSnapshot,
 )
-from easy_x.ports.probe import GlobalpingQuota, TcpProbeRequest
+from easy_x.ports.probe import GlobalpingQuota, HttpProbeRequest, TcpProbeRequest
 from easy_x.ports.system import CommandResult, HttpResponse
 from easy_x.workflows import (
     host_init,
@@ -766,14 +766,30 @@ class _Globalping:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[int, ...]]] = []
+        self.http_calls: list[tuple[str, str, tuple[int, ...]]] = []
+        self.http_failed_ips: set[str] = set()
         self.remaining: int | None = 500
         self.reset_seconds: int | None = None
         # 按调用顺序覆盖“本次提交后剩余额度”，模拟共享额度被动下降的真实跳变。
         self.remaining_plan: list[int] | None = None
-        # 第 N 次调用（1 起）抛这个异常，模拟 429 或网络故障。
+        # 第 N 次总测量调用（1 起）抛这个异常，模拟 429 或网络故障。
         self.fail_on_call: int | None = None
         self.error: Exception = CloudApiError(
             "globalping POST /measurements returned http 429"
+        )
+        self._total_calls = 0
+
+    def _consume_quota(self, cost: int) -> GlobalpingQuota:
+        self._total_calls += 1
+        if self.fail_on_call is not None and self._total_calls == self.fail_on_call:
+            raise self.error
+        plan = self.remaining_plan
+        if plan is not None and self._total_calls <= len(plan):
+            self.remaining = plan[self._total_calls - 1]
+        elif self.remaining is not None:
+            self.remaining = max(0, self.remaining - cost)
+        return GlobalpingQuota(
+            remaining=self.remaining, limit=500, reset_seconds=self.reset_seconds
         )
 
     def measure_tcp(
@@ -784,14 +800,9 @@ class _Globalping:
         timeout_seconds: float = 30.0,
     ) -> tuple[tuple[TcpProbeSample, ...], GlobalpingQuota]:
         self.calls.append((request.target_ip, tuple(request.carrier_asns)))
-        if self.fail_on_call is not None and len(self.calls) == self.fail_on_call:
-            raise self.error
-        cost = len(request.carrier_asns) * request.probe_limit_per_carrier
-        plan = self.remaining_plan
-        if plan is not None and len(self.calls) <= len(plan):
-            self.remaining = plan[len(self.calls) - 1]
-        elif self.remaining is not None:
-            self.remaining = max(0, self.remaining - cost)
+        quota = self._consume_quota(
+            len(request.carrier_asns) * request.probe_limit_per_carrier
+        )
         octet = int(request.target_ip.rsplit(".", 1)[-1])
         samples = tuple(
             TcpProbeSample(
@@ -804,9 +815,33 @@ class _Globalping:
             )
             for asn in request.carrier_asns
         )
-        return samples, GlobalpingQuota(
-            remaining=self.remaining, limit=500, reset_seconds=self.reset_seconds
+        return samples, quota
+
+    def measure_http(
+        self,
+        request: HttpProbeRequest,
+        *,
+        token: SecretStr,
+        timeout_seconds: float = 30.0,
+    ) -> tuple[tuple[HttpProbeSample, ...], GlobalpingQuota]:
+        self.http_calls.append((request.target_ip, request.host, tuple(request.carrier_asns)))
+        quota = self._consume_quota(
+            len(request.carrier_asns) * request.probe_limit_per_carrier
         )
+        octet = int(request.target_ip.rsplit(".", 1)[-1])
+        ok = request.target_ip not in self.http_failed_ips
+        samples = tuple(
+            HttpProbeSample(
+                target_ip=request.target_ip,
+                carrier_asn=asn,
+                probe_city="",
+                probe_country="CN",
+                http_ok=ok,
+                ttfb_ms=float(octet) * 3.0 + 150.0 if ok else None,
+            )
+            for asn in request.carrier_asns
+        )
+        return samples, quota
 
 
 class _Host:

@@ -23,7 +23,7 @@ from easy_x.adapters.lock import FlockLockProvider, SystemClock
 from easy_x.adapters.mangle import TrafficCounters
 from easy_x.adapters.probe_log import PROBE_LOG_PREFIX
 from easy_x.cli.app import main
-from easy_x.domain.cdn_ip_pool import TcpProbeSample
+from easy_x.domain.cdn_ip_pool import HttpProbeSample, TcpProbeSample
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
     CERTBOT_LINEAGE_DIRECT,
@@ -48,7 +48,7 @@ from easy_x.ports.cloud import (
     DnsRecord,
     ZoneSettingsSnapshot,
 )
-from easy_x.ports.probe import GlobalpingQuota, TcpProbeRequest
+from easy_x.ports.probe import GlobalpingQuota, HttpProbeRequest, TcpProbeRequest
 from easy_x.ports.system import CommandResult, HttpResponse
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
@@ -785,6 +785,7 @@ class _Globalping:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[int, ...]]] = []
+        self.http_calls: list[tuple[str, str, tuple[int, ...]]] = []
         self.tokens: list[str] = []
         self.remaining: int | None = 500
         # 每次探测前跑一次：用来在探测进行中改动 state.json，模拟并发 edit-sub / uninstall。
@@ -794,6 +795,18 @@ class _Globalping:
         self.error: Exception = CloudApiError(
             "globalping POST /measurements returned http 429"
         )
+        self._total_calls = 0
+
+    def _consume_quota(self, cost: int, token: SecretStr) -> GlobalpingQuota:
+        if self.on_call is not None:
+            self.on_call()
+        self._total_calls += 1
+        self.tokens.append(token.reveal())
+        if self.fail_on_call is not None and self._total_calls == self.fail_on_call:
+            raise self.error
+        if self.remaining is not None:
+            self.remaining = max(0, self.remaining - cost)
+        return GlobalpingQuota(remaining=self.remaining, limit=500, reset_seconds=None)
 
     def measure_tcp(
         self,
@@ -802,15 +815,10 @@ class _Globalping:
         token: SecretStr,
         timeout_seconds: float = 30.0,
     ) -> tuple[tuple[TcpProbeSample, ...], GlobalpingQuota]:
-        if self.on_call is not None:
-            self.on_call()
         self.calls.append((request.target_ip, tuple(request.carrier_asns)))
-        self.tokens.append(token.reveal())
-        if self.fail_on_call is not None and len(self.calls) == self.fail_on_call:
-            raise self.error
-        cost = len(request.carrier_asns) * request.probe_limit_per_carrier
-        if self.remaining is not None:
-            self.remaining = max(0, self.remaining - cost)
+        quota = self._consume_quota(
+            len(request.carrier_asns) * request.probe_limit_per_carrier, token
+        )
         octet = int(request.target_ip.rsplit(".", 1)[-1])
         samples = tuple(
             TcpProbeSample(
@@ -823,9 +831,32 @@ class _Globalping:
             )
             for asn in request.carrier_asns
         )
-        return samples, GlobalpingQuota(
-            remaining=self.remaining, limit=500, reset_seconds=None
+        return samples, quota
+
+    def measure_http(
+        self,
+        request: HttpProbeRequest,
+        *,
+        token: SecretStr,
+        timeout_seconds: float = 30.0,
+    ) -> tuple[tuple[HttpProbeSample, ...], GlobalpingQuota]:
+        self.http_calls.append((request.target_ip, request.host, tuple(request.carrier_asns)))
+        quota = self._consume_quota(
+            len(request.carrier_asns) * request.probe_limit_per_carrier, token
         )
+        octet = int(request.target_ip.rsplit(".", 1)[-1])
+        samples = tuple(
+            HttpProbeSample(
+                target_ip=request.target_ip,
+                carrier_asn=asn,
+                probe_city="",
+                probe_country="CN",
+                http_ok=True,
+                ttfb_ms=float(octet) * 3.0 + 150.0,
+            )
+            for asn in request.carrier_asns
+        )
+        return samples, quota
 
 
 class _Http:
