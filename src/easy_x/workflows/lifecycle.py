@@ -244,6 +244,7 @@ def apply_cloud(
     aws_secret_access_key: SecretStr | None = None,
     confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
     retry_zone_setting: Callable[[str], None] | None = None,
+    on_warning: Callable[[str], None] | None = None,
 ) -> State:
     """Converge the cloud DNS, ruleset and distribution records onto the current host."""
     with container.lock.acquire(container.paths.runtime_write_lock):
@@ -363,7 +364,14 @@ def apply_cloud(
             )
         store.save_state(state)
         try:
-            verify_public_deployment(container, state)
+            # 仅当调用方提供告警通道（如 CLI apply-cloud）时将 403 降级告警，避免无 sink
+            # 时静默放过；405（Transform Rule 缺失）等明确故障始终硬失败。
+            verify_public_deployment(
+                container,
+                state,
+                retry_zone_setting=retry_zone_setting,
+                on_grpc_403_warning=on_warning,
+            )
         except VerificationError as exc:
             raise VerificationError(
                 f"{exc}；云端已收敛，本机服务未就绪时先执行 sudo easy_x apply 再重跑 apply-cloud"

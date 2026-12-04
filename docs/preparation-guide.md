@@ -80,6 +80,13 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
 
 ![Cloudflare Token Zone policy 配置示意图](img/cloudflare/cloudflare-api-token-easy-x.svg)
 
+### 2.3 Cloudflare 控制台必选项（模式 3）
+
+模式 3 经 Cloudflare 橙云代理 VLESS XHTTP 流量，安装前请在目标 Zone 控制台确认以下两项设置（`easy_x` 不修改 Zone 级开关）：
+
+1. **SSL/TLS → Overview**：将加密模式设为 **Full (strict)**（安装与 `apply-cloud` 会自动校验）。
+2. **Network → gRPC**：将开关设为 **On**（新域名默认关闭；关闭状态下 Cloudflare 会直接对 XHTTP 流式请求返回 `403`，公网验收阶段会通过 HTTP/2 gRPC 探活校验并提示，使用 `--verify-public` 时若未开启会导致本次安装验收失败并回滚；若 Zone 启用了严格 WAF / Bot Fight 规则，建议为 `/__easy_x_404_check__` 放行或跳过相应规则以免误拦探活，具体动作可用性视套餐而定）。
+
 ## 3. AWS 凭证准备（模式 2）
 
 模式 2 使用 AWS CloudFront 与 AWS Certificate Manager (ACM) 证书。AWS 密钥仅在当前进程内存中使用，安装后本机内置 985 GiB 月度流量熔断保护。

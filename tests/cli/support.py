@@ -182,6 +182,7 @@ class _Runner:
         self.bootstrap_returncode = 0
         self.bootstrap_stdout = ""
         self.bootstrap_stderr = ""
+        self.grpc_probe_status = 404
 
     def run(
         self,
@@ -209,6 +210,8 @@ class _Runner:
             return CommandResult(0, "".join(f"port {port}\n" for port in self.sshd_ports), "")
         if args[1:] == ("x25519",):
             return CommandResult(0, _REALITY_STDOUT, "")
+        if args[0] == "curl" and "Content-Type: application/grpc" in args:
+            return CommandResult(0, str(self.grpc_probe_status), "")
         return CommandResult(0, "", "")
 
 class _Systemd:

@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.14.2 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.14.3 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`。
@@ -46,7 +46,7 @@ sudo easy_x apply-cloud
 - **模式 2**：同步回源 `A` 记录，以云端现状收敛 ACM 证书与 CloudFront 分发（等待 `Deployed`，上限 900 秒）并更新订阅 `CNAME`。
 - **模式 3**：校验 Zone SSL/TLS 为 `Full (strict)`，同步橙云 `A` 记录与 `X-Easy-X-Origin-Key` Transform Rule。
 
-收敛完成后自动执行公网探活验收（订阅模式校验无效 Token 返回 `403`，单节点模式校验未知路径返回 `404`）。
+收敛完成后自动执行公网探活验收（订阅模式校验无效 Token 返回 `403`，单节点模式校验未知路径返回 `404`；模式 3 另经 HTTP/2 探活验证 Cloudflare **Network → gRPC** 已开启）。
 
 ## 2. 常用命令速查表
 
@@ -197,6 +197,7 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 | **`systemctl` 超时** | 执行 `systemctl status <unit>` 与 `journalctl -u <unit> -n 50` 定位卡点，服务恢复后重跑 `sudo easy_x apply`。 |
 | **CloudFront 返回 502** | 检查安全组 TCP `443` 放行，执行 `sudo easy_x renew-cert` 核对源站证书。 |
 | **CDN 回源返回 503** | 触发本机月度流量熔断，执行 `sudo easy_x status` 查看配额，日常先切换至直连节点。 |
+| **模式 3 CDN 节点连不上 / gRPC 探活报 403 或 405** | 报 `403` 时先确认 Cloudflare 控制台 **Network → gRPC** 已设为 **On**，已开启仍报 403 则为安全规则拦截（WAF / Bot Fight / 速率限制），可为 `/__easy_x_404_check__` 放行或跳过相应规则；报 `405` 时说明未收到源站头注入，执行 `sudo easy_x apply-cloud` 重建 Transform Rule 并复核。 |
 | **模式 3 优选额度不足** | Globalping 认证额度为 500 tests/小时，等待窗口重置后由 2 小时定时器自动续跑或手动执行 `sudo easy_x refresh-ips`。 |
 | **Reality 直连回落伪装站** | 核对服务端与客户端时间同步（`timedatectl status`），保持两端时钟偏差在 2 分钟内。 |
 | **订阅返回 403 / 404** | 403 核对 Token，404 核对路径（`/subscribe` 或 `/sub`），执行 `sudo easy_x show` 获取正确链接。 |

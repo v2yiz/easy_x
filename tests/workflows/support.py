@@ -154,6 +154,7 @@ class _Runner:
         }
         # Debian and Ubuntu images ship the implicit ``Port 22``; ``sshd -T`` reports it.
         self.sshd_base_ports: tuple[int, ...] = (_SSHD_DEFAULT_PORT,)
+        self.grpc_probe_status: int = 404
         self._store = store
         self._sysctl_file = sysctl_file
         self._ufw_defaults = ufw_defaults
@@ -312,6 +313,8 @@ class _Runner:
         binary = Path(args[0]).name
         if binary == "xray" and args[1:] == ("x25519",):
             return CommandResult(0, _REALITY_STDOUT, "")
+        if binary == "curl" and "Content-Type: application/grpc" in args:
+            return CommandResult(0, str(self.grpc_probe_status), "")
         return CommandResult(0, "", "")
 
     def count(self, *prefix: str) -> int:

@@ -846,7 +846,9 @@ def run_install(
             verify_local_deployment(container, state)
             notify("已完成：本地部署校验")
             if request.verify_public:
-                verify_public_deployment(container, state)
+                verify_public_deployment(
+                    container, state, retry_zone_setting=retry_zone_setting
+                )
                 notify("已完成：公网部署校验")
             store.save_cf_token(request.cf_token)
             # 只有真正会用上优选的模式才落盘 Globalping Token：模式 3 不部署订阅时全流程用不到它。

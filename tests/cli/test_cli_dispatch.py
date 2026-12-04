@@ -246,6 +246,25 @@ def test_apply_cloud_converges_the_zone(tmp_path: Path) -> None:
     assert json.loads(out)["cloudflare_zone_id"] == "zone-1"
 
 
+def test_apply_cloud_reports_a_grpc_403_as_a_warning_instead_of_failing(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode2_state())
+    host.runner.grpc_probe_status = 403
+
+    code, out, err = _run(
+        ["apply-cloud", "--json"],
+        host=host,
+        env={"EASY_X_CF_TOKEN": _CF_TOKEN},
+    )
+
+    # 严格 WAF 或未开 gRPC 不打红云端已收敛的部署：降级为告警，但必须真的回给调用方。
+    assert code == 0, err
+    warnings = json.loads(out)["warnings"]
+    assert warnings and "Network → gRPC" in warnings[0]
+
+
 def test_apply_cloud_waits_for_the_deployment_and_repairs_the_certificate(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_state(

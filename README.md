@@ -38,7 +38,7 @@ Host *
 
 > [!NOTE]
 > - **模式 2**：使用 AWS CloudFront（`PriceClass_100`），内置 985 GiB 月度下行流量熔断保护，对齐免费额度。
-> - **模式 3**：通过 Cloudflare 橙云转发备选链路，Zone SSL/TLS 需设为 `Full (strict)`；部署订阅且配置 Globalping Token 后自动启用官方段交集抽样 + 本地 H2 预检 + 三网 IP 精选（优选只服务订阅产物，未部署订阅时不探测、不装定时器）。
+> - **模式 3**：通过 Cloudflare 橙云转发备选链路，Zone 需设为 `Full (strict)` 并开启 `Network → gRPC`；部署订阅且配置 Globalping Token 后自动启用官方段交集抽样 + 本地 H2 预检 + 三网 IP 精选（优选只服务订阅产物，未部署订阅时不探测、不装定时器）。
 
 ## 一键安装
 

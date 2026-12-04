@@ -1,6 +1,6 @@
 """Post-change acceptance: local deployment probes plus the public edge check."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from easy_x.domain.constants import (
@@ -19,6 +19,18 @@ from easy_x.workflows.container import CADDY_UNIT, ServiceContainer
 
 _SUBSCRIBE_PROBE = "/subscribe?token=invalid"
 _NOT_FOUND_PROBE = "/__easy_x_404_check__"
+_GRPC_PROBE_CONTENT_TYPE = "Content-Type: application/grpc"
+_GRPC_PROBE_USER_AGENT = "easy_x/grpc-probe"
+_GRPC_PROBE_TIMEOUT_SECONDS = 10.0
+_CF_ORIGIN_ERROR_STATUSES = frozenset({502, 520, 521, 522, 523, 524, 525, 526})
+_GRPC_DISABLED_MESSAGE = (
+    "公网 gRPC 探活返回 403：请先确认 Cloudflare 控制台 Network → gRPC 已设为 On；"
+    "若已开启，则可能被安全规则拦截（WAF / Bot Fight / 速率限制），"
+    "请为 /__easy_x_404_check__ 放行或跳过相应规则"
+)
+_GRPC_MISSING_ORIGIN_HEADER_MESSAGE = (
+    "未收到源站头注入（状态 405）：请检查 Cloudflare Transform Rule 是否存在或已更新"
+)
 _SITE_PORTS: Mapping[ProtocolId, int] = {
     ProtocolId.REALITY: PORT_LOCAL_REALITY_CAMOUFLAGE,
     ProtocolId.REALITY_CLOUDFRONT: PORT_LOCAL_REALITY_CAMOUFLAGE,
@@ -158,16 +170,75 @@ def verify_local_deployment(
     return VerificationReport(checks=tuple(checks))
 
 
+@dataclass(frozen=True)
+class _GrpcProbeResult:
+    """Outcome of one HTTP/2 gRPC-typed probe through Cloudflare."""
+
+    ok: bool
+    detail: str
+    is_403: bool = False
+
+
+def _probe_cloudflare_grpc(container: ServiceContainer, host: str) -> _GrpcProbeResult:
+    """Send one HTTP/2 gRPC-typed POST through Cloudflare without the origin guard header.
+
+    不带 X-Easy-X-Origin-Key：返回 404 同时证明 Cloudflare 已放行 gRPC 且 Transform Rule
+    正确注入了源站头；未注入源站头时 Caddy 会落入伪装站 POST 守卫返回 405。
+    Cloudflare 在未开 gRPC 与 WAF 拦截时均可能返回 HTML 403，因此统一按 403 处理并允许重试。
+    """
+    result = container.runner.run(
+        [
+            "curl",
+            "--http2",
+            "-sS",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "--max-time",
+            str(int(_GRPC_PROBE_TIMEOUT_SECONDS)),
+            "-A",
+            _GRPC_PROBE_USER_AGENT,
+            "-X",
+            "POST",
+            "-H",
+            _GRPC_PROBE_CONTENT_TYPE,
+            f"https://{host}{_NOT_FOUND_PROBE}",
+        ],
+        timeout=_GRPC_PROBE_TIMEOUT_SECONDS + 5.0,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or f"curl 退出码 {result.returncode}"
+        return _GrpcProbeResult(False, detail)
+    status_text = result.stdout.strip()
+    if not status_text.isdigit():
+        return _GrpcProbeResult(False, f"无法解析状态码 {status_text!r}")
+    status = int(status_text)
+    if status == 403:
+        return _GrpcProbeResult(False, _GRPC_DISABLED_MESSAGE, is_403=True)
+    if status == 405:
+        return _GrpcProbeResult(False, _GRPC_MISSING_ORIGIN_HEADER_MESSAGE)
+    if status in _CF_ORIGIN_ERROR_STATUSES:
+        return _GrpcProbeResult(
+            False,
+            f"状态 {status}（Cloudflare 回源失败，请检查安全组 443、Caddy 服务与源站证书）",
+        )
+    return _GrpcProbeResult(status == 404, f"状态 {status}")
+
+
 def verify_public_deployment(
     container: ServiceContainer,
     state: State,
     *,
     expected_cert_sha256: str | None = None,
+    retry_zone_setting: Callable[[str], None] | None = None,
+    on_grpc_403_warning: Callable[[str], None] | None = None,
 ) -> VerificationReport:
     """Assert the public edge rejects an invalid token, or still serves the node site.
 
     已部署订阅时要求带无效 Token 拿 403，验 Token 守卫；未部署订阅时只要求公网入口可达
-    （未知路径 404），验 CDN 到源站的链路没被切断。
+    （未知路径 404），验 CDN 到源站的链路没被切断。模式 3 另经 HTTP/2 探活同时验证
+    Cloudflare Zone 已开启 gRPC 且 Transform Rule 源站头注入生效。
     """
     spec = get_topology(state.protocol)
     if spec.cdn_provider == "cloudflare":
@@ -199,6 +270,19 @@ def verify_public_deployment(
         checks.append((name, response.status == expected, f"状态 {response.status}"))
     except EasyXError as exc:
         checks.append((name, False, str(exc)))
+    if spec.cdn_provider == "cloudflare" and spec.cdn_transport == "xhttp":
+        probe = _probe_cloudflare_grpc(container, host)
+        retried = False
+        if probe.is_403 and retry_zone_setting is not None:
+            retry_zone_setting(probe.detail)
+            probe = _probe_cloudflare_grpc(container, host)
+            retried = True
+        detail = "重试后 404" if retried and probe.ok else probe.detail
+        if probe.is_403 and on_grpc_403_warning is not None:
+            on_grpc_403_warning(detail)
+            checks.append(("public_cloudflare_grpc", True, f"已告警降级：{detail}"))
+        else:
+            checks.append(("public_cloudflare_grpc", probe.ok, detail))
     _raise_on_failure(checks, "公网验收失败")
     return VerificationReport(checks=tuple(checks))
 

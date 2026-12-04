@@ -23,7 +23,7 @@
 
 - **模式 1（纯 Reality）**：Xray 监听 `443`，合法 Reality 握手走直连；其余流量回落 `127.0.0.1:9443` 的 Caddy，按 SNI 分流伪装站（`easy_x` 证书）与订阅站（`easy_x-cdn` 证书）。
 - **模式 2（Reality + CloudFront）**：Xray 监听 `443`，非 Reality 握手回落 `127.0.0.1:9443` 的 Caddy；校验 `X-Easy-X-Origin-Key` 后反代至 `127.0.0.1:10086` 的 VLESS WS 入站，其余流量展示伪装站。
-- **模式 3（Reality + CloudFlare）**：同单 `443` 回落架构，Caddy 双证书隔离直连与橙云节点域名，校验 Transform Rule 注入的 `X-Easy-X-Origin-Key` 后经 `h2c` 反代至 `127.0.0.1:10086` 的 VLESS XHTTP 入站。配置 Globalping Token 且部署订阅后，从 Cloudflare 官方 IPv4 段（`/client/v4/ips`，兜底 `ips-v4`）与三档已知优选段求交集并排除回源段 `162.158.0.0/16`，本机并发预检 `SNI + ALPN h2`（冷启动预检 72 个、日常 54 个，各保留 48/36 个送测），由 `easy_x-cloudflare-ip-refresh.timer` 每 2 小时从大陆三网（`AS4134/AS4837/AS9808`）探测，剔除丢包 >20% 候选后按 `0.6×p50 + 0.4×p90 + 15.0×loss_ratio` 各取前 2，写入 `/var/lib/easy_x/cloudflare-cdn-ips.json`（24h TTL），客户端渲染去重后汇聚至 `CDN-AUTO` 组。
+- **模式 3（Reality + CloudFlare）**：同单 `443` 回落架构，Caddy 双证书隔离直连与橙云节点域名，校验 Transform Rule 注入的 `X-Easy-X-Origin-Key` 后经 `h2c` 反代至 `127.0.0.1:10086` 的 VLESS XHTTP 入站。Cloudflare 控制台需设为 `Full (strict)` 并开启 **Network → gRPC**（公网验收通过不带源站头的 HTTP/2 gRPC 探活同时验证 gRPC 放行与 Transform Rule 注入）。配置 Globalping Token 且部署订阅后，从 Cloudflare 官方 IPv4 段（`/client/v4/ips`，兜底 `ips-v4`）与三档已知优选段求交集并排除回源段 `162.158.0.0/16`，本机并发预检 `SNI + ALPN h2`（冷启动预检 72 个、日常 54 个，各保留 48/36 个送测），由 `easy_x-cloudflare-ip-refresh.timer` 每 2 小时从大陆三网（`AS4134/AS4837/AS9808`）探测，剔除丢包 >20% 候选后按 `0.6×p50 + 0.4×p90 + 15.0×loss_ratio` 各取前 2，写入 `/var/lib/easy_x/cloudflare-cdn-ips.json`（24h TTL），客户端渲染去重后汇聚至 `CDN-AUTO` 组。
 ## 2. 安全边界与资源归属
 
 - **SSRF 防护**：服务端路由统一引用 `domain/constants.py` 中的 12 条 `PRIVATE_IPV4_CIDRS`（回环、私网、CGNAT、链路本地、多播与保留段）与 `::/0` 进行出口阻断；外部聚合节点的 IPv4 字面量执行同一 CIDR 校验。

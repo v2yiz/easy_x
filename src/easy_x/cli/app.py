@@ -67,7 +67,7 @@ from easy_x.workflows._common import listening_tcp_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.14.2"
+DEFAULT_VERSION = "0.14.3"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -594,6 +594,7 @@ def _cmd_apply_cloud(
         )
         if aws_key_id is None and aws_secret is not None:
             aws_key_id = prompt_text(io, "AWS Access Key ID")
+    warnings: list[str] = []
     state = lifecycle.apply_cloud(
         container,
         cf_token=_env_secret(io, CF_TOKEN_ENV),
@@ -601,6 +602,7 @@ def _cmd_apply_cloud(
         aws_secret_access_key=aws_secret,
         confirm_takeover=partial(_confirm_dns_takeover, io),
         retry_zone_setting=partial(prompt_zone_setting_retry, io) if io.is_tty() else None,
+        on_warning=warnings.append,
     )
     if args.json:
         _write_json(
@@ -610,6 +612,7 @@ def _cmd_apply_cloud(
                 "cloudflare_zone_id": state.cloudflare_zone_id,
                 "cf_node_domain": state.cf_node_domain,
                 "aws_cloudfront_distribution_id": state.aws_cloudfront_distribution_id,
+                "warnings": warnings,
             },
         )
         return 0
@@ -626,6 +629,7 @@ def _cmd_apply_cloud(
             f"云端已收敛：{state.protocol.value}",
             f"Cloudflare Zone：{state.cloudflare_zone_id}",
             *domains,
+            *(f"警告：{warning}" for warning in warnings),
         ],
     )
     return 0
