@@ -23,31 +23,12 @@ class UninstallReport:
     local_rollback: RollbackReport
 
 
-def _delete_gcore_owned(
-    label: str,
-    action: Callable[[], None],
-    *,
-    deleted: list[str],
-    errors: list[str],
-) -> None:
-    """Run one idempotent Gcore delete; an http 404 counts as already deleted."""
-    try:
-        action()
-        deleted.append(label)
-    except CloudApiError as exc:
-        if "404" in str(exc):
-            deleted.append(label)
-        else:
-            errors.append(f"{label} 删除失败：{exc}")
-
-
 def run_uninstall(
     container: ServiceContainer,
     *,
     cf_token: SecretStr | None = None,
     aws_access_key_id: str | None = None,
     aws_secret_access_key: SecretStr | None = None,
-    gcore_api_token: SecretStr | None = None,
     on_step: Callable[[str], None] | None = None,
 ) -> UninstallReport:
     """Delete the owned cloud resources, then revert every local step.
@@ -65,7 +46,7 @@ def run_uninstall(
         token = cf_token if cf_token is not None else store.load_cf_token()
         deleted: list[str] = []
         errors: list[str] = []
-        if spec.cdn_provider in {"cloudfront", "gcore"}:
+        if spec.cdn_provider == "cloudfront":
             names: tuple[str | None, ...] = (
                 state.cf_origin_domain,
                 state.subscription_domain,
@@ -113,44 +94,6 @@ def run_uninstall(
                     notify("已完成：Cloudflare Transform Rule 删除")
                 except CloudApiError as exc:
                     errors.append(f"cloudflare:ruleset:{ruleset_id} 删除失败：{exc}")
-        if spec.cdn_provider == "gcore":
-            if gcore_api_token is None:
-                errors.append(
-                    "缺少 Gcore API Token，跳过 Gcore 资源清理（"
-                    f"resource_id={state.gcore_cdn_resource_id}, "
-                    f"cert_id={state.gcore_edge_cert_id}, "
-                    f"group_id={state.gcore_origin_group_id}）；"
-                    "设置 EASY_X_GCORE_API_TOKEN 后重跑 sudo easy_x uninstall"
-                )
-                notify("已跳过：缺少 Gcore API Token，未清理 Gcore 资源")
-            else:
-                notify("开始：删除 Gcore CDN Resource、边缘证书与 Origin Group")
-                gcore_token = gcore_api_token
-                resource_id = state.gcore_cdn_resource_id
-                cert_id = state.gcore_edge_cert_id
-                group_id = state.gcore_origin_group_id
-                if resource_id is not None:
-                    _delete_gcore_owned(
-                        f"gcore:cdn_resource:{resource_id}",
-                        lambda: container.gcore.delete_cdn_resource(gcore_token, resource_id),
-                        deleted=deleted,
-                        errors=errors,
-                    )
-                if cert_id is not None:
-                    _delete_gcore_owned(
-                        f"gcore:edge_cert:{cert_id}",
-                        lambda: container.gcore.delete_edge_certificate(gcore_token, cert_id),
-                        deleted=deleted,
-                        errors=errors,
-                    )
-                if group_id is not None:
-                    _delete_gcore_owned(
-                        f"gcore:origin_group:{group_id}",
-                        lambda: container.gcore.delete_origin_group(gcore_token, group_id),
-                        deleted=deleted,
-                        errors=errors,
-                    )
-                notify("已完成：Gcore 资源删除")
         aws_key = aws_access_key_id.strip() if aws_access_key_id else None
         credentials = (
             (aws_key, aws_secret_access_key)

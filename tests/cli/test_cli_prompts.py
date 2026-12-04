@@ -37,7 +37,6 @@ _CLOUDFLARE_ANSWERS = [
     "edge",
     "main",
     _OWNER_TOKEN,
-    "",  # CDN 优选前缀：随机默认
     "203.0.113.10",
     "",  # 定时重启策略：默认每天凌晨 4 点
 ]
@@ -94,7 +93,7 @@ def _install(
 def test_install_cloudflare_hides_secrets(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
-    code, out, err, _ = _install(host, _CLOUDFLARE_ANSWERS, [_CF_TOKEN])
+    code, out, err, _ = _install(host, _CLOUDFLARE_ANSWERS, [_CF_TOKEN, ""])
     assert code == 0, err or out
     assert _CF_TOKEN not in out
     assert _CF_TOKEN not in err
@@ -130,7 +129,7 @@ def test_install_asks_before_taking_over_a_foreign_dns_record(
     host = _Host(tmp_path / "root")
     _init_host(host)
     host.cloudflare.foreign = {"node.example.com"}
-    code, out, err, io = _install(host, [*_CLOUDFLARE_ANSWERS, answer], [_CF_TOKEN])
+    code, out, err, io = _install(host, [*_CLOUDFLARE_ANSWERS, answer], [_CF_TOKEN, ""])
     assert code == expected_code, err or out
     assert any(
         "node.example.com" in message and "接管并覆盖为 203.0.113.10" in message
@@ -153,7 +152,7 @@ def test_install_requires_a_terminal(tmp_path: Path) -> None:
 
 def test_install_auto_initializes_uninitialized_host(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    code, out, err, _ = _install(host, ["2", *_CLOUDFLARE_ANSWERS], [_CF_TOKEN])
+    code, out, err, _ = _install(host, ["2", *_CLOUDFLARE_ANSWERS], [_CF_TOKEN, ""])
     assert code == 0, err or out
     marker = host.state_store.load_host_init_marker()
     assert marker is not None
@@ -278,7 +277,7 @@ def test_install_text_output_discloses_the_subscription_links(tmp_path: Path) ->
         ["install"],
         container=host.container,
         is_root=lambda: True,
-        io=_FakeIO(tty=True, lines=[*_CLOUDFLARE_ANSWERS, ""], secrets=[_CF_TOKEN]),
+        io=_FakeIO(tty=True, lines=[*_CLOUDFLARE_ANSWERS, ""], secrets=[_CF_TOKEN, ""]),
         stdout=out,
         stderr=err,
     )

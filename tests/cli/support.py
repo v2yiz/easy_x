@@ -17,17 +17,15 @@ from easy_x.adapters.lock import FlockLockProvider, SystemClock
 from easy_x.adapters.mangle import TrafficCounters
 from easy_x.adapters.probe_log import PROBE_LOG_PREFIX
 from easy_x.cli.app import main
+from easy_x.domain.cdn_ip_pool import TcpProbeSample
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
     CERTBOT_LINEAGE_DIRECT,
-    CF_MANAGED_COMMENT,
-    GCORE_ACME_NS_RECORDS,
     INSTALL_PROGRESS_SCHEMA_VERSION,
     PORT_PUBLIC_HTTPS,
     STATE_SCHEMA_VERSION,
 )
 from easy_x.domain.errors import CloudApiError, ConfigError
-from easy_x.domain.gcore_ip_pool import TcpProbeSample
 from easy_x.domain.models import (
     InstallProgress,
     SecretStr,
@@ -42,11 +40,6 @@ from easy_x.ports.cloud import (
     CertbotCertInfo,
     CloudFrontDistribution,
     DnsRecord,
-    GcoreCdnResource,
-    GcoreEdgeCertStatus,
-    GcoreOriginGroup,
-    GcoreOriginIpList,
-    GcoreWaitResult,
     ZoneSettingsSnapshot,
 )
 from easy_x.ports.probe import GlobalpingQuota, TcpProbeRequest
@@ -60,11 +53,7 @@ _TEMPLATES = _REPO_ROOT / "src" / "easy_x" / "templates"
 
 _CF_TOKEN = "cf-token-abcdefghijklmnopqrst"
 
-_GCORE_TOKEN = "gcore-token-2026-abcdef"
-
 _GLOBALPING_TOKEN = "globalping-token-2026"
-
-_GCORE_ACCOUNT_CNAME = "cl-test.gcdn.co"
 
 _OWNER_TOKEN = "owner-token-1234"
 
@@ -435,6 +424,13 @@ class _Cloudflare:
         self.zones: tuple[tuple[str, str], ...] = (("zone-1", "example.com"),)
         # 依次读出：模拟操作者在重试提示期间把 SSL 模式改回 strict。
         self.ssl_mode_sequence: list[str] = []
+        self.official_ipv4_cidrs: tuple[str, ...] = (
+            "103.21.244.0/22",
+            "104.16.0.0/13",
+            "172.64.0.0/13",
+            "188.114.96.0/20",
+        )
+        self.h2_rejected_ips: set[str] = set()
 
     def verify_token_and_zone(self, token: SecretStr, zone_name: str) -> str:
         self._calls.add("cloudflare.verify")
@@ -529,29 +525,21 @@ class _Cloudflare:
     ) -> None:
         self._calls.add(f"cloudflare.delete_rule:{ruleset_id}")
 
-    def ensure_ns_delegation(
+    def fetch_official_ipv4_cidrs(self) -> tuple[str, ...]:
+        self._calls.add("cloudflare.official_ipv4_cidrs")
+        return self.official_ipv4_cidrs
+
+    def filter_tls_h2_candidates(
         self,
-        token: SecretStr,
-        zone_id: str,
+        ips: Sequence[str],
         *,
-        name: str,
-        nameservers: Sequence[str],
-        ttl: int = 1,
-        comment: str = CF_MANAGED_COMMENT,
-    ) -> tuple[DnsRecord, ...]:
-        self._calls.add(f"cloudflare.ns_delegation:{name}")
-        return tuple(
-            DnsRecord(
-                id=f"rec-{name}-{index}",
-                record_type="NS",
-                name=name,
-                content=target,
-                proxied=False,
-                ttl=ttl,
-                comment=comment,
-            )
-            for index, target in enumerate(nameservers)
-        )
+        sni: str,
+        limit: int,
+        timeout: float = 1.5,
+    ) -> tuple[str, ...]:
+        self._calls.add(f"cloudflare.filter_tls_h2:{sni}:{limit}")
+        accepted = [ip for ip in ips if ip not in self.h2_rejected_ips]
+        return tuple(accepted[:limit])
 
 class _CloudFront:
     def __init__(self, calls: _Calls) -> None:
@@ -687,170 +675,6 @@ class _Certbot:
         return expected_sha256
 
 
-class _Gcore:
-    """GcoreGateway double: canned IDs, captured tokens and an optional never-ready wait."""
-
-    def __init__(self) -> None:
-        self.calls: list[str] = []
-        self.deleted: list[str] = []
-        self.tokens: list[str] = []
-        self.resources: dict[int, GcoreCdnResource] = {}
-        self.origin_groups: dict[int, GcoreOriginGroup] = {}
-        self.issued_certs: set[int] = set()
-        self.account_cname = _GCORE_ACCOUNT_CNAME
-        self.cert_id = 9001
-        self.origin_ipv4_cidrs: tuple[str, ...] = ("203.0.113.0/24",)
-        self.geofeed_csv = ""
-        self.ready = True
-
-    def verify_token_and_get_account_cname(self, token: SecretStr) -> str:
-        self.calls.append("verify")
-        self.tokens.append(token.reveal())
-        return self.account_cname
-
-    def fetch_dns_nameservers(self, token: SecretStr) -> tuple[str, ...]:
-        return GCORE_ACME_NS_RECORDS
-
-    def ensure_origin_group(
-        self, token: SecretStr, *, name: str, origin_domain: str, origin_port: int = 443
-    ) -> GcoreOriginGroup:
-        self.calls.append(f"origin_group:{name}")
-        for group in self.origin_groups.values():
-            if group.name == name:
-                return group
-        group = GcoreOriginGroup(
-            group_id=101, name=name, origin_domain=origin_domain, origin_port=origin_port
-        )
-        self.origin_groups[group.group_id] = group
-        return group
-
-    def list_origin_groups(self, token: SecretStr) -> tuple[GcoreOriginGroup, ...]:
-        return tuple(self.origin_groups.values())
-
-    def delete_origin_group(self, token: SecretStr, group_id: int) -> None:
-        if group_id not in self.origin_groups:
-            raise CloudApiError(f"gcore DELETE /cdn/origin_groups/{group_id} returned http 404")
-        del self.origin_groups[group_id]
-        self.deleted.append(f"gcore:origin_group:{group_id}")
-
-    def ensure_cdn_resource(
-        self,
-        token: SecretStr,
-        *,
-        user_cname: str,
-        origin_group_id: int,
-        origin_domain: str,
-        origin_header_name: str,
-        origin_header_secret: SecretStr,
-    ) -> GcoreCdnResource:
-        self.calls.append(f"cdn_resource:{user_cname}")
-        for resource in self.resources.values():
-            if resource.user_cname == user_cname:
-                return resource
-        resource = GcoreCdnResource(
-            resource_id=4242,
-            user_cname=user_cname,
-            account_cname=self.account_cname,
-            origin_group_id=origin_group_id,
-            status="processed",
-            ssl_enabled=True,
-            ssl_data=None,
-            origin_header_present=True,
-        )
-        self.resources[resource.resource_id] = resource
-        return resource
-
-    def get_cdn_resource(
-        self, token: SecretStr, resource_id: int
-    ) -> GcoreCdnResource | None:
-        return self.resources.get(resource_id)
-
-    def list_cdn_resources(self, token: SecretStr) -> tuple[GcoreCdnResource, ...]:
-        return tuple(self.resources.values())
-
-    def delete_cdn_resource(self, token: SecretStr, resource_id: int) -> None:
-        if resource_id not in self.resources:
-            raise CloudApiError(f"gcore DELETE /cdn/resources/{resource_id} returned http 404")
-        del self.resources[resource_id]
-        self.deleted.append(f"gcore:cdn_resource:{resource_id}")
-
-    def issue_edge_le_certificate(
-        self, token: SecretStr, resource_id: int, *, user_cname: str
-    ) -> GcoreEdgeCertStatus:
-        self.issued_certs.add(self.cert_id)
-        resource = self.resources.get(resource_id)
-        if resource is not None:
-            self.resources[resource_id] = replace(resource, ssl_data=self.cert_id)
-        return GcoreEdgeCertStatus(
-            cert_id=self.cert_id, status="PENDING", use_dns01_le_challenge=True
-        )
-
-    def get_edge_cert_status(
-        self, token: SecretStr, resource_id: int, *, cert_id: int | None = None
-    ) -> GcoreEdgeCertStatus:
-        return GcoreEdgeCertStatus(
-            cert_id=cert_id if cert_id is not None else self.cert_id,
-            status="ACTIVE" if self.ready else "PENDING",
-            use_dns01_le_challenge=True,
-        )
-
-    def retry_edge_le_certificate(
-        self, token: SecretStr, resource_id: int, *, cert_id: int, user_cname: str
-    ) -> GcoreEdgeCertStatus:
-        self.issued_certs.add(cert_id)
-        return GcoreEdgeCertStatus(
-            cert_id=cert_id, status="PENDING", use_dns01_le_challenge=True
-        )
-
-    def delete_edge_certificate(self, token: SecretStr, cert_id: int) -> None:
-        if cert_id not in self.issued_certs:
-            raise CloudApiError(f"gcore DELETE /cdn/sslData/{cert_id} returned http 404")
-        self.issued_certs.discard(cert_id)
-        self.deleted.append(f"gcore:edge_cert:{cert_id}")
-
-    def wait_edge_ready(
-        self,
-        token: SecretStr,
-        resource_id: int,
-        *,
-        user_cname: str,
-        cert_id: int,
-        max_attempts: int = 90,
-        interval_seconds: float = 10.0,
-        on_progress: Callable[[int, int, float, str], None] | None = None,
-    ) -> GcoreWaitResult:
-        status = "active" if self.ready else "processed"
-        if on_progress is not None:
-            on_progress(1, 1, 0.0, status)
-        return GcoreWaitResult(
-            ready=self.ready,
-            elapsed_seconds=0.0,
-            attempts=1,
-            resource_status=status,
-            cert_status="ACTIVE" if self.ready else "PENDING",
-            cert_id=cert_id,
-            warning=None if self.ready else "not ready",
-        )
-
-    def purge_resource_cache(
-        self, token: SecretStr, resource_id: int, *, paths: Sequence[str] = ()
-    ) -> None:
-        self.calls.append(f"purge:{resource_id}")
-
-    def fetch_origin_ip_list(self) -> GcoreOriginIpList:
-        return GcoreOriginIpList(
-            ipv4_cidrs=self.origin_ipv4_cidrs,
-            ipv6_cidrs=(),
-            fetched_at_utc="2026-05-01T12:00:00Z",
-        )
-
-    def fetch_public_edge_ips(self) -> tuple[str, ...]:
-        return ()
-
-    def fetch_geofeed_csv(self) -> str:
-        return self.geofeed_csv
-
-
 class _Globalping:
     """GlobalpingGateway double spending credits and returning one sample per carrier."""
 
@@ -860,6 +684,11 @@ class _Globalping:
         self.remaining: int | None = 500
         # 每次探测前跑一次：用来在探测进行中改动 state.json，模拟并发 edit-sub / uninstall。
         self.on_call: Callable[[], None] | None = None
+        # 第 N 次调用（1 起）抛这个异常，模拟 429 或网络故障。
+        self.fail_on_call: int | None = None
+        self.error: Exception = CloudApiError(
+            "globalping POST /measurements returned http 429"
+        )
 
     def measure_tcp(
         self,
@@ -872,6 +701,8 @@ class _Globalping:
             self.on_call()
         self.calls.append((request.target_ip, tuple(request.carrier_asns)))
         self.tokens.append(token.reveal())
+        if self.fail_on_call is not None and len(self.calls) == self.fail_on_call:
+            raise self.error
         cost = len(request.carrier_asns) * request.probe_limit_per_carrier
         if self.remaining is not None:
             self.remaining = max(0, self.remaining - cost)
@@ -946,7 +777,6 @@ class _Host:
         self.probe_log = _ProbeLog(self.calls)
         self.cloudflare = _Cloudflare(self.calls)
         self.cloudfront = _CloudFront(self.calls)
-        self.gcore = _Gcore()
         self.globalping = _Globalping()
         self.certbot = _Certbot(self.calls)
         # 已安装的主机总有证书 lineage：验收会校验指纹，缺失即视为故障。
@@ -973,7 +803,6 @@ class _Host:
             cloudflare=self.cloudflare,
             cloudfront=self.cloudfront,
             certbot=self.certbot,
-            gcore=self.gcore,
             globalping=self.globalping,
             host_root=root,
         )
@@ -1087,40 +916,6 @@ def _mode2_state() -> State:
         cloudflare_transform_ruleset_id="rs-1",
         cloudflare_transform_rule_id="rule-1",
     )
-
-def _mode4_state() -> State:
-    """Installed ``reality-gcore`` state: subscription domain doubles as the node domain."""
-    return State(
-        schema_version=STATE_SCHEMA_VERSION,
-        protocol=ProtocolId.REALITY_GCORE,
-        tcp_acceleration="bbr",
-        vps_public_ipv4="203.0.113.10",
-        cf_zone="example.com",
-        cloudflare_zone_id="zone-1",
-        sub_download_name="main",
-        owner_token=SecretStr(_OWNER_TOKEN),
-        subscription_config=_subscription_config(),
-        mihomo_template_snapshot=_mihomo_template(),
-        scheduled_reboot_enabled=False,
-        cf_node_domain="node.example.com",
-        cf_node_prefix="edge",
-        vless_uuid=_VLESS_UUID,
-        vless_path="/edge",
-        direct_domain="direct.example.com",
-        direct_node_name="direct-edge",
-        reality_private_key=SecretStr(_REALITY_PRIVATE_KEY),
-        reality_public_key=_REALITY_PUBLIC_KEY,
-        reality_short_id="ab12cd34",
-        subscription_domain="node.example.com",
-        cf_origin_domain="origin.example.com",
-        origin_header_secret=SecretStr(_ORIGIN_SECRET),
-        gcore_origin_group_id=101,
-        gcore_cdn_resource_id=4242,
-        gcore_cdn_cname=_GCORE_ACCOUNT_CNAME,
-        gcore_edge_cert_id=9001,
-        cdn_traffic_protection_gb=911,
-    )
-
 
 def _progress(steps: tuple[str, ...]) -> InstallProgress:
     return InstallProgress(

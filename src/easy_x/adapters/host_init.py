@@ -19,7 +19,6 @@ from easy_x.ports.system import CommandResult, CommandRunner, FileStore
 _MEMINFO_FILE = Path("/proc/meminfo")
 _SWAPS_FILE = Path("/proc/swaps")
 _PORT_LINE_RE = re.compile(r"(?m)^\s*Port\s+(\d+)\s*$", re.IGNORECASE)
-_JAIL_PORT_RE = re.compile(r"(?m)^\s*port\s*=\s*(\d+)\s*$")
 _SSH_UNIT = "ssh"
 _SSH_SOCKET_UNIT = "ssh.socket"
 # reload 后给 sshd 足够时间重新绑定（15 × 0.2s）；超时视为迁移失败并回滚。
@@ -49,12 +48,6 @@ _GRUB_PC_SKIP_WARNING = (
     "grub-pc 无法在非交互会话里确定引导盘：已按你的选择跳过写引导器（不改动磁盘，"
     "内核升级仍会 update-grub）；要补写引导器请执行 sudo dpkg-reconfigure grub-pc"
 )
-_IPV6_SETTINGS = (
-    "net.ipv6.conf.all.disable_ipv6 = 1",
-    "net.ipv6.conf.default.disable_ipv6 = 1",
-    "net.ipv6.conf.lo.disable_ipv6 = 1",
-)
-
 
 def _apt_detail(result: CommandResult) -> str:
     """The tail of apt output: dpkg names the failing package in its last lines."""

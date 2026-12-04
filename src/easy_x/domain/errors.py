@@ -28,6 +28,10 @@ class ExternalCommandError(EasyXError):
 class CloudApiError(EasyXError):
     """A cloud provider API call failed."""
 
+    def __init__(self, message: str, *, retry_after_seconds: int | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+
 
 class VerificationError(EasyXError):
     """Post-change verification did not confirm the expected end state."""

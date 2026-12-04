@@ -5,21 +5,19 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
 from easy_x.adapters.core_installer import resolve_local_arch
+from easy_x.domain.cdn_ip_pool import preferred_node_names
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
     CERTBOT_LINEAGE_DIRECT,
-    GCORE_ACME_NS_RECORDS,
     ORIGIN_KEY_HEADER,
 )
 from easy_x.domain.errors import (
-    CloudApiError,
     ConfigError,
     StateError,
     UserInputError,
     ValidationError,
     VerificationError,
 )
-from easy_x.domain.gcore_ip_pool import gcore_node_names
 from easy_x.domain.models import SecretStr, State
 from easy_x.domain.topology import ProtocolId, get_topology
 from easy_x.domain.validators import (
@@ -35,13 +33,13 @@ from easy_x.workflows._common import (
     reload_caddy,
     require_ssl_strict,
 )
+from easy_x.workflows.cdn_ip_refresh import load_preferred_cdn_endpoints
 from easy_x.workflows.container import (
     CADDY_UNIT,
     ServiceContainer,
     install_skyline_setup_unit,
     remove_skyline_setup_unit,
 )
-from easy_x.workflows.gcore_ips import load_gcore_cdn_endpoints
 from easy_x.workflows.install import direct_lineage_domains
 from easy_x.workflows.state_store import StateStore
 from easy_x.workflows.subscription_txn import (
@@ -170,7 +168,7 @@ def apply_local(
                 install_skyline_setup_unit(container)
             notify("已完成：Skyline Speeder 调优")
         if spec.traffic_guard:
-            # 0.12.x 的模式 4 没有这两个单元与 userinfo 文件：apply 负责补齐，
+            # 老版本没有这两个单元与 userinfo 文件：apply 负责补齐，
             # 否则旧节点升级后本机熔断静默不生效。
             ensure_sampling_units(container)
             seed_userinfo(container, state)
@@ -244,7 +242,6 @@ def apply_cloud(
     cf_token: SecretStr | None = None,
     aws_access_key_id: str | None = None,
     aws_secret_access_key: SecretStr | None = None,
-    gcore_api_token: SecretStr | None = None,
     confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
     retry_zone_setting: Callable[[str], None] | None = None,
 ) -> State:
@@ -313,124 +310,7 @@ def apply_cloud(
             container.cloudfront.wait_distribution_deployed(
                 key_id, aws_secret_access_key, distribution.distribution_id
             )
-        if spec.cdn_provider == "gcore":
-            origin_domain = state.cf_origin_domain
-            subscription_domain = state.subscription_domain
-            origin_secret = state.origin_header_secret
-            if origin_domain is None or subscription_domain is None:
-                raise StateError(f"{state.protocol.value} 缺少 Gcore 域名状态字段")
-            if origin_secret is None:
-                raise ConfigError(f"{state.protocol.value} 缺少源站头密钥")
-            if gcore_api_token is None:
-                raise ValidationError(
-                    f"{state.protocol.value} 需要 EASY_X_GCORE_API_TOKEN 才能收敛 Gcore"
-                )
-            account_cname = container.gcore.verify_token_and_get_account_cname(
-                gcore_api_token
-            )
-            container.cloudflare.upsert_dns_record(
-                token,
-                zone_id,
-                record_type="A",
-                name=origin_domain,
-                content=state.vps_public_ipv4,
-                proxied=False,
-                confirm_takeover=confirm_takeover,
-            )
-            container.cloudflare.upsert_dns_record(
-                token,
-                zone_id,
-                record_type="CNAME",
-                name=subscription_domain,
-                content=account_cname,
-                proxied=False,
-                confirm_takeover=confirm_takeover,
-            )
-            nameservers: tuple[str, ...] = ()
-            try:
-                nameservers = container.gcore.fetch_dns_nameservers(gcore_api_token)
-            except CloudApiError:
-                # 只有 CDN 权限的 Token 在这里 403；与 install 一致退回默认 NS，
-                # 不让一次 NS 读取失败把整个 apply-cloud 拦在鉴权错误上。
-                nameservers = ()
-            container.cloudflare.ensure_ns_delegation(
-                token,
-                zone_id,
-                name=f"_acme-challenge.{subscription_domain}",
-                nameservers=nameservers or GCORE_ACME_NS_RECORDS,
-            )
-            origin_group = container.gcore.ensure_origin_group(
-                gcore_api_token,
-                name=f"easy_x-{subscription_domain}",
-                origin_domain=origin_domain,
-            )
-            resource = container.gcore.ensure_cdn_resource(
-                gcore_api_token,
-                user_cname=subscription_domain,
-                origin_group_id=origin_group.group_id,
-                origin_domain=origin_domain,
-                origin_header_name=ORIGIN_KEY_HEADER,
-                origin_header_secret=origin_secret,
-            )
-            if resource.ssl_data is None:
-                edge_cert = container.gcore.issue_edge_le_certificate(
-                    gcore_api_token, resource.resource_id, user_cname=subscription_domain
-                )
-            else:
-                edge_cert = container.gcore.get_edge_cert_status(
-                    gcore_api_token, resource.resource_id, cert_id=resource.ssl_data
-                )
-            cert_id = edge_cert.cert_id
-            if cert_id is None:
-                raise StateError(f"{state.protocol.value} 缺少有效的边缘证书 ID")
-            if edge_cert.status == "CANCELLED":
-                raise CloudApiError(
-                    "Gcore 边缘证书处于 CANCELLED/FORBIDDEN 终态，已停止 force-retry；"
-                    "请先在 Gcore 控制台核对 Managed DNS 与 _acme-challenge NS 委派，"
-                    "清理残留后再跑 apply-cloud"
-                )
-            if edge_cert.status == "FAILED":
-                # 上次签发已失败：先补救一次，否则后面的公网验收只能撞在一张废证书上。
-                edge_cert = container.gcore.retry_edge_le_certificate(
-                    gcore_api_token,
-                    resource.resource_id,
-                    cert_id=cert_id,
-                    user_cname=subscription_domain,
-                )
-                cert_id = edge_cert.cert_id
-                if cert_id is None:
-                    raise StateError(f"{state.protocol.value} 补救签发未返回有效证书 ID")
-            state = replace(
-                state,
-                gcore_origin_group_id=origin_group.group_id,
-                gcore_cdn_resource_id=resource.resource_id,
-                gcore_cdn_cname=account_cname,
-                gcore_edge_cert_id=cert_id,
-            )
-            store.save_state(state)
-            if edge_cert.status != "ACTIVE" or resource.status != "active":
-                edge_wait = container.gcore.wait_edge_ready(
-                    gcore_api_token,
-                    resource.resource_id,
-                    user_cname=subscription_domain,
-                    cert_id=cert_id,
-                )
-                if edge_wait.cert_id != cert_id:
-                    state = replace(state, gcore_edge_cert_id=edge_wait.cert_id)
-                    store.save_state(state)
-                if not edge_wait.ready:
-                    detail = (
-                        f"：{edge_cert.error_detail}" if edge_cert.error_detail else ""
-                    )
-                    raise VerificationError(
-                        "Gcore 边缘在 "
-                        f"{edge_wait.attempts} 次轮询（已等待 "
-                        f"{edge_wait.elapsed_seconds:.0f}s）后仍未就绪"
-                        f"（resource={edge_wait.resource_status}, "
-                        f"cert={edge_wait.cert_status}, cert_id={edge_wait.cert_id}）{detail}"
-                        "；云端已收敛，请数分钟后重跑 sudo easy_x apply-cloud 复验"
-                    )
-        if spec.cdn_provider not in {"cloudfront", "gcore"}:
+        if spec.cdn_provider != "cloudfront":
             if spec.cdn_provider == "cloudflare":
                 if state.cf_node_domain is None:
                     raise StateError(f"{state.protocol.value} 缺少 CDN 节点域名")
@@ -483,12 +363,7 @@ def apply_cloud(
             )
         store.save_state(state)
         try:
-            verify_public_deployment(
-                container,
-                state,
-                cf_token=token,
-                gcore_api_token=gcore_api_token,
-            )
+            verify_public_deployment(container, state)
         except VerificationError as exc:
             raise VerificationError(
                 f"{exc}；云端已收敛，本机服务未就绪时先执行 sudo easy_x apply 再重跑 apply-cloud"
@@ -512,9 +387,9 @@ def edit_subscription(
             name for name in (state.cf_node_prefix, state.direct_node_name) if name is not None
         )
         spec = get_topology(state.protocol)
-        if spec.cdn_provider == "gcore" and state.cf_node_prefix is not None:
-            # 模式 4 另外渲染 6 个 CDN<运营商><槽位> 节点：同名外部节点会让 Mihomo 直接报重名。
-            local_names = (*local_names, *gcore_node_names(state.cf_node_prefix))
+        if spec.ip_optimizer != "none" and state.cf_node_prefix is not None:
+            # 优选模式另外渲染最多 6 个 <prefix><序号> 节点：同名外部节点会让 Mihomo 报重名。
+            local_names = (*local_names, *preferred_node_names(state.cf_node_prefix))
         config = validate_subscription_config(raw, local_node_names=local_names)
         updated = replace(
             state,
@@ -632,8 +507,8 @@ def get_show_info(container: ServiceContainer) -> ShowSummary:
     uris: list[str] = []
     if spec.direct_reality:
         uris.append(build_xray_reality_uri(state))
-    if spec.cdn_provider == "gcore":
-        endpoints = load_gcore_cdn_endpoints(container, state)
+    if spec.ip_optimizer != "none":
+        endpoints = load_preferred_cdn_endpoints(container, state)
         if endpoints:
             uris.extend(
                 build_xray_cdn_uri(state, server_override=ip, name_override=name)

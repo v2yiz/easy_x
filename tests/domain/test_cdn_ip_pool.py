@@ -1,4 +1,4 @@
-"""Unit tests for the pure Gcore edge-IP optimiser in ``easy_x.domain.gcore_ip_pool``.
+"""Unit tests for the pure CDN edge-IP optimiser in ``easy_x.domain.cdn_ip_pool``.
 
 Addresses are built from integer bases on purpose: the fixtures stay readable without
 carrying hand-written dotted quads that would have to be kept in sync by hand.
@@ -10,18 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from easy_x.domain.constants import GCORE_OPTIMIZER_POPS
-from easy_x.domain.errors import ValidationError
-from easy_x.domain.gcore_ip_pool import (
-    CandidateEdgeIp,
+from easy_x.domain.cdn_ip_pool import (
     ScoredEdgeIp,
     TcpProbeSample,
     compute_percentile,
     evaluate_probe_samples,
-    parse_geofeed_csv,
-    sample_slash24_candidates,
     select_optimized_ips,
 )
+from easy_x.domain.errors import ValidationError
 
 _PORTS_ROOT = Path(__file__).resolve().parents[2] / "src" / "easy_x" / "ports"
 
@@ -30,28 +26,8 @@ _BLOCK_B = 0xC6336400
 _BLOCK_C = 0xCB007100
 
 
-def _cidr(base: int, prefix: int) -> str:
-    return str(ipaddress.IPv4Network((base, prefix), strict=False))
-
-
 def _host(base: int, offset: int = 1) -> str:
     return str(ipaddress.IPv4Address(base + offset))
-
-
-def _geofeed() -> str:
-    return "\n".join(
-        (
-            f"{_cidr(_BLOCK_A, 24)},HK,,Hong Kong",
-            f"{_cidr(_BLOCK_B, 24)},KR,Incheon,Incheon",
-            f"{_cidr(_BLOCK_C, 24)},KR,Seoul,Seoul",
-            f"{_cidr(_BLOCK_A + 128, 25)},JP,Tokyo,Tokyo",
-            f"{_cidr(_BLOCK_B + 128, 25)},JP,Osaka,Osaka",
-            f"{_cidr(_BLOCK_C + 128, 25)},SG,Singapore,Singapore",
-            "2001:db8::/32,JP,Tokyo,Tokyo",
-            "not-a-cidr,HK,,Hong Kong",
-            f"{_cidr(_BLOCK_B + 64, 26)},JP,Nagoya,Nagoya",
-        )
-    )
 
 
 def _sample(
@@ -82,96 +58,6 @@ def _scored(ip: str, score: float, asn: int, pop: str = "TYO") -> ScoredEdgeIp:
         loss_ratio=0.0,
         score_ms=score,
     )
-
-
-def test_optimizer_pops_exclude_singapore() -> None:
-    assert frozenset({"ICN", "HK", "TYO", "OSA", "SEL"}) == GCORE_OPTIMIZER_POPS
-    assert "SG" not in GCORE_OPTIMIZER_POPS
-
-
-def test_parse_geofeed_keeps_only_ipv4_rows_inside_the_east_asia_pops() -> None:
-    assert parse_geofeed_csv(_geofeed()) == (
-        (_cidr(_BLOCK_A, 24), "HK"),
-        (_cidr(_BLOCK_B, 24), "ICN"),
-        (_cidr(_BLOCK_C, 24), "SEL"),
-        (_cidr(_BLOCK_A + 128, 25), "TYO"),
-        (_cidr(_BLOCK_B + 128, 25), "OSA"),
-    )
-
-
-def test_parse_geofeed_honours_a_narrower_pop_allow_list() -> None:
-    assert parse_geofeed_csv(_geofeed(), allowed_pops=frozenset({"HK"})) == (
-        (_cidr(_BLOCK_A, 24), "HK"),
-    )
-
-
-def test_candidates_take_the_finer_side_when_the_geofeed_contains_the_cdn_prefix() -> None:
-    candidates = sample_slash24_candidates(
-        [(_cidr(_BLOCK_A, 22), "TYO")], cdn_ipv4_cidrs=[_cidr(_BLOCK_A + 128, 25)]
-    )
-    assert candidates == (
-        CandidateEdgeIp(ip=_host(_BLOCK_A + 128), cidr24=_cidr(_BLOCK_A, 24), pop="TYO"),
-    )
-
-
-def test_candidates_take_the_finer_side_when_the_cdn_prefix_contains_the_geofeed() -> None:
-    candidates = sample_slash24_candidates(
-        [(_cidr(_BLOCK_B + 64, 26), "OSA")], cdn_ipv4_cidrs=[_cidr(_BLOCK_B, 24)]
-    )
-    assert candidates == (
-        CandidateEdgeIp(ip=_host(_BLOCK_B + 64), cidr24=_cidr(_BLOCK_B, 24), pop="OSA"),
-    )
-
-
-def test_candidates_split_a_coarse_intersection_into_one_entry_per_slash_24() -> None:
-    candidates = sample_slash24_candidates(
-        [(_cidr(_BLOCK_A, 22), "ICN")], cdn_ipv4_cidrs=[_cidr(_BLOCK_A, 22)]
-    )
-    assert [(entry.cidr24, entry.ip) for entry in candidates] == [
-        (_cidr(_BLOCK_A, 24), _host(_BLOCK_A)),
-        (_cidr(_BLOCK_A + 256, 24), _host(_BLOCK_A + 256)),
-        (_cidr(_BLOCK_A + 512, 24), _host(_BLOCK_A + 512)),
-        (_cidr(_BLOCK_A + 768, 24), _host(_BLOCK_A + 768)),
-    ]
-
-
-def test_candidates_prefer_a_published_cdn_host_inside_the_intersection() -> None:
-    candidates = sample_slash24_candidates(
-        [(_cidr(_BLOCK_A, 22), "ICN")],
-        cdn_ipv4_cidrs=[_cidr(_BLOCK_A, 22)],
-        cdn_host_ips=[_host(_BLOCK_A + 256, 7), _host(_BLOCK_A + 768, 9)],
-    )
-    assert [entry.ip for entry in candidates] == [
-        _host(_BLOCK_A),
-        _host(_BLOCK_A + 256, 7),
-        _host(_BLOCK_A + 512),
-        _host(_BLOCK_A + 768, 9),
-    ]
-
-
-def test_candidates_ignore_geofeed_rows_outside_the_cdn_space() -> None:
-    assert (
-        sample_slash24_candidates(
-            [(_cidr(_BLOCK_A, 24), "TYO")], cdn_ipv4_cidrs=[_cidr(_BLOCK_B, 24)]
-        )
-        == ()
-    )
-
-
-def test_candidates_are_truncated_round_robin_across_pops() -> None:
-    entries = [
-        (_cidr(_BLOCK_A, 24), "TYO"),
-        (_cidr(_BLOCK_B, 24), "ICN"),
-        (_cidr(_BLOCK_C, 24), "HK"),
-    ]
-    cdn = [_cidr(_BLOCK_A, 24), _cidr(_BLOCK_B, 24), _cidr(_BLOCK_C, 24)]
-    assert [
-        entry.pop
-        for entry in sample_slash24_candidates(entries, cdn_ipv4_cidrs=cdn, max_candidates=2)
-    ] == ["HK", "ICN"]
-    assert [
-        entry.pop for entry in sample_slash24_candidates(entries, cdn_ipv4_cidrs=cdn)
-    ] == ["HK", "ICN", "TYO"]
 
 
 def test_compute_percentile_uses_linear_interpolation() -> None:
@@ -301,4 +187,4 @@ def test_probe_sample_is_owned_by_the_domain_layer() -> None:
         if isinstance(node, ast.ClassDef)
     }
     assert "TcpProbeSample" not in defined
-    assert TcpProbeSample.__module__ == "easy_x.domain.gcore_ip_pool"
+    assert TcpProbeSample.__module__ == "easy_x.domain.cdn_ip_pool"

@@ -328,9 +328,6 @@ def build_xray_cdn_uri(
     ]
     if spec.cdn_transport != "ws":
         query.append(("alpn", "h2"))
-    elif spec.cdn_provider == "gcore":
-        # WebSocket 只能跑 HTTP/1.1；不 pin 时 Gcore 边缘可能协商到 h2，Upgrade 直接失败。
-        query.append(("alpn", "http/1.1"))
     query += [
         ("host", host),
         ("path", state.vless_path),
@@ -376,11 +373,6 @@ def build_mihomo_xray_cdn_yaml(
     host = _cdn_public_host(state, spec)
     if spec.cdn_transport == "ws":
         extra = [
-            *(
-                ["    alpn:", "      - http/1.1"]
-                if spec.cdn_provider == "gcore"
-                else []
-            ),
             "    ws-opts:",
             f"      path: {json_scalar(state.vless_path)}",
             "      headers:",

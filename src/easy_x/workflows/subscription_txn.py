@@ -14,8 +14,8 @@ from easy_x.renderers import (
     validate_caddyfile,
 )
 from easy_x.workflows._common import reload_caddy
+from easy_x.workflows.cdn_ip_refresh import load_preferred_cdn_endpoints
 from easy_x.workflows.container import ServiceContainer
-from easy_x.workflows.gcore_ips import load_gcore_cdn_endpoints
 from easy_x.workflows.state_store import StateStore
 from easy_x.workflows.verification import verify_local_deployment
 
@@ -61,8 +61,8 @@ def publish_subscription_transaction(
         store = StateStore(container.fs, container.paths)
         mihomo_template = store.load_template_text(container.templates_dir, "mihomo.yaml")
         cdn_endpoints: tuple[tuple[str, str], ...] = ()
-        if get_topology(state.protocol).cdn_provider == "gcore":
-            cdn_endpoints = load_gcore_cdn_endpoints(container, state)
+        if get_topology(state.protocol).ip_optimizer != "none":
+            cdn_endpoints = load_preferred_cdn_endpoints(container, state)
         bundle = render_subscription_bundle(
             state, mihomo_template=mihomo_template, cdn_endpoints=cdn_endpoints
         )
@@ -93,7 +93,7 @@ def publish_subscription_transaction(
     return SubscriptionPublishResult(written_files=tuple(sorted(bundle.files)))
 
 
-def republish_gcore_subscription(
+def republish_subscription(
     container: ServiceContainer,
     state: State,
     *,
@@ -102,7 +102,7 @@ def republish_gcore_subscription(
     verify: bool = True,
     reload_caddyfile: bool = True,
 ) -> tuple[str, ...]:
-    """Re-render subscription products after the Gcore preferred-IP cache changed.
+    """Re-render subscription products after the preferred-IP cache changed.
 
     ``blocked`` 必须由调用方按流量检查点传入：熔断期间重发订阅不能把 Caddy 改回放行。
     """

@@ -53,12 +53,11 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
             "edge",
             "main",
             _OWNER_TOKEN,
-            "",  # CDN 优选前缀：随机默认
             "203.0.113.10",
             "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
-        secrets=[_CF_TOKEN],
+        secrets=[_CF_TOKEN, ""],
     )
     out = StringIO()
     err = StringIO()
@@ -77,9 +76,9 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
     assert "1. reality" in rendered
     assert "2. reality-cloudfront" in rendered
     assert "3. reality-cloudflare" in rendered
-    assert rendered.index("2. reality-cloudfront") < rendered.index("部署模式（1-4，默认 1）")
+    assert rendered.index("2. reality-cloudfront") < rendered.index("部署模式（1-3，默认 1）")
     # 加速模式属于主机基线：必须在部署字段与凭据之前问完。
-    assert rendered.index("加速模式（1-3，默认 1）") < rendered.index("部署模式（1-4，默认 1）")
+    assert rendered.index("加速模式（1-3，默认 1）") < rendered.index("部署模式（1-3，默认 1）")
     assert rendered.index("加速模式（1-3，默认 1）") < rendered.index("订阅访问密码")
     assert rendered.index("直连域名") < rendered.index("CDN 节点域名")
     assert rendered.index("CDN 节点域名") < rendered.index("直连节点名称")
@@ -163,7 +162,7 @@ def test_install_interactive_cloudfront_skips_cf_node_domain_auto_detects_ip_and
     assert "CDN 节点域名" not in rendered
     assert "回源域名" not in rendered
     assert "VPS 公网 IPv4（默认 203.0.113.10）" in rendered
-    assert "输入无效：请输入 1 到 4 之间的序号" in rendered
+    assert "输入无效：请输入 1 到 3 之间的序号" in rendered
     assert "unknown protocol" not in rendered
     assert "Cloudflare 根域名格式无效（请填写合法域名，如 example.com）" in rendered
     assert "cf_zone" not in rendered
@@ -222,12 +221,11 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
             "cdn",
             "easy_x",
             _OWNER_TOKEN,
-            "",  # CDN 优选前缀：随机默认
             "203.0.113.10",
             "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
-        secrets=[_CF_TOKEN],
+        secrets=[_CF_TOKEN, ""],
     )
     out = StringIO()
     err = StringIO()
@@ -313,7 +311,7 @@ def test_install_interactive_cloudfront_accepts_all_defaults_and_autogenerates_o
 
     assert code == 0, err.getvalue() or out.getvalue()
     rendered = "".join(io.written)
-    assert "部署模式（1-4，默认 1）" in rendered
+    assert "部署模式（1-3，默认 1）" in rendered
     assert "直连域名（一级子域名，如 direct.example.com）（默认 direct.example.com）" in rendered
     assert "默认 sub.example.com" in rendered
     assert "直连节点名称（客户端显示名，如 reality）（默认 reality）" in rendered
@@ -412,7 +410,7 @@ def test_install_interactive_reality_accepts_mode_and_field_defaults(
 
     assert code == 0, err.getvalue() or out.getvalue()
     rendered = "".join(io.written)
-    assert "部署模式（1-4，默认 1）" in rendered
+    assert "部署模式（1-3，默认 1）" in rendered
     assert "直连域名（一级子域名，如 direct.example.com）（默认 direct.example.com）" in rendered
     assert "默认 sub.example.com" in rendered
     assert "直连节点名称（客户端显示名，如 reality）（默认 reality）" in rendered
@@ -459,12 +457,11 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
             "",  # default cf_node_prefix ("cdn")
             "",  # default sub_download_name ("EASY-X")
             "",  # auto-generate owner token
-            "",  # CDN 优选前缀：随机默认
             "203.0.113.10",
             "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
-        secrets=[_CF_TOKEN],
+        secrets=[_CF_TOKEN, ""],
     )
     out = StringIO()
     err = StringIO()
@@ -509,12 +506,11 @@ def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> No
             "{",
             "",  # 空行结束未闭合的粘贴 -> 报错重来
             *json.dumps({"bob": _ALICE_TOKEN, "alice": _OWNER_TOKEN}, indent=2).splitlines(),
-            "",  # CDN 优选前缀：随机默认
             "203.0.113.10",
             "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
-        secrets=[_CF_TOKEN],
+        secrets=[_CF_TOKEN, ""],
     )
     out = StringIO()
     err = StringIO()
@@ -568,12 +564,11 @@ def test_install_interactive_reprompts_when_the_token_table_has_an_invalid_usern
             "main",
             '{"bad user": "tokentoken123"}',  # 非法用户名 -> 报错重问，不能中止安装
             '{"alice": "' + _ALICE_TOKEN + '"}',
-            "",  # CDN 优选前缀：随机默认
             "203.0.113.10",
             "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
-        secrets=[_CF_TOKEN],
+        secrets=[_CF_TOKEN, ""],
     )
     out = StringIO()
     err = StringIO()
@@ -611,12 +606,11 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
             "",  # default sub_download_name ("EASY-X")
             '{"alice": "' + _ALICE_TOKEN + '",}',  # 尾逗号：完整但畸形，不得当成未闭合
             _OWNER_TOKEN,
-            "",  # CDN 优选前缀：随机默认
             "203.0.113.10",
             "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
-        secrets=[_CF_TOKEN],
+        secrets=[_CF_TOKEN, ""],
     )
     out = StringIO()
     err = StringIO()
@@ -653,7 +647,6 @@ def _fresh_install_lines(acceleration_answer: str, *extra: str) -> list[str]:
         "edge",
         "main",
         _OWNER_TOKEN,
-        "",  # CDN 优选前缀：随机默认
         "203.0.113.10",
         "1",  # 定时重启策略：每天凌晨 4 点（默认）
         "",  # 收尾菜单：默认稍后自己重启
@@ -662,7 +655,7 @@ def _fresh_install_lines(acceleration_answer: str, *extra: str) -> list[str]:
 
 def test_install_interactive_acceleration_defaults_to_skyline(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    io = _FakeIO(tty=True, lines=_fresh_install_lines(""), secrets=[_CF_TOKEN])
+    io = _FakeIO(tty=True, lines=_fresh_install_lines(""), secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -685,7 +678,7 @@ def test_install_interactive_acceleration_defaults_to_skyline(tmp_path: Path) ->
 
 def test_install_interactive_acceleration_accepts_bbr(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    io = _FakeIO(tty=True, lines=_fresh_install_lines("2"), secrets=[_CF_TOKEN])
+    io = _FakeIO(tty=True, lines=_fresh_install_lines("2"), secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -710,7 +703,7 @@ def test_install_interactive_acceleration_rejects_unknown_and_accepts_no_acceler
     tmp_path: Path,
 ) -> None:
     host = _Host(tmp_path / "root")
-    io = _FakeIO(tty=True, lines=_fresh_install_lines("9", "3"), secrets=[_CF_TOKEN])
+    io = _FakeIO(tty=True, lines=_fresh_install_lines("9", "3"), secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -922,7 +915,6 @@ _MODE_TWO_FIELDS = [
     "edge",
     "main",
     _OWNER_TOKEN,
-    "",  # CDN 优选前缀：随机默认
     "203.0.113.10",
     "",  # 定时重启策略：默认每天凌晨 4 点
 ]
@@ -940,7 +932,7 @@ def test_install_offers_to_retire_the_old_port_and_reboot(tmp_path: Path) -> Non
     host = _Host(tmp_path / "root")
     _init_host(host, mode="bbr", ssh_port=22222)
     _seed_pending_reboot_and_stale_port(host)
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "1"], secrets=[_CF_TOKEN])
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "1"], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -968,7 +960,7 @@ def test_install_keeps_the_old_port_when_the_operator_declines(tmp_path: Path) -
     host = _Host(tmp_path / "root")
     _init_host(host, mode="bbr", ssh_port=22222)
     _seed_pending_reboot_and_stale_port(host)
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "3"], secrets=[_CF_TOKEN])
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "3"], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -989,7 +981,7 @@ def test_install_keeps_the_old_port_when_the_operator_declines(tmp_path: Path) -
 def test_install_always_offers_the_closing_reboot(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host, mode="bbr")  # 没有待重启标记，也没有旧端口
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "1"], secrets=[_CF_TOKEN])
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "1"], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -1016,7 +1008,7 @@ def test_install_resumes_an_interrupted_install_by_default(tmp_path: Path) -> No
     host.state_store.save_progress(
         replace(_progress(("ufw_rules",)), protocol=ProtocolId.REALITY_CLOUDFLARE)
     )
-    io = _FakeIO(tty=True, lines=["", *_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN])
+    io = _FakeIO(tty=True, lines=["", *_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -1045,7 +1037,7 @@ def test_install_can_clean_the_residue_before_reinstalling(tmp_path: Path) -> No
     host.state_store.save_progress(
         replace(_progress(("ufw_rules",)), protocol=ProtocolId.REALITY_CLOUDFLARE)
     )
-    io = _FakeIO(tty=True, lines=["2", *_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN])
+    io = _FakeIO(tty=True, lines=["2", *_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -1105,7 +1097,7 @@ def test_install_asks_for_the_daily_reboot_schedule(
     io = _FakeIO(
         tty=True,
         lines=[*_MODE_TWO_FIELDS[:-1], *answers, ""],
-        secrets=[_CF_TOKEN],
+        secrets=[_CF_TOKEN, ""],
     )
     out = StringIO()
     err = StringIO()
@@ -1135,7 +1127,7 @@ def test_install_rejects_an_out_of_range_reboot_hour_and_reprompts(tmp_path: Pat
     io = _FakeIO(
         tty=True,
         lines=[*_MODE_TWO_FIELDS[:-1], "2", "24", "7", ""],
-        secrets=[_CF_TOKEN],
+        secrets=[_CF_TOKEN, ""],
     )
     out = StringIO()
     err = StringIO()
@@ -1161,7 +1153,7 @@ def test_install_retries_the_zone_ssl_check_after_the_operator_fixes_it(
     host = _Host(tmp_path / "root")
     _init_host(host)
     host.cloudflare.ssl_mode_sequence = ["flexible", "strict"]
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "", ""], secrets=[_CF_TOKEN])
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "", ""], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -1186,7 +1178,7 @@ def test_install_aborts_when_the_zone_stays_off_strict(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
     host.cloudflare.ssl_mode_sequence = ["flexible", "flexible"]
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN])
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -1335,12 +1327,10 @@ def test_purge_cloud_rejects_all_together_with_a_zone(tmp_path: Path) -> None:
     assert "--all" in json.loads(out.getvalue())["error"]
 
 
-def test_install_generates_a_random_cdn_edge_prefix_used_by_the_subscription(
-    tmp_path: Path,
-) -> None:
+def test_install_mode_three_skips_cdn_edge_prefix_prompt(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN])
+    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -1354,22 +1344,8 @@ def test_install_generates_a_random_cdn_edge_prefix_used_by_the_subscription(
     )
 
     assert code == 0, err.getvalue() or out.getvalue()
-    assert "CDN 优选前缀" in "".join(io.written)
-    address = host.state_store.load_state().subscription_config.cdn_edge_address
-    assert address is not None
-    assert re.fullmatch(r"[a-z][a-z0-9]{9}\.cloudflare\.182682\.xyz", address) is not None
-    # 订阅产物的连接地址必须换成优选域名（SNI/Host 仍是节点域名）。
-    shown, shown_err = StringIO(), StringIO()
-    code = main(
-        ["show", "--json"],
-        container=host.container,
-        is_root=lambda: True,
-        io=_FakeIO(tty=False),
-        stdout=shown,
-        stderr=shown_err,
-    )
-    assert code == 0, shown_err.getvalue()
-    assert any(address in uri for uri in json.loads(shown.getvalue())["node_uris"])
+    assert "CDN 优选前缀" not in "".join(io.written)
+    assert host.state_store.load_state().subscription_config.cdn_edge_address is None
     io.assert_all_lines_consumed()
 
 
@@ -1378,17 +1354,26 @@ def test_install_rejects_a_malformed_cdn_edge_prefix_and_keeps_the_typed_one(
 ) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
-    fields = _MODE_TWO_FIELDS
     io = _FakeIO(
         tty=True,
         lines=[
-            *fields[:9],
+            "2",  # reality-cloudfront
+            "1",  # 订阅部署：部署
+            "example.com",
+            "direct.example.com",
+            "sub.example.com",
+            "direct-edge",
+            "edge",
+            "main",
+            _OWNER_TOKEN,
             "ABC1234567",  # 大写 + 非 10 位 -> 报错重问
             "kz9z8y7x6w",
-            *fields[10:],
+            "203.0.113.10",
+            _AWS_KEY,
+            "",
             "",
         ],
-        secrets=[_CF_TOKEN],
+        secrets=[_CF_TOKEN, _AWS_SECRET],
     )
     out = StringIO()
     err = StringIO()
@@ -1405,7 +1390,7 @@ def test_install_rejects_a_malformed_cdn_edge_prefix_and_keeps_the_typed_one(
     assert code == 0, err.getvalue() or out.getvalue()
     assert "CDN 优选前缀无效" in "".join(io.written)
     address = host.state_store.load_state().subscription_config.cdn_edge_address
-    assert address == "kz9z8y7x6w.cloudflare.182682.xyz"
+    assert address == "kz9z8y7x6w.cloudfront.182682.xyz"
     io.assert_all_lines_consumed()
 
 
@@ -1439,10 +1424,10 @@ _NO_SUBSCRIPTION_ANSWERS: list[tuple[ProtocolId, list[str], list[str]]] = [
         ["2", "2", "example.com", "", "", "", "", "", "203.0.113.10", _AWS_KEY, "1", ""],
         [_CF_TOKEN, _AWS_SECRET],
     ),
-    # 模式 3：订阅域名/名称/密码全部不问。
+    # 模式 3：订阅域名/名称/密码、优选前缀与 Globalping Token 全部不问。
     (
         ProtocolId.REALITY_CLOUDFLARE,
-        ["3", "2", "example.com", "", "", "", "", "", "203.0.113.10", "1", ""],
+        ["3", "2", "example.com", "", "", "", "", "203.0.113.10", "1", ""],
         [_CF_TOKEN],
     ),
 ]
@@ -1472,6 +1457,8 @@ def test_install_without_subscription_prints_only_node_links(
     rendered = "".join(io.written)
     assert "订阅名称" not in rendered
     assert "订阅访问密码" not in rendered
+    # 不部署订阅时连 Globalping 凭据都不该问：优选只服务订阅产物。
+    assert "Globalping API Token（输入不回显" not in rendered
     # 模式 2 的订阅域名兼作 CloudFront 节点域名，只有模式 1 能整个省掉。
     assert ("订阅域名" in rendered) is (protocol is ProtocolId.REALITY_CLOUDFRONT)
     state = host.state_store.load_state()

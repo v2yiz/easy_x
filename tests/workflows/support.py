@@ -13,9 +13,8 @@ from easy_x.adapters._common import TCP_TUNING_SETTINGS
 from easy_x.adapters.core_installer import ArchName, CoreInstallResult, CoreName
 from easy_x.adapters.fs import AtomicFileStore
 from easy_x.adapters.lock import FlockLockProvider
+from easy_x.domain.cdn_ip_pool import TcpProbeSample
 from easy_x.domain.constants import (
-    CF_MANAGED_COMMENT,
-    GCORE_ACME_NS_RECORDS,
     INSTALL_PROGRESS_SCHEMA_VERSION,
     PORT_LOCAL_CDN_BACKEND,
     PORT_LOCAL_REALITY_CAMOUFLAGE,
@@ -24,7 +23,6 @@ from easy_x.domain.errors import (
     CloudApiError,
     ExternalCommandError,
 )
-from easy_x.domain.gcore_ip_pool import TcpProbeSample
 from easy_x.domain.models import (
     InstallProgress,
     SecretStr,
@@ -37,12 +35,6 @@ from easy_x.ports.cloud import (
     CertbotCertInfo,
     CloudFrontDistribution,
     DnsRecord,
-    GcoreCdnResource,
-    GcoreEdgeCertState,
-    GcoreEdgeCertStatus,
-    GcoreOriginGroup,
-    GcoreOriginIpList,
-    GcoreWaitResult,
     ZoneSettingsSnapshot,
 )
 from easy_x.ports.probe import GlobalpingQuota, TcpProbeRequest
@@ -68,11 +60,9 @@ _AWS_KEY = "AKIAVAPNELVJJ9335XY"
 
 _AWS_SECRET = "aws-secret-value-do-not-persist"
 
-_GCORE_TOKEN = "gcore-token-2026-abcdef"
 
 _GLOBALPING_TOKEN = "globalping-token-2026"
 
-_ACCOUNT_CNAME = "cl-test.gcdn.co"
 
 _RESUME_UUID = "0f0e0d0c-0b0a-4909-8807-060504030201"
 
@@ -416,6 +406,14 @@ class _Cloudflare:
         self.ns_delegations: list[tuple[str, tuple[str, ...]]] = []
         self.ssl_mode = "strict"
         self.zones: tuple[tuple[str, str], ...] = (("zone-1", "example.com"),)
+        self.official_ipv4_cidrs: tuple[str, ...] = (
+            "103.21.244.0/22",
+            "104.16.0.0/13",
+            "172.64.0.0/13",
+            "188.114.96.0/20",
+        )
+        self.h2_rejected_ips: set[str] = set()
+        self.h2_checked_sni: list[str] = []
 
     def verify_token_and_zone(self, token: SecretStr, zone_name: str) -> str:
         self.calls.append(f"verify:{zone_name}")
@@ -511,33 +509,22 @@ class _Cloudflare:
         self.calls.append(f"transform_rule:{hostname}")
         return ("ruleset-transform", "rule-transform")
 
-    def ensure_ns_delegation(
+    def fetch_official_ipv4_cidrs(self) -> tuple[str, ...]:
+        self.calls.append("fetch_official_ipv4_cidrs")
+        return self.official_ipv4_cidrs
+
+    def filter_tls_h2_candidates(
         self,
-        token: SecretStr,
-        zone_id: str,
+        ips: Sequence[str],
         *,
-        name: str,
-        nameservers: Sequence[str],
-        ttl: int = 1,
-        comment: str = CF_MANAGED_COMMENT,
-    ) -> tuple[DnsRecord, ...]:
-        self.calls.append(f"ns_delegation:{name}")
-        self.ns_delegations.append((name, tuple(nameservers)))
-        records = tuple(
-            DnsRecord(
-                id=f"rec-{name}-{index}",
-                record_type="NS",
-                name=name,
-                content=target,
-                proxied=False,
-                ttl=ttl,
-                comment=comment,
-            )
-            for index, target in enumerate(nameservers)
-        )
-        for record in records:
-            self.records[record.name] = record
-        return records
+        sni: str,
+        limit: int,
+        timeout: float = 1.5,
+    ) -> tuple[str, ...]:
+        self.calls.append(f"filter_tls_h2:{sni}:{limit}")
+        self.h2_checked_sni.append(sni)
+        accepted = [ip for ip in ips if ip not in self.h2_rejected_ips]
+        return tuple(accepted[:limit])
 
 class _CloudFront:
     """AwsCloudFrontGateway double with one canned distribution per alias."""
@@ -752,206 +739,6 @@ class _AdvancingClock(_Clock):
         self.monotonic_value += seconds
 
 
-class _Gcore:
-    """GcoreGateway double with canned IDs and an optional never-ready wait."""
-
-    def __init__(self, clock: _Clock) -> None:
-        self.calls: list[str] = []
-        self.deleted: list[str] = []
-        self.resources: dict[int, GcoreCdnResource] = {}
-        self.origin_groups: dict[int, GcoreOriginGroup] = {}
-        self.issued_certs: set[int] = set()
-        self.account_cname = _ACCOUNT_CNAME
-        self.cert_id = 9001
-        self.origin_ipv4_cidrs: tuple[str, ...] = ("203.0.113.0/24",)
-        self.edge_ips: tuple[str, ...] = ()
-        self.geofeed_csv = ""
-        self.ready = True
-        self.wait_attempts = 1
-        # 模拟“控制台已删 CDN Resource、但证书与源站组还留着”的现场。
-        self.already_deleted_resources: set[int] = set()
-        # 覆盖 wait_edge_ready 报告的证书状态（默认按 ready 推导）。
-        self.wait_cert_status: GcoreEdgeCertState | None = None
-        # 依次返回的边缘证书状态；用完后回落到 ready 对应的默认值。
-        self.cert_status_plan: list[GcoreEdgeCertState] = []
-        self.waits: list[int] = []
-        self.retries: list[int] = []
-        self.dns_nameservers: tuple[str, ...] = GCORE_ACME_NS_RECORDS
-        # 模拟只有 CDN 权限的 Token：/dns/v2/platform/info 直接 403。
-        self.dns_nameservers_error: Exception | None = None
-        self.clock = clock
-
-    def verify_token_and_get_account_cname(self, token: SecretStr) -> str:
-        self.calls.append("verify")
-        return self.account_cname
-
-    def fetch_dns_nameservers(self, token: SecretStr) -> tuple[str, ...]:
-        if self.dns_nameservers_error is not None:
-            raise self.dns_nameservers_error
-        return self.dns_nameservers
-
-    def ensure_origin_group(
-        self, token: SecretStr, *, name: str, origin_domain: str, origin_port: int = 443
-    ) -> GcoreOriginGroup:
-        self.calls.append(f"origin_group:{name}")
-        for group in self.origin_groups.values():
-            if group.name == name:
-                return group
-        group = GcoreOriginGroup(
-            group_id=101, name=name, origin_domain=origin_domain, origin_port=origin_port
-        )
-        self.origin_groups[group.group_id] = group
-        return group
-
-    def list_origin_groups(self, token: SecretStr) -> tuple[GcoreOriginGroup, ...]:
-        return tuple(self.origin_groups.values())
-
-    def delete_origin_group(self, token: SecretStr, group_id: int) -> None:
-        if group_id not in self.origin_groups:
-            raise CloudApiError(f"gcore DELETE /cdn/origin_groups/{group_id} returned http 404")
-        del self.origin_groups[group_id]
-        self.deleted.append(f"gcore:origin_group:{group_id}")
-
-    def ensure_cdn_resource(
-        self,
-        token: SecretStr,
-        *,
-        user_cname: str,
-        origin_group_id: int,
-        origin_domain: str,
-        origin_header_name: str,
-        origin_header_secret: SecretStr,
-    ) -> GcoreCdnResource:
-        self.calls.append(f"cdn_resource:{user_cname}")
-        for resource in self.resources.values():
-            if resource.user_cname == user_cname:
-                return resource
-        resource = GcoreCdnResource(
-            resource_id=4242,
-            user_cname=user_cname,
-            account_cname=self.account_cname,
-            origin_group_id=origin_group_id,
-            status="processed",
-            ssl_enabled=True,
-            ssl_data=None,
-            origin_header_present=True,
-        )
-        self.resources[resource.resource_id] = resource
-        return resource
-
-    def get_cdn_resource(
-        self, token: SecretStr, resource_id: int
-    ) -> GcoreCdnResource | None:
-        return self.resources.get(resource_id)
-
-    def list_cdn_resources(self, token: SecretStr) -> tuple[GcoreCdnResource, ...]:
-        return tuple(self.resources.values())
-
-    def delete_cdn_resource(self, token: SecretStr, resource_id: int) -> None:
-        if resource_id in self.already_deleted_resources or resource_id not in self.resources:
-            raise CloudApiError(f"gcore DELETE /cdn/resources/{resource_id} returned http 404")
-        del self.resources[resource_id]
-        self.deleted.append(f"gcore:cdn_resource:{resource_id}")
-
-    def issue_edge_le_certificate(
-        self, token: SecretStr, resource_id: int, *, user_cname: str
-    ) -> GcoreEdgeCertStatus:
-        self.issued_certs.add(self.cert_id)
-        resource = self.resources.get(resource_id)
-        if resource is not None:
-            self.resources[resource_id] = replace(resource, ssl_data=self.cert_id)
-        return GcoreEdgeCertStatus(
-            cert_id=self.cert_id, status="PENDING", use_dns01_le_challenge=True
-        )
-
-    def get_edge_cert_status(
-        self, token: SecretStr, resource_id: int, *, cert_id: int | None = None
-    ) -> GcoreEdgeCertStatus:
-        fallback: GcoreEdgeCertState = "ACTIVE" if self.ready else "PENDING"
-        status = self.cert_status_plan.pop(0) if self.cert_status_plan else fallback
-        return GcoreEdgeCertStatus(
-            cert_id=cert_id if cert_id is not None else self.cert_id,
-            status=status,
-            use_dns01_le_challenge=True,
-            error_detail="" if status == "ACTIVE" else "edge issuing failed",
-        )
-
-    def retry_edge_le_certificate(
-        self, token: SecretStr, resource_id: int, *, cert_id: int, user_cname: str
-    ) -> GcoreEdgeCertStatus:
-        self.issued_certs.add(cert_id)
-        self.retries.append(cert_id)
-        return GcoreEdgeCertStatus(
-            cert_id=cert_id, status="PENDING", use_dns01_le_challenge=True
-        )
-
-    def delete_edge_certificate(self, token: SecretStr, cert_id: int) -> None:
-        if cert_id not in self.issued_certs:
-            raise CloudApiError(f"gcore DELETE /cdn/sslData/{cert_id} returned http 404")
-        self.issued_certs.discard(cert_id)
-        self.deleted.append(f"gcore:edge_cert:{cert_id}")
-
-    def wait_edge_ready(
-        self,
-        token: SecretStr,
-        resource_id: int,
-        *,
-        user_cname: str,
-        cert_id: int,
-        max_attempts: int = 90,
-        interval_seconds: float = 10.0,
-        on_progress: Callable[[int, int, float, str], None] | None = None,
-    ) -> GcoreWaitResult:
-        started = self.clock.monotonic()
-        elapsed = 0.0
-        self.waits.append(cert_id)
-        status = "active" if self.ready else "processed"
-        wait_cert_status = (
-            self.wait_cert_status
-            if self.wait_cert_status is not None
-            else ("ACTIVE" if self.ready else "PENDING")
-        )
-        for attempt in range(1, self.wait_attempts + 1):
-            if attempt > 1:
-                self.clock.sleep(interval_seconds)
-            elapsed = self.clock.monotonic() - started
-            if on_progress is not None:
-                on_progress(attempt, self.wait_attempts, elapsed, status)
-        return GcoreWaitResult(
-            ready=self.ready,
-            elapsed_seconds=elapsed,
-            attempts=self.wait_attempts,
-            resource_status=status,
-            cert_status=wait_cert_status,
-            cert_id=cert_id,
-            warning=None
-            if self.ready
-            else (
-                f"Gcore 边缘配置/证书在 {self.wait_attempts} 次轮询（已等待 {elapsed:.0f}s）"
-                f"后仍未完全就绪（resource={status}, cert={wait_cert_status}）；已保留本地安装，"
-                "请数分钟后执行 EASY_X_GCORE_API_TOKEN=... sudo easy_x apply-cloud 复验公网链路"
-            ),
-        )
-
-    def purge_resource_cache(
-        self, token: SecretStr, resource_id: int, *, paths: Sequence[str] = ()
-    ) -> None:
-        self.calls.append(f"purge:{resource_id}")
-
-    def fetch_origin_ip_list(self) -> GcoreOriginIpList:
-        return GcoreOriginIpList(
-            ipv4_cidrs=self.origin_ipv4_cidrs,
-            ipv6_cidrs=(),
-            fetched_at_utc="2026-05-01T12:00:00Z",
-        )
-
-    def fetch_public_edge_ips(self) -> tuple[str, ...]:
-        return self.edge_ips
-
-    def fetch_geofeed_csv(self) -> str:
-        return self.geofeed_csv
-
-
 class _Globalping:
     """GlobalpingGateway double that spends credits and returns one sample per carrier."""
 
@@ -1021,7 +808,6 @@ class _Host:
         self.certbot = _Certbot()
         self.clock = _Clock()
         self.cores = _Cores(self.paths.etc_dir)
-        self.gcore = _Gcore(self.clock)
         self.globalping = _Globalping()
         base = ServiceContainer.from_ports(
             paths=self.paths,
@@ -1034,7 +820,6 @@ class _Host:
             cloudflare=self.cloudflare,
             cloudfront=self.cloudfront,
             certbot=self.certbot,
-            gcore=self.gcore,
             globalping=self.globalping,
             host_root=root,
         )
@@ -1089,11 +874,6 @@ def _request(protocol: ProtocolId, **overrides: object) -> install.InstallReques
         payload["cf_origin_domain"] = "origin.example.com"
         payload["aws_access_key_id"] = _AWS_KEY
         payload["aws_secret_access_key"] = SecretStr(_AWS_SECRET)
-    if spec.cdn_provider == "gcore":
-        payload["subscription_domain"] = "node.example.com"
-        payload["cf_origin_domain"] = "origin.example.com"
-        payload["gcore_api_token"] = SecretStr(_GCORE_TOKEN)
-        payload["globalping_token"] = SecretStr(_GLOBALPING_TOKEN)
     payload.update(overrides)
     return install.InstallRequest(**payload)  # type: ignore[arg-type]
 

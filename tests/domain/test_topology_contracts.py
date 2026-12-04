@@ -28,5 +28,4 @@ def test_mode_numbers_put_pure_reality_first() -> None:
         1: ProtocolId.REALITY,
         2: ProtocolId.REALITY_CLOUDFRONT,
         3: ProtocolId.REALITY_CLOUDFLARE,
-        4: ProtocolId.REALITY_GCORE,
     }

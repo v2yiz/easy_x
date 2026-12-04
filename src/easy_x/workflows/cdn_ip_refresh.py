@@ -1,0 +1,475 @@
+"""Preferred CDN edge-IP refresh and cache loading.
+
+The pure ranking lives in :mod:`easy_x.domain.cdn_ip_pool`; this module owns the IO
+around it: sampling candidates, spending the Globalping credit budget, persisting
+``/var/lib/easy_x/cloudflare-cdn-ips.json`` and reading it back for subscriptions.
+"""
+
+import ipaddress
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import cast
+
+from easy_x.domain.cdn_ip_pool import (
+    CandidateEdgeIp,
+    CarrierTag,
+    ScoredEdgeIp,
+    SelectedEdgeIp,
+    TcpProbeSample,
+    evaluate_probe_samples,
+    sample_candidates,
+    select_optimized_ips,
+)
+from easy_x.domain.constants import (
+    CDN_IP_CACHE_TTL_SECONDS,
+    CDN_OPTIMIZER_CARRIER_ASNS,
+    CDN_OPTIMIZER_LOSS_PENALTY_MS,
+    CDN_OPTIMIZER_MIN_SLICED_CANDIDATES,
+    CLOUDFLARE_OPTIMIZER_INITIAL_CANDIDATES,
+    CLOUDFLARE_OPTIMIZER_INITIAL_PRECHECK,
+    CLOUDFLARE_OPTIMIZER_REGULAR_CANDIDATES,
+    CLOUDFLARE_OPTIMIZER_REGULAR_PRECHECK,
+)
+from easy_x.domain.errors import CloudApiError, EasyXError
+from easy_x.domain.models import SecretStr, State
+from easy_x.ports.probe import GlobalpingQuota, TcpProbeRequest
+from easy_x.workflows.container import ServiceContainer
+from easy_x.workflows.state_store import StateStore
+
+_CACHE_SCHEMA_VERSION = 1
+_MERGED_CREDITS_PER_IP = 6
+_SLICED_CREDITS_PER_IP = 2
+_TIER3_REMAINING_FLOOR = 12
+# 档位 3 只等“一眼就能重置”的窗口：更长的冷却交给下一次定时器，绝不阻塞进程。
+_TIER3_MAX_WAIT_SECONDS = 60
+_CARRIER_TAGS = ("CT", "CU", "CM")
+
+
+@dataclass(frozen=True)
+class PreferredIpCache:
+    """One persisted preferred-IP snapshot with its diagnostics and pending carriers."""
+
+    updated_at_utc: str
+    ttl_seconds: int
+    pending_carriers: tuple[int, ...]
+    next_retry_after_utc: str | None
+    entries: tuple[SelectedEdgeIp, ...]
+
+
+@dataclass(frozen=True)
+class IpRefreshReport:
+    """Outcome of one refresh: selected nodes, carriers left for later and warnings."""
+
+    entries: tuple[SelectedEdgeIp, ...]
+    pending_carriers: tuple[int, ...]
+    warnings: tuple[str, ...]
+    # 本轮真正探完的运营商：空表示没有任何新样本，调用方不得把它当成“刷新成功”。
+    updated_carriers: tuple[int, ...] = ()
+
+
+def read_preferred_ip_cache(container: ServiceContainer) -> PreferredIpCache | None:
+    """Parse the preferred-IP cache; None when it is absent, corrupt or empty."""
+    path = container.paths.cloudflare_cdn_ips_file
+    if not container.fs.exists(path):
+        return None
+    try:
+        document: object = json.loads(container.fs.read_text(path))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(document, Mapping):
+        return None
+    raw_entries = document.get("entries")
+    if not isinstance(raw_entries, list):
+        return None
+    entries: list[SelectedEdgeIp] = []
+    for item in raw_entries:
+        if not isinstance(item, Mapping):
+            continue
+        try:
+            ip = str(ipaddress.IPv4Address(str(item["ip"])))
+            tag = item["carrier_tag"]
+            if not isinstance(tag, str) or tag not in _CARRIER_TAGS:
+                continue
+            entries.append(
+                SelectedEdgeIp(
+                    ip=ip,
+                    pop=str(item.get("pop", "")),
+                    carrier_asn=int(item["carrier_asn"]),
+                    carrier_tag=cast(CarrierTag, tag),
+                    slot=int(item["slot"]),
+                    p50_ms=float(item["p50_ms"]),
+                    p90_ms=float(item["p90_ms"]),
+                    loss_ratio=float(item["loss_ratio"]),
+                    score_ms=float(item["score_ms"]),
+                )
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not entries:
+        return None
+    raw_pending = document.get("pending_carriers")
+    pending = tuple(
+        int(asn)
+        for asn in (raw_pending if isinstance(raw_pending, list) else ())
+        if isinstance(asn, int) and not isinstance(asn, bool)
+    )
+    retry = document.get("next_retry_after_utc")
+    ttl = document.get("ttl_seconds")
+    ttl_seconds = (
+        ttl if isinstance(ttl, int) and not isinstance(ttl, bool) else CDN_IP_CACHE_TTL_SECONDS
+    )
+    return PreferredIpCache(
+        updated_at_utc=str(document.get("updated_at_utc", "")),
+        ttl_seconds=ttl_seconds,
+        pending_carriers=pending,
+        next_retry_after_utc=retry if isinstance(retry, str) else None,
+        entries=tuple(entries),
+    )
+
+
+def write_preferred_ip_cache(
+    container: ServiceContainer,
+    entries: tuple[SelectedEdgeIp, ...],
+    pending_carriers: tuple[int, ...],
+    *,
+    next_retry_after_utc: str | None = None,
+    updated_at_utc: str | None = None,
+) -> PreferredIpCache:
+    """Atomically persist a preferred-IP snapshot and return the cache it represents.
+
+    ``updated_at_utc`` 默认取当前时间；本轮一个运营商都没探完时调用方会传旧值，
+    让 TTL 照常过期告警，而不是把一次失败的刷新伪装成“刚刚更新”。
+    """
+    cache = PreferredIpCache(
+        updated_at_utc=(
+            updated_at_utc
+            if updated_at_utc is not None
+            else container.clock.now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
+        ),
+        ttl_seconds=CDN_IP_CACHE_TTL_SECONDS,
+        pending_carriers=tuple(pending_carriers),
+        next_retry_after_utc=next_retry_after_utc,
+        entries=tuple(entries),
+    )
+    payload = json.dumps(
+        {
+            "schema_version": _CACHE_SCHEMA_VERSION,
+            "updated_at_utc": cache.updated_at_utc,
+            "ttl_seconds": cache.ttl_seconds,
+            "pending_carriers": list(cache.pending_carriers),
+            "next_retry_after_utc": cache.next_retry_after_utc,
+            "entries": [
+                {
+                    "ip": entry.ip,
+                    "pop": entry.pop,
+                    "carrier_asn": entry.carrier_asn,
+                    "carrier_tag": entry.carrier_tag,
+                    "slot": entry.slot,
+                    "p50_ms": entry.p50_ms,
+                    "p90_ms": entry.p90_ms,
+                    "loss_ratio": entry.loss_ratio,
+                    "score_ms": entry.score_ms,
+                }
+                for entry in cache.entries
+            ],
+        },
+        ensure_ascii=False,
+        indent=2,
+        sort_keys=True,
+    )
+    container.fs.write_atomic(
+        container.paths.cloudflare_cdn_ips_file,
+        (payload + "\n").encode("utf-8"),
+        mode=0o600,
+    )
+    return cache
+
+
+def load_preferred_cdn_endpoints(
+    container: ServiceContainer,
+    state: State,
+    *,
+    on_warning: Callable[[str], None] | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """``(node_name, ip)`` pairs from the cache; stale caches warn but never degrade."""
+    cache = read_preferred_ip_cache(container)
+    if cache is None or state.cf_node_prefix is None:
+        return ()
+    try:
+        updated = datetime.strptime(cache.updated_at_utc, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc
+        )
+    except ValueError:
+        updated = None
+    now = container.clock.now_utc()
+    stale = updated is None or (now - updated).total_seconds() > cache.ttl_seconds
+    if stale and on_warning is not None:
+        on_warning(
+            "Cloudflare 优选缓存已过期，请检查 easy_x-cloudflare-ip-refresh.timer；"
+            "仍沿用现有节点，不做降级"
+        )
+    # 同一个 IP 可能同时登上两家运营商的榜：去重后节点名顺延，避免客户端出现重复节点。
+    ips = tuple(dict.fromkeys(entry.ip for entry in cache.entries))
+    return tuple(
+        (f"{state.cf_node_prefix}{index}", ip)
+        for index, ip in enumerate(ips, start=1)
+    )
+
+
+def build_candidate_pool(
+    container: ServiceContainer,
+    *,
+    sni: str,
+    previous_ips: Sequence[str] = (),
+    max_candidates: int | None = None,
+) -> tuple[CandidateEdgeIp, ...]:
+    """Sample Cloudflare official CIDRs, keep historical winners and precheck TLS+H2."""
+    if max_candidates is not None:
+        target = max_candidates
+        precheck = max(target, (target * 3) // 2)
+    elif previous_ips:
+        target = CLOUDFLARE_OPTIMIZER_REGULAR_CANDIDATES
+        precheck = CLOUDFLARE_OPTIMIZER_REGULAR_PRECHECK
+    else:
+        target = CLOUDFLARE_OPTIMIZER_INITIAL_CANDIDATES
+        precheck = CLOUDFLARE_OPTIMIZER_INITIAL_PRECHECK
+    official = container.cloudflare.fetch_official_ipv4_cidrs()
+    rotation = int(container.clock.now_utc().timestamp() // 7200)
+    sampled = sample_candidates(
+        official,
+        previous_ips=previous_ips,
+        rotation_seed=rotation,
+        max_candidates=precheck,
+    )
+    if not sampled:
+        return ()
+    by_ip = {candidate.ip: candidate for candidate in sampled}
+    verified = container.cloudflare.filter_tls_h2_candidates(
+        tuple(by_ip), sni=sni, limit=target
+    )
+    return tuple(by_ip[ip] for ip in verified if ip in by_ip)
+
+
+def refresh_preferred_cdn_ips(
+    container: ServiceContainer,
+    *,
+    token: SecretStr | None = None,
+    on_step: Callable[[str], None] | None = None,
+    sni: str | None = None,
+    max_candidates: int | None = None,
+) -> IpRefreshReport:
+    """Probe China-mainland carriers within the hourly credit budget and persist the top-N.
+
+    The budget is read from ``GlobalpingQuota`` after every measurement: a full round is
+    probed while credits are plentiful, then single-carrier slices run for the rest of the
+    candidates as long as the merged prefix plus that tail still cover
+    ``CDN_OPTIMIZER_MIN_SLICED_CANDIDATES`` entries. Carriers that cannot be probed keep
+    their old cache entries and are written to ``pending_carriers``; no partial carrier
+    result is ever persisted, and a round where nothing completes keeps the previous
+    ``updated_at_utc`` so the 24h TTL warning still fires.
+    """
+    notify = (lambda _message: None) if on_step is None else on_step
+    with container.lock.acquire(container.paths.preferred_ip_refresh_lock):
+        store = StateStore(container.fs, container.paths)
+        token = token if token is not None else store.load_globalping_token()
+        if token is None:
+            return IpRefreshReport((), (), ("缺少 Globalping Token，已保留现有缓存",))
+        previous = read_preferred_ip_cache(container)
+        try:
+            if not sni:
+                raise EasyXError("Cloudflare 优选缺少节点域名 SNI")
+            prior_ips = (
+                tuple(dict.fromkeys(entry.ip for entry in previous.entries))
+                if previous is not None
+                else ()
+            )
+            candidates = build_candidate_pool(
+                container, sni=sni, previous_ips=prior_ips, max_candidates=max_candidates
+            )
+        except (EasyXError, OSError) as exc:
+            kept = () if previous is None else previous.entries
+            return IpRefreshReport(
+                kept, (), (f"刷新 Cloudflare 优选 IP 失败（{exc}），已保留现有缓存",)
+            )
+        if not candidates:
+            kept = () if previous is None else previous.entries
+            return IpRefreshReport(kept, (), ("Cloudflare 候选 IP 池为空，已保留现有缓存",))
+        pop_by_ip = {candidate.ip: candidate.pop for candidate in candidates}
+        samples: list[TcpProbeSample] = []
+        completed: set[int] = set()
+        quota = GlobalpingQuota(remaining=None, limit=None, reset_seconds=None)
+        failure: str | None = None
+
+        def measure(request: TcpProbeRequest) -> bool:
+            """Spend one measurement, waiting out a short reset window once; False stops."""
+            nonlocal quota, failure
+            for attempt in (0, 1):
+                try:
+                    batch, reported = container.globalping.measure_tcp(request, token=token)
+                except (EasyXError, OSError) as exc:
+                    failure = str(exc)
+                    exc_reset = exc.retry_after_seconds if isinstance(exc, CloudApiError) else None
+                    if exc_reset is not None and exc_reset >= 0:
+                        quota = GlobalpingQuota(
+                            remaining=quota.remaining,
+                            limit=quota.limit,
+                            reset_seconds=exc_reset,
+                        )
+                        if attempt == 0 and exc_reset <= _TIER3_MAX_WAIT_SECONDS:
+                            # 窗口马上重置：等完这一小段再试一次，不让整轮任务直接挂掉。
+                            # 只认本次异常给的窗口：上一次成功探测留下的 reset 与本轮错误无关。
+                            container.clock.sleep(exc_reset + 1)
+                            continue
+                    return False
+                samples.extend(batch)
+                quota = reported
+                failure = None
+                return True
+            return False
+
+        index = 0
+        waits = 0
+        while index < len(candidates):
+            if not measure(TcpProbeRequest(target_ip=candidates[index].ip)):
+                break
+            index += 1
+            notify(f"已合并探测 {index}/{len(candidates)} 个候选 IP（剩余额度 {quota.remaining}）")
+            remaining = quota.remaining
+            if remaining is None or remaining >= _MERGED_CREDITS_PER_IP * (
+                len(candidates) - index
+            ):
+                continue
+            reset = quota.reset_seconds
+            # 档位 3：窗口马上重置就等一次再续（有界），否则立即收手，绝不长阻塞。
+            if waits < 1 and reset is not None and reset <= _TIER3_MAX_WAIT_SECONDS:
+                waits += 1
+                container.clock.sleep(reset + 1)
+                quota = GlobalpingQuota(remaining=None, limit=quota.limit, reset_seconds=None)
+                continue
+            break
+        if failure is None and index == len(candidates):
+            completed = set(CDN_OPTIMIZER_CARRIER_ASNS)
+        order = (
+            list(
+                dict.fromkeys(
+                    [
+                        *(() if previous is None else previous.pending_carriers),
+                        *CDN_OPTIMIZER_CARRIER_ASNS,
+                    ]
+                )
+            )
+            if failure is None and index < len(candidates)
+            else []
+        )
+        for asn in order:
+            remaining = quota.remaining
+            if remaining is not None and remaining < _SLICED_CREDITS_PER_IP:
+                break
+            # 预算按“候选条数”计：已合并探完的前 index 个不再重复消耗额度。
+            slice_budget = (
+                len(candidates) - index
+                if remaining is None
+                else min(len(candidates) - index, remaining // _SLICED_CREDITS_PER_IP)
+            )
+            # 门槛看累计覆盖而不是尾部长度：合并段已探完的前 index 个同样计入该运营商的样本，
+            # 尾部不足 6 个时继续补完，而不是把这一轮已花掉的额度整笔作废。
+            if slice_budget <= 0 or index + slice_budget < CDN_OPTIMIZER_MIN_SLICED_CANDIDATES:
+                break
+            probed = 0
+            for candidate in candidates[index : index + slice_budget]:
+                if not measure(TcpProbeRequest(target_ip=candidate.ip, carrier_asns=(asn,))):
+                    break
+                probed += 1
+            if probed < slice_budget:
+                # 只跑了一半的运营商不落残缺结果：保留旧缓存，交给下一轮补齐。
+                break
+            completed.add(asn)
+            notify(f"已完成 {asn} 运营商切片探测（剩余额度 {quota.remaining}）")
+        degraded = failure
+        remaining = quota.remaining
+        if (
+            degraded is None
+            and index < len(candidates)
+            and remaining is not None
+            and remaining < _TIER3_REMAINING_FLOOR
+        ):
+            degraded = f"Globalping 额度耗尽（remaining={remaining}）"
+        scored = dict(
+            evaluate_probe_samples(
+                samples, pop_by_ip=pop_by_ip, loss_penalty_ms=CDN_OPTIMIZER_LOSS_PENALTY_MS
+            )
+        )
+        for asn in CDN_OPTIMIZER_CARRIER_ASNS:
+            if asn in completed and scored.get(asn):
+                continue
+            completed.discard(asn)
+            scored.pop(asn, None)
+            old = () if previous is None else tuple(
+                entry for entry in previous.entries if entry.carrier_asn == asn
+            )
+            if old:
+                scored[asn] = tuple(
+                    ScoredEdgeIp(
+                        ip=entry.ip,
+                        pop=entry.pop,
+                        carrier_asn=entry.carrier_asn,
+                        p50_ms=entry.p50_ms,
+                        p90_ms=entry.p90_ms,
+                        loss_ratio=entry.loss_ratio,
+                        score_ms=entry.score_ms,
+                    )
+                    for entry in old
+                )
+        selected = select_optimized_ips(scored)
+        pending = tuple(
+            asn for asn in CDN_OPTIMIZER_CARRIER_ASNS if asn not in completed
+        )
+        reason = degraded
+        if reason is None and pending:
+            reason = f"额度不足、候选尾部过短或无达标节点（remaining={quota.remaining}）"
+        # 冷却窗口已知时把重试时点同时落盘并写进告警：定时器回 journal、人工跑命令回终端，
+        # 两种路径都能看到下一轮什么时候才真的有额度。
+        retry_after = None
+        if reason is not None and quota.reset_seconds is not None:
+            retry_after = (
+                container.clock.now_utc() + timedelta(seconds=quota.reset_seconds)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        warnings = (
+            ()
+            if reason is None
+            else (
+                "Cloudflare 优选 IP 刷新未完整完成"
+                f"（{reason}），已保留现有缓存 / 仅更新已完成运营商；"
+                f"未完成运营商：{'、'.join(str(asn) for asn in pending)}；将在下一轮优先补齐"
+                + (f"；Globalping 额度预计 {retry_after} 重置" if retry_after else ""),
+            )
+        )
+        if not selected:
+            # 一个节点都没选出来（首次就 429、Globalping 不可达或全部候选丢包超限）时
+            # 故意不落盘：空缓存无处可存（read_preferred_ip_cache 对空 entries 返回 None），
+            # pending_carriers 与冷却时点只经告警 / 退出码露出，由 2h 定时器下一轮重试。
+            # 首次失败时本来也没有旧节点要保留，“优先补齐”提示在这里没有意义。
+            kept = () if previous is None else previous.entries
+            return IpRefreshReport(
+                kept,
+                pending,
+                (
+                    *warnings,
+                    "未选出可用节点，已保留现有缓存" if kept else "未选出可用节点",
+                ),
+            )
+        write_preferred_ip_cache(
+            container,
+            selected,
+            pending,
+            next_retry_after_utc=retry_after,
+            updated_at_utc=None if completed or previous is None else previous.updated_at_utc,
+        )
+        return IpRefreshReport(
+            tuple(selected),
+            pending,
+            warnings,
+            tuple(asn for asn in CDN_OPTIMIZER_CARRIER_ASNS if asn in completed),
+        )

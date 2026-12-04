@@ -10,7 +10,6 @@ from typing import Literal
 from easy_x.adapters.mangle import TrafficCounters
 from easy_x.domain.constants import (
     DEFAULT_CDN_TRAFFIC_PROTECTION_GB,
-    DEFAULT_GCORE_TRAFFIC_PROTECTION_GB,
 )
 from easy_x.domain.errors import ConfigError, ExternalCommandError, StateError
 from easy_x.domain.models import State
@@ -55,18 +54,10 @@ class TrafficGuardOutcome:
 
 
 def limit_bytes_for(state: State) -> int:
-    """The CDN traffic ceiling of this deployment, in bytes.
-
-    Gcore 的免费额度是 1 TB 十进制（1000 GB ≈ 931 GiB），默认上限因此比 CloudFront 低。
-    """
+    """The CDN traffic ceiling of this deployment, in bytes."""
     if state.cdn_traffic_protection_gb is not None:
         return state.cdn_traffic_protection_gb * _GIB
-    default_gb = (
-        DEFAULT_GCORE_TRAFFIC_PROTECTION_GB
-        if get_topology(state.protocol).cdn_provider == "gcore"
-        else DEFAULT_CDN_TRAFFIC_PROTECTION_GB
-    )
-    return default_gb * _GIB
+    return DEFAULT_CDN_TRAFFIC_PROTECTION_GB * _GIB
 
 
 def seed_userinfo(container: ServiceContainer, state: State) -> None:
@@ -274,8 +265,6 @@ def sync_cdn_traffic(container: ServiceContainer, state: State) -> TrafficGuardO
             if counters.downlink_bytes < previous.last_downlink:
                 # The chain was rebuilt and restarted counting: take the absolute value.
                 increment = counters.downlink_bytes
-            # 本机只数回环下行一段；Gcore 官方把回源与回端两段都算进套餐额度。
-            increment *= get_topology(locked_state.protocol).cdn_traffic_legs
             usage = replace(
                 previous,
                 used_bytes=previous.used_bytes + increment,

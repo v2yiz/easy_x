@@ -116,5 +116,9 @@ class PathLayout:
         return self.etc_dir / "globalping.token"
 
     @property
-    def gcore_cdn_ips_file(self) -> Path:
-        return self.var_lib_dir / "gcore-cdn-ips.json"
+    def cloudflare_cdn_ips_file(self) -> Path:
+        return self.var_lib_dir / "cloudflare-cdn-ips.json"
+
+    @property
+    def preferred_ip_refresh_lock(self) -> Path:
+        return self.var_lib_dir / "preferred-ip-refresh.lock"

@@ -39,7 +39,10 @@ class FlockLockProvider:
                         raise
                     if time.monotonic() >= deadline:
                         os.close(handle_fd)
-                        raise ExternalCommandError(f"等待写锁超时：{key}") from exc
+                        raise ExternalCommandError(
+                            f"等待文件锁超时（{self._timeout_seconds:g} 秒）：{key}；"
+                            "另一个 easy_x 进程仍持有该锁，请等它结束后重试"
+                        ) from exc
                     time.sleep(0.05)
             self._fds[key] = handle_fd
         self._depths[key] = depth + 1

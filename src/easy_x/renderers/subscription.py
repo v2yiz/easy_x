@@ -25,7 +25,7 @@ _NODE_MARKER = "# EASY_X_PROXY_NODE"
 _NAME_MARKER = "# EASY_X_PROXY_NAME"
 _GROUP_MARKER = "# EASY_X_PROXY_GROUP"
 
-# 模式 4 的自动测速组：成员恒为实际渲染出的 Gcore 节点，永不为空。
+# 优选模式的自动测速组：成员恒为实际渲染出的优选节点，永不为空。
 _CDN_AUTO_GROUP = "CDN-AUTO"
 _CDN_AUTO_BLOCK_HEAD = (
     f"    - name: {_CDN_AUTO_GROUP}",
@@ -50,7 +50,7 @@ def render_subscription_bundle(
 ) -> SubscriptionBundle:
     """Render every subscription product once per node for both default and -all variants.
 
-    ``cdn_endpoints`` holds ``(node_name, server_ip)`` pairs of the optimised Gcore edges.
+    ``cdn_endpoints`` holds ``(node_name, server_ip)`` pairs of the optimised CDN edges.
     An empty sequence (cold start, no cache) degrades to the single ``cf_node_domain`` node.
     """
     spec = get_topology(state.protocol)
@@ -62,13 +62,14 @@ def render_subscription_bundle(
             raise ConfigError(f"{state.protocol.value} 缺少直连节点名")
         direct = (build_xray_reality_uri(state), build_mihomo_xray_reality_yaml(state))
         products.append((False, node_name, *direct))
+    use_cdn_auto = spec.ip_optimizer != "none" and bool(cdn_endpoints)
     if spec.cdn_provider != "none":
         prefix = state.cf_node_prefix
         if prefix is None:
             raise ConfigError(f"{state.protocol.value} 缺少 CDN 节点名")
         endpoints: list[tuple[str, str | None]] = (
             [(name, server) for name, server in cdn_endpoints]
-            if spec.cdn_provider == "gcore"
+            if use_cdn_auto
             else []
         )
         if not endpoints:
@@ -105,15 +106,15 @@ def render_subscription_bundle(
             *_CDN_AUTO_BLOCK_HEAD,
             *(f"        - {json_scalar(name)}" for name in cdn_node_names),
         ]
-        if spec.cdn_provider == "gcore"
+        if use_cdn_auto
         else []
     )
     for suffix, include_optional in (("", False), ("-all", True)):
         chosen = [entry for entry in products if include_optional or not entry[0]]
         uris = [uri for _, _, uri, _ in chosen]
         names = [name for _, name, _, _ in chosen]
-        if spec.cdn_provider == "gcore":
-            # 直连 Reality 排第一，CDN-AUTO 紧随其后；单个 Gcore 优选节点仅留在 CDN-AUTO 内，
+        if use_cdn_auto:
+            # 直连 Reality 排第一，CDN-AUTO 紧随其后；单个优选节点仅留在 CDN-AUTO 内，
             # 不平铺进 PROXY 组，避免主选择列表被多个边缘节点刷屏。
             cdn_set = set(cdn_node_names)
             non_cdn = [name for name in names if name not in cdn_set]

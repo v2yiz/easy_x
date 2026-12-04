@@ -1,17 +1,25 @@
-"""Cloudflare API adapter: token, DNS records and Transform Rules rulesets."""
+"""Cloudflare API adapter: token, DNS records, Transform Rules and official edge IPs."""
 
 import hashlib
+import ipaddress
 import json
 import re
+import socket
+import ssl
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 
 from easy_x.adapters._common import json_string_field
 from easy_x.domain.constants import (
     CF_MANAGED_COMMENT,
     CF_OWNED_COMMENT_PREFIX,
     CF_TOKEN_RE,
+    CLOUDFLARE_IPS_API_URL,
+    CLOUDFLARE_IPS_V4_TEXT_URL,
     ORIGIN_KEY_HEADER,
+    PORT_PUBLIC_HTTPS,
 )
 from easy_x.domain.errors import CloudApiError, ExternalCommandError, ValidationError
 from easy_x.domain.models import SecretStr
@@ -338,49 +346,6 @@ class CloudflareAdapter:
                 raise
         return True
 
-    def ensure_ns_delegation(
-        self,
-        token: SecretStr,
-        zone_id: str,
-        *,
-        name: str,
-        nameservers: Sequence[str],
-        ttl: int = 1,
-        comment: str = CF_MANAGED_COMMENT,
-    ) -> tuple[DnsRecord, ...]:
-        """Create the missing managed NS records of ``name`` and leave every other record alone.
-
-        A name may legitimately hold several NS records, so this path cannot go through
-        ``upsert_dns_record`` (which refuses more than one same-name record). Records pointing
-        at another nameserver — the user's own delegation — are never rewritten or deleted.
-        """
-        fqdn = validate_fqdn(name, allow_underscore=True)
-        targets = [
-            validate_fqdn(target.rstrip("."), allow_underscore=True) for target in nameservers
-        ]
-        existing = self.list_dns_records(token, zone_id, name=fqdn, record_type="NS")
-        ensured: list[DnsRecord] = []
-        for target in targets:
-            current = [record for record in existing if record.content.rstrip(".") == target]
-            if current:
-                ensured.extend(current)
-                continue
-            created, _ = self._api_json(
-                "POST",
-                self._zone_path(zone_id, "/dns_records"),
-                token=token,
-                payload={
-                    "type": "NS",
-                    "name": fqdn,
-                    "content": target,
-                    "proxied": False,
-                    "ttl": ttl,
-                    "comment": comment,
-                },
-            )
-            ensured.append(_dns_record(created))
-        return tuple(ensured)
-
     def _ruleset_rules(
         self, token: SecretStr, zone_id: str, ruleset_id: str
     ) -> list[object]:
@@ -512,6 +477,92 @@ class CloudflareAdapter:
                         raise
                 deleted.append(f"cloudflare:ruleset:{ruleset_id}/{rule_id}")
         return tuple(deleted)
+
+    def fetch_official_ipv4_cidrs(self) -> tuple[str, ...]:
+        """Fetch Cloudflare's unauthenticated official IPv4 CIDR list (API with text fallback)."""
+        raw_cidrs: list[str] = []
+        try:
+            response = self._http.request("GET", CLOUDFLARE_IPS_API_URL, timeout=15.0)
+            if 200 <= response.status < 300 and response.body:
+                parsed: object = json.loads(response.body.decode("utf-8"))
+                result = parsed.get("result") if isinstance(parsed, Mapping) else None
+                entries = result.get("ipv4_cidrs") if isinstance(result, Mapping) else None
+                if isinstance(entries, list):
+                    raw_cidrs = [str(item).strip() for item in entries if isinstance(item, str)]
+        except (ExternalCommandError, UnicodeDecodeError, json.JSONDecodeError):
+            raw_cidrs = []
+        if not raw_cidrs:
+            try:
+                fallback = self._http.request("GET", CLOUDFLARE_IPS_V4_TEXT_URL, timeout=15.0)
+            except ExternalCommandError as exc:
+                raise CloudApiError(f"cloudflare ips-v4 fetch failed: {exc}") from None
+            if not 200 <= fallback.status < 300:
+                raise CloudApiError(f"cloudflare ips-v4 returned http {fallback.status}")
+            raw_cidrs = [
+                line.strip()
+                for line in fallback.body.decode("utf-8", errors="replace").splitlines()
+                if line.strip()
+            ]
+        validated: list[str] = []
+        for cidr in raw_cidrs:
+            try:
+                validated.append(str(ipaddress.IPv4Network(cidr, strict=False)))
+            except ValueError:
+                continue
+        if not validated:
+            raise CloudApiError("cloudflare official ipv4 cidr list is empty")
+        return tuple(validated)
+
+    def filter_tls_h2_candidates(
+        self,
+        ips: Sequence[str],
+        *,
+        sni: str,
+        limit: int,
+        timeout: float = 1.5,
+    ) -> tuple[str, ...]:
+        """Keep up to ``limit`` IPs that negotiate TLS + ALPN ``h2`` for ``sni``."""
+        if not ips or limit <= 0:
+            return ()
+        host = validate_fqdn(sni)
+        workers = min(16, len(ips))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                (ip, pool.submit(probe_tls_h2, ip, sni=host, timeout=timeout)) for ip in ips
+            ]
+            accepted: list[str] = []
+            for index, (ip, future) in enumerate(futures):
+                if len(accepted) >= limit:
+                    for _, pending in futures[index:]:
+                        pending.cancel()
+                    break
+                if future.result():
+                    accepted.append(ip)
+        return tuple(accepted)
+
+
+_H2_SSL_CONTEXT: ssl.SSLContext | None = None
+_H2_SSL_CONTEXT_LOCK = threading.Lock()
+
+
+def probe_tls_h2(ip: str, *, sni: str, timeout: float = 1.5) -> bool:
+    """Return whether ``ip:443`` completes a TLS handshake negotiating ALPN ``h2``."""
+    global _H2_SSL_CONTEXT
+    # 并发预检共用一份上下文：建默认上下文要读系统 CA，每个线程各建一份既慢又白费。
+    with _H2_SSL_CONTEXT_LOCK:
+        if _H2_SSL_CONTEXT is None:
+            created = ssl.create_default_context()
+            created.set_alpn_protocols(["h2"])
+            _H2_SSL_CONTEXT = created
+        context = _H2_SSL_CONTEXT
+    try:
+        with (
+            socket.create_connection((ip, PORT_PUBLIC_HTTPS), timeout=timeout) as raw,
+            context.wrap_socket(raw, server_hostname=sni) as tls,
+        ):
+            return tls.selected_alpn_protocol() == "h2"
+    except OSError:
+        return False
 
 
 def _rule_matches(existing: Mapping[str, object], expected: Mapping[str, object]) -> bool:

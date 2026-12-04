@@ -21,8 +21,6 @@ PORT_LOCAL_CDN_BACKEND = 10086
 PORT_LOCAL_REALITY_CAMOUFLAGE = 9443
 
 DEFAULT_CDN_TRAFFIC_PROTECTION_GB = 985
-# Gcore 的 1 GB = 10^9 字节，免费 1 TB = 10^12 字节 ≈ 931.3 GiB；911 GiB 约占 97.8%。
-DEFAULT_GCORE_TRAFFIC_PROTECTION_GB = 911
 
 PRIVATE_IPV4_CIDRS: tuple[str, ...] = (
     "0.0.0.0/8",
@@ -54,7 +52,6 @@ SUB_DOWNLOAD_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
 REALITY_PUBLIC_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{43}=?\Z")
 
 _ASCII_TOKEN_PATTERN = r"[!-~]{16,512}"
-GCORE_TOKEN_RE = re.compile(_ASCII_TOKEN_PATTERN)
 GLOBALPING_TOKEN_RE = re.compile(_ASCII_TOKEN_PATTERN)
 
 XRAY_RELEASE_BASE = "https://github.com/XTLS/Xray-core/releases/download"
@@ -80,35 +77,60 @@ ZABBLY_SUPPORTED_CODENAMES: frozenset[str] = frozenset(
     {"bookworm", "trixie", "jammy", "noble", "resolute"}
 )
 
-GCORE_API_BASE_URL = "https://api.gcore.com"
-GCORE_PUBLIC_NET_LIST_URL = f"{GCORE_API_BASE_URL}/cdn/public-net-list"
-GCORE_PUBLIC_IP_LIST_URL = f"{GCORE_API_BASE_URL}/cdn/public-ip-list"
-GCORE_GEOFEED_URL = "https://geofeed.gcore.lu/IP-Range.csv"
-GCORE_ACME_NS_RECORDS: tuple[str, ...] = ("ns1.gcorelabs.net", "ns2.gcdn.services")
-# purge-cloud 靠这些后缀判定“这个 Zone 曾被 Gcore 托管”；账号可能有其它 NS 组合。
-GCORE_NS_DOMAIN_SUFFIXES: tuple[str, ...] = ("gcorelabs.net", "gcdn.services", "gcore.com")
-GCORE_PROPAGATION_MAX_ATTEMPTS = 180
-# 进度回调节流：每 30 秒一条（10s 轮询 × 3），避免 30 分钟刷出 180 行
-GCORE_PROPAGATION_PROGRESS_INTERVAL_SECONDS = 30.0
-GCORE_PROPAGATION_INTERVAL_SECONDS = 10.0
-GCORE_EDGE_CERT_REISSUE_LIMIT = 1
 
-# 东亚 5 POP：刻意不含新加坡，优选只从中国大陆三网探针可达的东亚边缘取点。
-GCORE_OPTIMIZER_POPS: frozenset[str] = frozenset({"ICN", "HK", "TYO", "OSA", "SEL"})
-GCORE_OPTIMIZER_PROBE_COUNTRY = "CN"
+CDN_OPTIMIZER_PROBE_COUNTRY = "CN"
 # 固定优先级顺序：电信 CT、联通 CU、移动 CM。
-GCORE_OPTIMIZER_CARRIER_ASNS: tuple[int, ...] = (4134, 4837, 9808)
-GCORE_OPTIMIZER_PROBES_PER_CARRIER = 2
-GCORE_OPTIMIZER_TCP_PACKETS = 5
-GCORE_OPTIMIZER_TARGET_PORT = 443
-GCORE_OPTIMIZER_MAX_LOSS_RATIO = 20.0
-GCORE_OPTIMIZER_PER_CARRIER_LIMIT = 2
-GCORE_OPTIMIZER_DEFAULT_MAX_CANDIDATES = 24
-GCORE_OPTIMIZER_MIN_SLICED_CANDIDATES = 6
-GCORE_IP_CACHE_TTL_SECONDS = 24 * 3600
+CDN_OPTIMIZER_CARRIER_ASNS: tuple[int, ...] = (4134, 4837, 9808)
+CDN_OPTIMIZER_PROBES_PER_CARRIER = 2
+CDN_OPTIMIZER_TCP_PACKETS = 5
+CDN_OPTIMIZER_TARGET_PORT = 443
+CDN_OPTIMIZER_MAX_LOSS_RATIO = 20.0
+CDN_OPTIMIZER_PER_CARRIER_LIMIT = 2
+CDN_OPTIMIZER_MIN_SLICED_CANDIDATES = 6
+CDN_IP_CACHE_TTL_SECONDS = 24 * 3600
+# 综合评分丢包惩罚：每 1% 丢包折算 +15ms 等效延迟，让 0 丢包节点具备明显优势。
+CDN_OPTIMIZER_LOSS_PENALTY_MS = 15.0
+
+CLOUDFLARE_IPS_API_URL = "https://api.cloudflare.com/client/v4/ips"
+CLOUDFLARE_IPS_V4_TEXT_URL = "https://www.cloudflare.com/ips-v4"
+CLOUDFLARE_OPTIMIZER_INITIAL_CANDIDATES = 48
+CLOUDFLARE_OPTIMIZER_REGULAR_CANDIDATES = 36
+CLOUDFLARE_OPTIMIZER_INITIAL_PRECHECK = 72
+CLOUDFLARE_OPTIMIZER_REGULAR_PRECHECK = 54
+# 只排 162.158.0.0/16 这一半：官方列表里它与另一半同属一个 /15，而另一半含着
+# T3 种子段（合法入站边缘），跟着排掉会误杀；这个 /16 主要用于回源 egress。
+CLOUDFLARE_EXCLUDED_EGRESS_CIDRS: tuple[str, ...] = ("162.158.0.0/16",)
+# 三档已知优选种子段（均须与官方 /client/v4/ips 求交集后才参与抽样）：
+# T1 小而精经典段，T2 主力入站大段，T3 补充探索段（经本机 TLS+H2 预检后才送测）。
+CLOUDFLARE_PREFERRED_CIDRS: tuple[tuple[str, str], ...] = (
+    ("103.21.244.0/22", "T1"),
+    ("103.22.200.0/22", "T1"),
+    ("103.31.4.0/22", "T1"),
+    ("188.114.96.0/20", "T1"),
+    ("190.93.240.0/20", "T1"),
+    ("173.245.48.0/20", "T1"),
+    ("131.0.72.0/22", "T1"),
+    ("197.234.240.0/22", "T1"),
+    ("104.16.0.0/16", "T2"),
+    ("104.17.0.0/16", "T2"),
+    ("104.18.0.0/16", "T2"),
+    ("104.19.0.0/16", "T2"),
+    ("104.20.0.0/16", "T2"),
+    ("104.21.0.0/16", "T2"),
+    ("104.22.0.0/16", "T2"),
+    ("104.24.0.0/16", "T2"),
+    ("104.25.0.0/16", "T2"),
+    ("104.26.0.0/16", "T2"),
+    ("104.27.0.0/16", "T2"),
+    ("172.64.0.0/16", "T2"),
+    ("172.67.0.0/16", "T2"),
+    ("162.159.128.0/17", "T3"),
+    ("108.162.192.0/18", "T3"),
+    ("141.101.64.0/18", "T3"),
+    ("198.41.128.0/17", "T3"),
+)
 
 GLOBALPING_API_BASE_URL = "https://api.globalping.io/v1"
-GLOBALPING_HOURLY_CREDIT_LIMIT = 500
 GLOBALPING_MAX_PROBES_PER_MEASUREMENT = 500
 
 SKYLINE_REPO_URL = "https://github.com/CYBERVERSE-Research/skyline-speeder"

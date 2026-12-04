@@ -43,11 +43,11 @@ def test_command_runner_strips_the_globalping_token_from_children(
 ) -> None:
     # GLOBALPING_TOKEN 没有 EASY_X_ 前缀，得靠精确名字剔除，否则会进每个子进程环境。
     monkeypatch.setenv("GLOBALPING_TOKEN", "gp-token-must-not-leak")
-    monkeypatch.setenv("EASY_X_GCORE_API_TOKEN", "gcore-token-must-not-leak")
+    monkeypatch.setenv("EASY_X_CF_TOKEN", "cf-token-must-not-leak")
     monkeypatch.setenv("UNRELATED_VISIBLE", "visible")
     script = (
         "import os; print(os.environ.get('GLOBALPING_TOKEN', 'absent')); "
-        "print(os.environ.get('EASY_X_GCORE_API_TOKEN', 'absent')); "
+        "print(os.environ.get('EASY_X_CF_TOKEN', 'absent')); "
         "print(os.environ.get('UNRELATED_VISIBLE', 'absent'))"
     )
 

@@ -3,14 +3,14 @@
 from dataclasses import dataclass
 from typing import Protocol
 
+from easy_x.domain.cdn_ip_pool import TcpProbeSample
 from easy_x.domain.constants import (
-    GCORE_OPTIMIZER_CARRIER_ASNS,
-    GCORE_OPTIMIZER_PROBE_COUNTRY,
-    GCORE_OPTIMIZER_PROBES_PER_CARRIER,
-    GCORE_OPTIMIZER_TARGET_PORT,
-    GCORE_OPTIMIZER_TCP_PACKETS,
+    CDN_OPTIMIZER_CARRIER_ASNS,
+    CDN_OPTIMIZER_PROBE_COUNTRY,
+    CDN_OPTIMIZER_PROBES_PER_CARRIER,
+    CDN_OPTIMIZER_TARGET_PORT,
+    CDN_OPTIMIZER_TCP_PACKETS,
 )
-from easy_x.domain.gcore_ip_pool import TcpProbeSample
 from easy_x.domain.models import SecretStr
 
 
@@ -19,11 +19,11 @@ class TcpProbeRequest:
     """One Globalping TCP ping measurement scoped strictly to China mainland carrier ASNs."""
 
     target_ip: str
-    port: int = GCORE_OPTIMIZER_TARGET_PORT
-    country: str = GCORE_OPTIMIZER_PROBE_COUNTRY
-    carrier_asns: tuple[int, ...] = GCORE_OPTIMIZER_CARRIER_ASNS
-    probe_limit_per_carrier: int = GCORE_OPTIMIZER_PROBES_PER_CARRIER
-    packets: int = GCORE_OPTIMIZER_TCP_PACKETS
+    port: int = CDN_OPTIMIZER_TARGET_PORT
+    country: str = CDN_OPTIMIZER_PROBE_COUNTRY
+    carrier_asns: tuple[int, ...] = CDN_OPTIMIZER_CARRIER_ASNS
+    probe_limit_per_carrier: int = CDN_OPTIMIZER_PROBES_PER_CARRIER
+    packets: int = CDN_OPTIMIZER_TCP_PACKETS
 
 
 @dataclass(frozen=True)

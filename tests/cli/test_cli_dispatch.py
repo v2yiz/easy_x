@@ -1001,12 +1001,11 @@ def test_edit_sub_rejects_an_invalid_document_without_touching_state(tmp_path: P
             "edge",
             "main",
             _OWNER_TOKEN,
-            "",  # CDN 优选前缀：随机默认
             "203.0.113.10",
             "1",  # 定时重启策略：每天凌晨 4 点（默认）
             "",  # 收尾菜单：默认稍后自己重启
         ],
-        secrets=[_CF_TOKEN],
+        secrets=[_CF_TOKEN, ""],
     )
     code = main(
         ["install", "--json"],

@@ -26,7 +26,6 @@ from easy_x.domain.validators import (
     is_ssrf_private_ipv4,
     validate_allowed_tokens,
     validate_fqdn,
-    validate_gcore_token,
     validate_globalping_token,
     validate_ipv4,
     validate_local_node_name,
@@ -154,10 +153,6 @@ def prompt_secret(
             return secret
     if not io.is_tty():
         raise UserInputError(f"需要在终端中交互输入：{label}")
-        secret = SecretStr(default)
-        if validator is not None:
-            validator(secret)
-        return secret
     while True:
         answer = io.read_secret(f"{label}: ").strip()
         if not answer and default is not None:
@@ -256,7 +251,6 @@ _REBOOT_HOUR_DEFAULT = 4
 # CDN 优选地址：10 位前缀（首位字母，其后字母或数字）+ 按模式拼接的泛域名后缀。
 _CDN_EDGE_SUFFIXES: Mapping[str, str] = {
     "cloudfront": "cloudfront.182682.xyz",
-    "cloudflare": "cloudflare.182682.xyz",
 }
 _CDN_EDGE_PREFIX_RE = re.compile(r"[a-z][a-z0-9]{9}")
 _CDN_EDGE_TAIL_ALPHABET = string.digits + string.ascii_lowercase
@@ -446,7 +440,6 @@ def prompt_ssh_port(
 CF_TOKEN_ENV = "EASY_X_CF_TOKEN"
 AWS_KEY_ID_ENV = "EASY_X_AWS_ACCESS_KEY_ID"
 AWS_SECRET_ENV = "EASY_X_AWS_SECRET_ACCESS_KEY"
-GCORE_TOKEN_ENV = "EASY_X_GCORE_API_TOKEN"
 GLOBALPING_TOKEN_ENV = "GLOBALPING_TOKEN"
 
 _MODE_DESCRIPTIONS: Mapping[ProtocolId, str] = {
@@ -455,11 +448,8 @@ _MODE_DESCRIPTIONS: Mapping[ProtocolId, str] = {
         "VLESS Reality 直连 + CloudFront (WebSocket)，需 Cloudflare Token + AWS 密钥"
     ),
     ProtocolId.REALITY_CLOUDFLARE: (
-        "VLESS Reality 直连 + CloudFlare (XHTTP)，需 Cloudflare Token"
-    ),
-    ProtocolId.REALITY_GCORE: (
-        "VLESS Reality 直连 + Gcore (WebSocket)，需 Cloudflare Token + Gcore Token + "
-        "Globalping Token"
+        "VLESS Reality 直连 + CloudFlare (XHTTP)，需 Cloudflare Token，"
+        "部署订阅时可配 Globalping Token 启用 IP 精选"
     ),
 }
 
@@ -473,12 +463,6 @@ _PROMPTED_FIELDS: tuple[tuple[str, str, str, str | None], ...] = (
         "subscription_domain",
         "订阅域名（一级子域名，兼作 CloudFront 节点域名，如 sub.example.com）",
         "cloudfront",
-        None,
-    ),
-    (
-        "subscription_domain",
-        "订阅域名（一级子域名，兼作 Gcore CDN 节点域名，如 sub.example.com）",
-        "gcore",
         None,
     ),
     (
@@ -522,7 +506,6 @@ class InstallAnswers:
     allowed_tokens: Mapping[str, SecretStr]
     aws_access_key_id: str | None
     aws_secret_access_key: SecretStr | None
-    gcore_api_token: SecretStr | None = None
     globalping_token: SecretStr | None = None
 
 
@@ -664,7 +647,6 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
             or (kind == "cloudflare" and spec.cdn_provider == "cloudflare")
             or (kind == "reality" and spec.direct_reality)
             or (kind == "cloudfront" and spec.cdn_provider == "cloudfront")
-            or (kind == "gcore" and spec.cdn_provider == "gcore")
         )
         if not deploy_subscription and (
             name == "sub_download_name"
@@ -675,13 +657,11 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         if not applicable:
             continue
         zone = fields.get("cf_zone")
-        if name == "cf_node_prefix" and spec.cdn_provider == "gcore":
-            # 模式 4 的节点名 = 前缀 + 运营商 + 槽位（如 CDN移动1），默认前缀用 CDN。
-            default: str | None = "CDN"
-        elif name in _ZONE_SUBDOMAIN_PREFIXES and zone:
-            default = f"{_ZONE_SUBDOMAIN_PREFIXES[name]}.{zone}"
-        else:
-            default = tty_default
+        default: str | None = (
+            f"{_ZONE_SUBDOMAIN_PREFIXES[name]}.{zone}"
+            if name in _ZONE_SUBDOMAIN_PREFIXES and zone
+            else tty_default
+        )
         fields[name] = prompt_text(io, label, default=default, validator=field_validators[name])
     fields.setdefault("sub_download_name", _DEFAULT_SUB_DOWNLOAD_NAME)
     # 订阅访问密码允许粘贴多行 JSON，与 IPv4 一并在字段循环之后按固定顺序处理。
@@ -734,8 +714,8 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         except ValidationError as exc:
             io.write(f"输入无效：{exc}\n")
             buffered = _read_token_answer(io)
-    # CDN 优选地址：默认是现生成的 10 位前缀，回车采用；按拓扑拼固定泛域名后缀。
-    # 无 CDN 的拓扑没有边地址，Gcore（自行分配 account CNAME）也不问，直接留空。
+    # CDN 优选地址：仅模式 2（CloudFront）按固定泛域名后缀拼 10 位前缀；
+    # 模式 3（Cloudflare）改走 Globalping IP 精选，不再询问优选前缀。
     cdn_edge_address: str | None = None
     if spec.cdn_provider in _CDN_EDGE_SUFFIXES:
         default_prefix = secrets.choice(string.ascii_lowercase) + "".join(
@@ -766,7 +746,6 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         raise UserInputError("安装需要 Cloudflare API Token")
     aws_key_id: str | None = None
     aws_secret: SecretStr | None = None
-    gcore_api_token: SecretStr | None = None
     globalping_token: SecretStr | None = None
     if spec.cdn_provider == "cloudfront":
         aws_key_id = prompt_text(
@@ -779,34 +758,15 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         # 模式 2 只有一个订阅域名与一个回源域名：节点名与回源 SNI 都复用它们。
         fields["cf_node_domain"] = fields["subscription_domain"]
         fields["cf_origin_domain"] = fields["direct_domain"]
-    if spec.cdn_provider == "gcore":
-        io.write(
-            "Gcore CDN 说明：\n"
-            "  - 需要带 CDN 读写权限的 Gcore Permanent API Token，本工具不会把它落盘\n"
-            "  - 订阅域名的 _acme-challenge 会委派给 Gcore Managed DNS 自动签发边缘证书；"
-            "账号未开启 Managed DNS 时安装会在云端阶段失败\n"
-            "  - Gcore CDN 的 AUP 对代理流量有限制，请把 CDN 当作直连 Reality 之外的备用通道\n"
-            "  - 优选 IP 需要 Globalping Token（按探针次数计费，认证后 500 tests/小时）\n"
-        )
-        gcore_api_token = prompt_secret(
-            io,
-            "Gcore API Token（输入不回显）",
-            env_var=GCORE_TOKEN_ENV,
-            validator=validate_gcore_token,
-        )
+    # 模式 3 的 Globalping Token 只服务订阅优选：不部署订阅就不问，免得选了一个用不上的凭据。
+    if spec.cdn_provider == "cloudflare" and deploy_subscription:
         globalping_token = prompt_secret(
             io,
-            "Globalping API Token（输入不回显）",
+            "Globalping API Token（输入不回显，留空跳过 Cloudflare IP 精选）",
             env_var=GLOBALPING_TOKEN_ENV,
+            required=False,
             validator=validate_globalping_token,
         )
-        if gcore_api_token is None:
-            raise UserInputError("安装需要 Gcore API Token")
-        if globalping_token is None:
-            raise UserInputError("安装需要 Globalping API Token")
-        # 模式 4 与模式 2 对称：订阅域名兼作 CDN 节点域名，回源域名复用直连域名。
-        fields["cf_node_domain"] = fields["subscription_domain"]
-        fields["cf_origin_domain"] = fields["direct_domain"]
     return InstallAnswers(
         protocol=protocol,
         deploy_subscription=deploy_subscription,
@@ -816,6 +776,5 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         allowed_tokens=owner_tokens,
         aws_access_key_id=aws_key_id,
         aws_secret_access_key=aws_secret,
-        gcore_api_token=gcore_api_token,
         globalping_token=globalping_token,
     )

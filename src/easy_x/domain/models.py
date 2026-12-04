@@ -6,6 +6,7 @@ from dataclasses import dataclass, fields
 from types import MappingProxyType
 from typing import Literal, cast
 
+from easy_x.domain.cdn_ip_pool import preferred_node_names
 from easy_x.domain.constants import (
     HOST_INIT_SCHEMA_VERSION,
     INSTALL_PROGRESS_SCHEMA_VERSION,
@@ -14,7 +15,6 @@ from easy_x.domain.constants import (
     TOKEN_VALUE_RE,
 )
 from easy_x.domain.errors import StateError, ValidationError
-from easy_x.domain.gcore_ip_pool import gcore_node_names
 from easy_x.domain.topology import ProtocolId, get_topology, required_state_fields
 
 TcpAcceleration = Literal["skyline", "bbr", "default"]
@@ -207,10 +207,6 @@ class State:
     origin_header_secret: SecretStr | None = None
     cloudflare_transform_ruleset_id: str | None = None
     cloudflare_transform_rule_id: str | None = None
-    gcore_origin_group_id: int | None = None
-    gcore_cdn_resource_id: int | None = None
-    gcore_cdn_cname: str | None = None
-    gcore_edge_cert_id: int | None = None
 
     def __post_init__(self) -> None:
         # Local import keeps this module free of a models <-> validators import cycle.
@@ -249,6 +245,16 @@ class State:
             validators.validate_local_node_name(
                 self.direct_node_name, field_name="direct_node_name"
             )
+        if (
+            spec.ip_optimizer != "none"
+            and self.cf_node_prefix is not None
+            and self.direct_node_name is not None
+            and self.direct_node_name in preferred_node_names(self.cf_node_prefix)
+        ):
+            raise StateError(
+                "direct_node_name must not reuse an optimised node name of"
+                f" cf_node_prefix {self.cf_node_prefix}"
+            )
         if self.cf_node_domain is not None and self.direct_domain == self.cf_node_domain:
             raise StateError("direct_domain must differ from cf_node_domain")
         if self.cdn_traffic_protection_gb is not None and self.cdn_traffic_protection_gb <= 0:
@@ -261,28 +267,12 @@ class State:
             )
         ):
             raise StateError("reality_public_key must be non-empty printable text")
-        if spec.cdn_provider in {"cloudfront", "gcore", "none"}:
+        if spec.cdn_provider in {"cloudfront", "none"}:
             validators.validate_subscription_domain_conflict(
                 subscription_domain=self.subscription_domain,
                 cf_origin_domain=self.cf_origin_domain,
                 direct_domain=self.direct_domain,
             )
-        if spec.cdn_provider == "gcore":
-            for name in _GCORE_POSITIVE_ID_FIELDS:
-                value = getattr(self, name)
-                if value is not None and (isinstance(value, bool) or value <= 0):
-                    raise StateError(f"{name} must be a positive integer")
-            cname = self.gcore_cdn_cname
-            if cname is not None:
-                # Gcore 账号的 CNAME 目标不能是用户自己的域名，否则 CNAME 成环。
-                normalized = validators.validate_fqdn(cname, field_name="gcore_cdn_cname")
-                clashes = [
-                    other
-                    for other in ("subscription_domain", "cf_node_domain")
-                    if normalized == getattr(self, other)
-                ]
-                if clashes:
-                    raise StateError(f"gcore_cdn_cname must differ from {clashes[0]}")
 
     def to_json_dict(self, include_secrets: bool = True) -> dict[str, object]:
         payload: dict[str, object] = {}
@@ -318,10 +308,10 @@ class State:
             cf_node_prefix = _as_optional_str(raw, "cf_node_prefix")
             if (
                 cf_node_prefix is not None
-                and get_topology(_as_str(raw, "protocol")).cdn_provider == "gcore"
+                and get_topology(_as_str(raw, "protocol")).ip_optimizer != "none"
             ):
-                # 模式 4 还会渲染 6 个 CDN<运营商><槽位> 节点：手改 state.json 也要在这里拦住重名。
-                local_names.extend(gcore_node_names(cf_node_prefix))
+                # 优选模式会渲染最多 6 个 <prefix><序号> 节点，加载 state.json 时同步拦截重名。
+                local_names.extend(preferred_node_names(cf_node_prefix))
             raw_direct_node_name = _as_optional_str(raw, "direct_node_name")
             return cls(
                 schema_version=_as_schema_version(raw, STATE_SCHEMA_VERSION),
@@ -381,10 +371,6 @@ class State:
                     raw, "cloudflare_transform_ruleset_id"
                 ),
                 cloudflare_transform_rule_id=_as_optional_str(raw, "cloudflare_transform_rule_id"),
-                gcore_origin_group_id=_as_optional_int(raw, "gcore_origin_group_id"),
-                gcore_cdn_resource_id=_as_optional_int(raw, "gcore_cdn_resource_id"),
-                gcore_cdn_cname=_optional_fqdn(raw, "gcore_cdn_cname"),
-                gcore_edge_cert_id=_as_optional_int(raw, "gcore_edge_cert_id"),
             )
         except StateError:
             raise
@@ -396,13 +382,6 @@ _TOPOLOGY_CONDITIONAL_FIELDS: tuple[str, ...] = tuple(
     field.name
     for field in fields(State)
     if field.name != "scheduled_reboot_hour" and field.default is None
-)
-
-# Gcore 主键类字段：布尔值会静默变成 0/1，因此显式拒绝。
-_GCORE_POSITIVE_ID_FIELDS: tuple[str, ...] = (
-    "gcore_origin_group_id",
-    "gcore_cdn_resource_id",
-    "gcore_edge_cert_id",
 )
 
 
@@ -440,7 +419,7 @@ class InstallIdentity:
             raise StateError(
                 f"install identity carries cf_node_domain for {self.protocol.value}"
             )
-        if spec.cdn_provider not in {"cloudfront", "gcore"} and self.cf_origin_domain is not None:
+        if spec.cdn_provider != "cloudfront" and self.cf_origin_domain is not None:
             raise StateError(
                 f"install identity carries cloudfront fields for {self.protocol.value}"
             )

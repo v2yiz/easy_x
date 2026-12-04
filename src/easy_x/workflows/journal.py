@@ -14,8 +14,8 @@ from easy_x.domain.topology import ProtocolId
 from easy_x.workflows._common import read_camouflage_manifest
 from easy_x.workflows.container import (
     CERT_RENEW_UNITS,
+    CLOUDFLARE_IP_REFRESH_UNITS,
     CORE_UNITS,
-    GCORE_UNITS,
     PROBE_LOG_UNIT,
     REBOOT_UNITS,
     TRAFFIC_GUARD_UNITS,
@@ -32,7 +32,7 @@ APPLICATION_STEP_ORDER: tuple[str, ...] = (
     "camouflage",
     "core_services",
     "maintenance_timers",
-    "gcore_local_state",
+    "preferred_cdn_ip_state",
 )
 
 
@@ -134,7 +134,13 @@ def _revert_maintenance_timers(
     container: ServiceContainer, protocol: ProtocolId
 ) -> tuple[tuple[str, str], ...]:
     warnings: list[tuple[str, str]] = []
-    units = (*TRAFFIC_GUARD_UNITS, *REBOOT_UNITS, *CERT_RENEW_UNITS, *GCORE_UNITS, PROBE_LOG_UNIT)
+    units = (
+        *TRAFFIC_GUARD_UNITS,
+        *REBOOT_UNITS,
+        *CERT_RENEW_UNITS,
+        *CLOUDFLARE_IP_REFRESH_UNITS,
+        PROBE_LOG_UNIT,
+    )
     for unit in units:
         try:
             container.systemd.remove_unit(unit)
@@ -203,13 +209,11 @@ def _revert_application_rule(container: ServiceContainer, protocol: ProtocolId) 
     container.firewall.delete_stale_rules(only_port=PORT_PUBLIC_HTTPS)
 
 
-def _revert_gcore_local_state(
+def _revert_preferred_cdn_ip_state(
     container: ServiceContainer, protocol: ProtocolId
 ) -> None:
-    """Drop the Gcore preferred-IP cache and token, only for the Gcore topology."""
-    if protocol is not ProtocolId.REALITY_GCORE:
-        return None
-    container.fs.remove(container.paths.gcore_cdn_ips_file)
+    """Drop the preferred-IP cache and the Globalping token of an optimised topology."""
+    container.fs.remove(container.paths.cloudflare_cdn_ips_file)
     StateStore(container.fs, container.paths).remove_globalping_token()
     return None
 
@@ -224,5 +228,5 @@ _STEP_HANDLERS: dict[str, _StepHandler] = {
     "mangle": _revert_mangle,
     "probe_log": _revert_probe_log,
     "ufw_rules": _revert_application_rule,
-    "gcore_local_state": _revert_gcore_local_state,
+    "preferred_cdn_ip_state": _revert_preferred_cdn_ip_state,
 }

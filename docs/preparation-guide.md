@@ -8,8 +8,7 @@
 | :--- | :--- | :--- |
 | **模式 1 纯 Reality** | Zone Read + DNS Edit | — |
 | **模式 2 Reality + CloudFront** | Zone Read + DNS Edit | AWS IAM 访问密钥 |
-| **模式 3 Reality + CloudFlare** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | — |
-| **模式 4 Reality + Gcore** | Zone Read + DNS Edit | Gcore Permanent API Token + Globalping API Token |
+| **模式 3 Reality + CloudFlare** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | Globalping API Token（可选，部署订阅时用于三网 IP 精选） |
 
 > [!NOTE]
 > 订阅访问密码在 `easy_x install` 交互中生成或输入：回车自动生成单用户 Token；多用户可直接粘贴 `{"user1": "token1", "user2": "token2"}`（用户名 1–64 位字母/数字/`._-`，Token 8–128 位字母/数字/`._~-`）。安装后通过 `sudo easy_x edit-sub` 管理用户 Token。
@@ -55,7 +54,6 @@
 - **模式 1**：部署订阅时需 2 个子域名（直连域名 + 订阅域名）；仅输出节点时需 1 个直连域名。
 - **模式 2**：需 2 个子域名（直连域名 + 订阅/CloudFront 节点域名），回源默认复用直连域名。
 - **模式 3**：需 2 个子域名（直连域名 + 橙云节点域名）。
-- **模式 4**：需 2 个子域名（直连域名 + Gcore 节点/订阅域名），回源默认复用直连域名，并由安装器自动配置 `_acme-challenge` 的 NS 委派。
 - 所有相关子域名 DNS 记录均由 `easy_x` 自动创建与维护；若存在旧记录，安装时可按终端提示确认接管。
 
 ## 2. Cloudflare API Token 准备（全模式）
@@ -154,19 +152,11 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
 
 ![AWS IAM 创建访问密钥：选择在 AWS 之外运行的应用程序](img/aws/aws-iam-create-access-key.svg)
 
-## 4. Gcore 与 Globalping 凭据准备（模式 4）
+## 4. Globalping 凭据准备（模式 3 可选）
 
-模式 4 只需准备两个 API Token，所有 Gcore CDN 与 DNS 资源由安装器自动创建。本机内置 911 GiB 月度双向计费流量熔断保护（对应 Gcore 免费额度 1 TB 流量）。
+模式 3 如需启用 Cloudflare 三网 IP 精选，安装时提供下方的 Globalping API Token；不提供则回退为单个 CDN 节点，其余功能不受影响。
 
-### 4.1 Gcore Permanent API Token
-
-1. 登录 [Gcore 控制台](https://portal.gcore.com/)，确认已开通 **CDN** 与 **DNS（Managed DNS）**（均选 **Free** 计划即可）。
-2. 进入右上角头像 → **Profile → API tokens → Create token**。
-3. 选择 **Permanent API token**，权限角色选择 **Administrators**，创建后立即保存。
-
-该 Token 仅在当前进程内存中使用；后续执行 `apply-cloud`、`uninstall` 或 `purge-cloud` 时通过交互输入或环境变量 `EASY_X_GCORE_API_TOKEN` 提供。
-
-### 4.2 Globalping API Token
+### 4.1 Globalping API Token
 
 1. 使用 GitHub 账号登录 [Globalping Dashboard](https://dash.globalping.io/)。
 2. 进入左侧 **Tokens → Generate a new token**，创建后立即保存（认证免费额度 500 tests/小时）。

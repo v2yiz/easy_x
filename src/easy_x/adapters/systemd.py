@@ -77,6 +77,7 @@ class SystemdManager:
         on_calendar: str | None = None,
         on_unit_active_sec: str | None = None,
         on_boot_sec: str | None = None,
+        on_active_sec: str | None = None,
         accuracy_sec: str | None = None,
         randomized_delay_sec: str | None = None,
         wanted_by: str = "timers.target",
@@ -90,6 +91,8 @@ class SystemdManager:
             lines.append(f"OnUnitActiveSec={_single_line(on_unit_active_sec, 'OnUnitActiveSec')}")
         if on_boot_sec:
             lines.append(f"OnBootSec={_single_line(on_boot_sec, 'OnBootSec')}")
+        if on_active_sec:
+            lines.append(f"OnActiveSec={_single_line(on_active_sec, 'OnActiveSec')}")
         if accuracy_sec:
             lines.append(f"AccuracySec={_single_line(accuracy_sec, 'AccuracySec')}")
         if randomized_delay_sec:

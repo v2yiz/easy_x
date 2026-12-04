@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.13.2 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.14.0 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`。
@@ -30,7 +30,7 @@ sudo easy_x apply
 - **热重载 Caddy**：通过 admin socket 就地重载配置，保持在途连接不断开。
 - **Skyline 自愈**：`skyline` 模式下重放 sysctl 与 `fq` 队列并检查服务健康，异常时自动执行一次幂等重装。
 - **伪装站保护**：保留 `/var/www/easy_x/camouflage/index.html` 中已有的自定义页面。
-- **流量熔断控制**（模式 2/4）：支持 `--blocked` 保持熔断态重建，或 `--unblock` 在配额未耗尽或跨月后解除本机阻断。
+- **流量熔断控制**（模式 2）：支持 `--blocked` 保持熔断态重建，或 `--unblock` 在配额未耗尽或跨月后解除本机阻断。
 
 ### 1.3 `apply-cloud`：同步云端资源
 
@@ -40,12 +40,11 @@ sudo easy_x apply
 sudo easy_x apply-cloud
 ```
 
-凭据优先读取环境变量（`EASY_X_CF_TOKEN`、`EASY_X_AWS_ACCESS_KEY_ID` / `EASY_X_AWS_SECRET_ACCESS_KEY`、`EASY_X_GCORE_API_TOKEN`），未设置时从 `/etc/easy_x/cloudflare.token` 读取或通过交互输入。
+凭据优先读取环境变量（`EASY_X_CF_TOKEN`、`EASY_X_AWS_ACCESS_KEY_ID` / `EASY_X_AWS_SECRET_ACCESS_KEY`），未设置时从 `/etc/easy_x/cloudflare.token` 读取或通过交互输入。
 
 - **模式 1**：同步直连与订阅域名的灰云 `A` 记录。
 - **模式 2**：同步回源 `A` 记录，以云端现状收敛 ACM 证书与 CloudFront 分发（等待 `Deployed`，上限 900 秒）并更新订阅 `CNAME`。
 - **模式 3**：校验 Zone SSL/TLS 为 `Full (strict)`，同步橙云 `A` 记录与 `X-Easy-X-Origin-Key` Transform Rule。
-- **模式 4**：同步回源 `A` 记录、订阅 `CNAME` 与 `_acme-challenge` NS 委派，收敛 Gcore Origin Group、CDN Resource 与边缘证书（安装期等待超时后可用此命令完成复验）。
 
 收敛完成后自动执行公网探活验收（订阅模式校验无效 Token 返回 `403`，单节点模式校验未知路径返回 `404`）。
 
@@ -63,8 +62,8 @@ sudo easy_x apply-cloud
 | `sudo easy_x edit-sub [--config-file <path>]` | 修改订阅名称、多用户 Token、外部聚合节点与 `cdnEdgeAddress` |
 | `sudo easy_x renew-cert` | 通过 Certbot DNS-01 续期本机证书并重载 Caddy |
 | `sudo easy_x hellogfw` | 分析 TCP `443` 主动探测日志（`--log-file` 与 `-h` 免 root） |
-| `sudo easy_x cdn-traffic-sync` | （模式 2/4）采样流量计数器并同步熔断状态 |
-| `sudo easy_x gcore-refresh-ips` | （模式 4）探测三网并刷新 Gcore 优选 IP 与订阅 |
+| `sudo easy_x cdn-traffic-sync` | （模式 2）采样流量计数器并同步熔断状态 |
+| `sudo easy_x refresh-ips [--candidates <N>]` | （模式 3）探测三网并刷新 CDN 优选 IP 与订阅 |
 | `sudo easy_x upgrade [--ref <ref>]` | 更新 `easy_x` 代码与启动器 |
 | `sudo easy_x update-core` | 更新最新版 Xray 与锁定版 Caddy `2.11.9` 并重启 |
 | `sudo easy_x tcp-resume` | 重启进入 6.12+ 内核后完成 Skyline Speeder 安装 |
@@ -107,8 +106,8 @@ sudo easy_x apply-cloud
 | `easy_x-xray.service` | Xray Core 代理核心（`/etc/easy_x/xray/config.json`） |
 | `easy_x-caddy.service` | Caddy 订阅、回源与伪装站（`/etc/easy_x/caddy/Caddyfile`） |
 | `easy_x-certbot-renew.timer` | 每周自动执行 `easy_x renew-cert` 续期证书 |
-| `easy_x-cdn-traffic-guard.timer` | （模式 2/4）每 15 秒采样 CDN 流量并同步熔断状态 |
-| `easy_x-gcore-ip-refresh.timer` | （模式 4）每 2 小时自动刷新三网优选 IP |
+| `easy_x-cdn-traffic-guard.timer` | （模式 2）每 15 秒采样 CDN 流量并同步熔断状态 |
+| `easy_x-cloudflare-ip-refresh.timer` | （模式 3，启用优选且部署订阅时）每 2 小时自动刷新三网优选 IP |
 | `easy_x-reboot.timer` | （可选）每日定时重启 |
 
 实时查看日志：
@@ -124,7 +123,7 @@ sudo easy_x renew-cert
 ```
 
 - **模式 1 / 模式 3**：通过 Certbot DNS-01 分别续期 `easy_x`（直连域名）与 `easy_x-cdn`（订阅/橙云域名）两张隔离证书。
-- **模式 2 / 模式 4**：续期源站 `easy_x` 证书并重载 Caddy；边缘证书分别由 AWS ACM 与 Gcore 自动续期。
+- **模式 2**：续期源站 `easy_x` 证书并重载 Caddy；边缘证书由 AWS ACM 自动续期。
 
 ## 5. 订阅与多用户管理
 
@@ -141,14 +140,14 @@ sudo easy_x edit-sub                            # 交互式修改并粘贴 JSON
 sudo easy_x edit-sub --config-file sub.json     # 从 JSON 文件发布
 ```
 
-- **配置结构**：顶层支持 `allowedTokens`（用户名到 Token 映射）、`nodes`（外部 VLESS 节点列表，模板见 `src/easy_x/templates/aggregation.example.json`）及模式 2/3 可选的 `cdnEdgeAddress`。
+- **配置结构**：顶层支持 `allowedTokens`（用户名到 Token 映射）、`nodes`（外部 VLESS 节点列表，模板见 `src/easy_x/templates/aggregation.example.json`）及模式 2 可选的 `cdnEdgeAddress`（模式 3 启用 Globalping 优选后由优选缓存接管，旧实例如需启用优选，卸载后重装并配置 Globalping Token 即可）。
 - **可选节点**：节点配置 `"optional": true` 时仅出现在 `&node=all` 订阅中；缺省字段默认 `port=443`、`udp=true`、`fp=chrome`。
-- **模式 4 优选节点**：由 `sudo easy_x gcore-refresh-ips` 探测大陆三网（电信/联通/移动），剔除丢包 >20% 的候选后按 `0.6×p50 + 0.4×p90` 各取前 2，生成最多 6 个节点并汇总至 `CDN-AUTO` 组。
+- **模式 3 优选节点**：由 `sudo easy_x refresh-ips` 探测大陆三网（电信/联通/移动），剔除丢包 >20% 的候选后按 `0.6×p50 + 0.4×p90 + 15.0×loss_ratio` 各取前 2，按 IP 去重后生成最多 6 个节点并汇总至 `CDN-AUTO` 组；优选只服务订阅产物，未部署订阅时既不跑安装期探测也不装 2 小时定时器。
 - **路径与鉴权**：`/subscribe` 与 `/sub` 校验 Token（非法返回 `403`），其余路径返回 `404`。
 
-## 6. CDN 流量保护（模式 2 / 模式 4）
+## 6. CDN 流量保护（模式 2）
 
-- **计量口径**：通过 iptables `mangle` 统计回环 `127.0.0.1:10086` 下行流量（模式 2 计 1 倍，阈值 `985 GiB`；模式 4 按 Gcore 双向计费口径计 2 倍，阈值 `911 GiB`），按 UTC 自然月累计至 `/var/lib/easy_x/cdn-traffic.json`。
+- **计量口径**：通过 iptables `mangle` 统计回环 `127.0.0.1:10086` 下行流量（阈值 `985 GiB`），按 UTC 自然月累计至 `/var/lib/easy_x/cdn-traffic.json`。
 - **订阅流量头**：定时同步 `/etc/easy_x/caddy/subscription-userinfo`，客户端自动展示当月已用流量与下月 1 日重置时间。
 - **熔断与恢复**：达阈值后自动移除 Xray CDN 入站并将 CDN 路径设为 `503`（直连与伪装站保持正常）；次月 UTC 零点自动清零恢复。因瞬时计数异常触发熔断时，确认配额未满后执行 `sudo easy_x apply --unblock` 恢复。
 - **状态查看**：执行 `sudo easy_x status` 查看 `traffic_usage`（`enforced: false` 时执行 `sudo easy_x cdn-traffic-sync` 或 `sudo easy_x apply` 收敛）。
@@ -163,18 +162,18 @@ sudo easy_x uninstall
 
 按「云端资源 → 本机节点组件」顺序幂等清理，并保留主机初始化基线（Swap、sysctl、Skyline、SSH 端口、Fail2ban、UFW 基线与 `host-init.json`）以及用户自定义伪装站文件，卸载后可直接重新安装。
 
-模式 2 需提供 AWS 凭据（环境变量或交互输入），模式 4 需提供 `EASY_X_GCORE_API_TOKEN`。
+模式 2 需提供 AWS 凭据（环境变量或交互输入）。
 
 ### 7.2 独立云端清理（`purge-cloud`）
 
-VPS 已销毁或无本地状态时，清理归属 `easy_x` 的 Cloudflare、CloudFront/ACM 与 Gcore 资源：
+VPS 已销毁或无本地状态时，清理归属 `easy_x` 的 Cloudflare 与 CloudFront/ACM 资源：
 
 ```bash
 sudo easy_x purge-cloud --zone example.com --domain node.example.com --yes
 sudo easy_x purge-cloud --all --yes
 ```
 
-清理前可通过 `EASY_X_CF_TOKEN`、`EASY_X_AWS_*`、`EASY_X_GCORE_API_TOKEN` 传入对应凭据；未传范围参数时进入交互选择。
+清理前可通过 `EASY_X_CF_TOKEN`、`EASY_X_AWS_*` 传入对应凭据；未传范围参数时进入交互选择。
 
 ## 8. 主动探测日志分析（`hellogfw`）
 
@@ -198,8 +197,7 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 | **`systemctl` 超时** | 执行 `systemctl status <unit>` 与 `journalctl -u <unit> -n 50` 定位卡点，服务恢复后重跑 `sudo easy_x apply`。 |
 | **CloudFront 返回 502** | 检查安全组 TCP `443` 放行，执行 `sudo easy_x renew-cert` 核对源站证书。 |
 | **CDN 回源返回 503** | 触发本机月度流量熔断，执行 `sudo easy_x status` 查看配额，日常先切换至直连节点。 |
-| **模式 4 边缘传播超时** | 等待数分钟后执行 `EASY_X_GCORE_API_TOKEN=... sudo easy_x apply-cloud` 完成收敛；持续未就绪时核对 Gcore Managed DNS 与 `_acme-challenge` NS 委派。 |
-| **模式 4 优选额度不足** | Globalping 认证额度为 500 tests/小时，等待窗口重置后由 2 小时定时器自动续跑或手动执行 `sudo easy_x gcore-refresh-ips`。 |
+| **模式 3 优选额度不足** | Globalping 认证额度为 500 tests/小时，等待窗口重置后由 2 小时定时器自动续跑或手动执行 `sudo easy_x refresh-ips`。 |
 | **Reality 直连回落伪装站** | 核对服务端与客户端时间同步（`timedatectl status`），保持两端时钟偏差在 2 分钟内。 |
 | **订阅返回 403 / 404** | 403 核对 Token，404 核对路径（`/subscribe` 或 `/sub`），执行 `sudo easy_x show` 获取正确链接。 |
 | **`apply-cloud` 公网验收失败** | 先执行 `sudo easy_x apply` 确认本机服务与证书正常，再重跑 `sudo easy_x apply-cloud`。 |

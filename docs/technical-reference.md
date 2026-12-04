@@ -1,38 +1,36 @@
 # 系统架构与技术参考
 
-本文档说明 `easy_x` 的四模式网络拓扑、安全边界、订阅事务、主机初始化生命周期、流量保护与代码分层。
+本文档说明 `easy_x` 的三模式网络拓扑、安全边界、订阅事务、主机初始化生命周期、流量保护与代码分层。
 
-## 1. 四模式拓扑总览
+## 1. 三模式拓扑总览
 
-`easy_x` 由单一能力矩阵 `TOPOLOGIES`（[topology.py](../src/easy_x/domain/topology.py)）驱动四种部署模式，共用同一套安装状态机、订阅事务引擎与回滚框架。
+`easy_x` 由单一能力矩阵 `TOPOLOGIES`（[topology.py](../src/easy_x/domain/topology.py)）驱动三种部署模式，共用同一套安装状态机、订阅事务引擎与回滚框架。
 
-| 特性 | 模式 1 (`reality`) | 模式 2 (`reality-cloudfront`) | 模式 3 (`reality-cloudflare`) | 模式 4 (`reality-gcore`) |
-| :--- | :--- | :--- | :--- | :--- |
-| **代理核心** | Xray Core（最新 Release） | Xray Core（最新 Release） | Xray Core（最新 Release） | Xray Core（最新 Release） |
-| **CDN 提供方** | — | AWS CloudFront | Cloudflare 橙云 | Gcore CDN |
-| **直连 Reality** | TCP `443` | TCP `443` | TCP `443` | TCP `443` |
-| **CDN 传输协议** | — | VLESS WebSocket | VLESS XHTTP | VLESS WebSocket |
-| **本机监听端口** | `443`、`127.0.0.1:9443` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` |
-| **源站守卫** | Token 鉴权 | `X-Easy-X-Origin-Key`（CloudFront 源站头） | `X-Easy-X-Origin-Key`（Transform Rule） | `X-Easy-X-Origin-Key`（`staticRequestHeaders`） |
-| **证书拓扑** | 双 lineage (`split_le`) | 单 lineage (`single_le`) + ACM | 双 lineage (`split_le`) | 单 lineage (`single_le`) + Gcore LE |
-| **本机流量熔断** | — | 985 GiB | — | 911 GiB（双向计费口径） |
-| **客户端优选** | — | `cdnEdgeAddress` | `cdnEdgeAddress` | Globalping 三网优选 `CDN-AUTO` |
-| **443 探测日志** | 启用 | 启用 | 启用 | 启用 |
+| 特性 | 模式 1 (`reality`) | 模式 2 (`reality-cloudfront`) | 模式 3 (`reality-cloudflare`) |
+| :--- | :--- | :--- | :--- |
+| **代理核心** | Xray Core（最新 Release） | Xray Core（最新 Release） | Xray Core（最新 Release） |
+| **CDN 提供方** | — | AWS CloudFront | Cloudflare 橙云 |
+| **直连 Reality** | TCP `443` | TCP `443` | TCP `443` |
+| **CDN 传输协议** | — | VLESS WebSocket | VLESS XHTTP |
+| **本机监听端口** | `443`、`127.0.0.1:9443` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` |
+| **源站守卫** | Token 鉴权 | `X-Easy-X-Origin-Key`（CloudFront 源站头） | `X-Easy-X-Origin-Key`（Transform Rule） |
+| **证书拓扑** | 双 lineage (`split_le`) | 单 lineage (`single_le`) + ACM | 双 lineage (`split_le`) |
+| **本机流量熔断** | — | 985 GiB | — |
+| **客户端优选** | — | `cdnEdgeAddress` | Globalping 三网优选 `CDN-AUTO`（可选） |
+| **443 探测日志** | 启用 | 启用 | 启用 |
 
 ### 流量分流链路
 
 - **模式 1（纯 Reality）**：Xray 监听 `443`，合法 Reality 握手走直连；其余流量回落 `127.0.0.1:9443` 的 Caddy，按 SNI 分流伪装站（`easy_x` 证书）与订阅站（`easy_x-cdn` 证书）。
 - **模式 2（Reality + CloudFront）**：Xray 监听 `443`，非 Reality 握手回落 `127.0.0.1:9443` 的 Caddy；校验 `X-Easy-X-Origin-Key` 后反代至 `127.0.0.1:10086` 的 VLESS WS 入站，其余流量展示伪装站。
-- **模式 3（Reality + CloudFlare）**：同单 `443` 回落架构，Caddy 双证书隔离直连与橙云节点域名，校验 Transform Rule 注入的 `X-Easy-X-Origin-Key` 后经 `h2c` 反代至 `127.0.0.1:10086` 的 VLESS XHTTP 入站。
-- **模式 4（Reality + Gcore）**：与模式 2 同构，源站单证书覆盖直连与回源域名；边缘证书通过 `_acme-challenge` NS 委派走 Gcore Managed DNS 自动签发。Gcore 资源配置 `proxy_read_timeout: 120s`、`edge_cache_settings: 0s` 与 `allowedHttpMethods: [GET, HEAD]`，客户端固定 `alpn: [http/1.1]`。优选池取 Gcore `AS199524` 亚太 POP（`ICN/HK/TYO/OSA/SEL`），每 2 小时由 Globalping 从大陆三网（`AS4134/AS4837/AS9808`）探测，剔除丢包 >20% 候选后按 `0.6×p50 + 0.4×p90` 各取前 2，写入 `/var/lib/easy_x/gcore-cdn-ips.json`（24h TTL）。
-
+- **模式 3（Reality + CloudFlare）**：同单 `443` 回落架构，Caddy 双证书隔离直连与橙云节点域名，校验 Transform Rule 注入的 `X-Easy-X-Origin-Key` 后经 `h2c` 反代至 `127.0.0.1:10086` 的 VLESS XHTTP 入站。配置 Globalping Token 且部署订阅后，从 Cloudflare 官方 IPv4 段（`/client/v4/ips`，兜底 `ips-v4`）与三档已知优选段求交集并排除回源段 `162.158.0.0/16`，本机并发预检 `SNI + ALPN h2`（冷启动预检 72 个、日常 54 个，各保留 48/36 个送测），由 `easy_x-cloudflare-ip-refresh.timer` 每 2 小时从大陆三网（`AS4134/AS4837/AS9808`）探测，剔除丢包 >20% 候选后按 `0.6×p50 + 0.4×p90 + 15.0×loss_ratio` 各取前 2，写入 `/var/lib/easy_x/cloudflare-cdn-ips.json`（24h TTL），客户端渲染去重后汇聚至 `CDN-AUTO` 组。
 ## 2. 安全边界与资源归属
 
 - **SSRF 防护**：服务端路由统一引用 `domain/constants.py` 中的 12 条 `PRIVATE_IPV4_CIDRS`（回环、私网、CGNAT、链路本地、多播与保留段）与 `::/0` 进行出口阻断；外部聚合节点的 IPv4 字面量执行同一 CIDR 校验。
-- **密钥隔离**：内存密钥统一封装为 `SecretStr`；`easy_x status` 自动脱敏所有密钥、UUID 与路径；`install-identity.json` 仅存身份信息。Cloudflare Token 以 `0600` 存盘，AWS 密钥与 Gcore Token 仅存于进程内存。
+- **密钥隔离**：内存密钥统一封装为 `SecretStr`；`easy_x status` 自动脱敏所有密钥、UUID 与路径；`install-identity.json` 仅存身份信息。Cloudflare Token 以 `0600` 存盘，AWS 密钥仅存于进程内存；模式 3 部署订阅时 Globalping Token 同样以 `0600` 存于 `/etc/easy_x/globalping.token`。
 - **二进制校验**：Caddy 锁定 `2.11.9` 并校验内置 SHA-512；Xray Core 获取官方最新 Release 并校验随附 `.dgst` SHA-256 及版本自检。
 - **云资源归属**：Cloudflare DNS 记录以 `easy_x` 注释前缀标识归属，CloudFront 分发以 `Comment=easy_x-managed` 标识，ACM 证书以 `easy_x-managed=true` 标签标识，确保管理与清理仅作用于受管资源。
-- **原子锁与回滚**：写操作通过 `/var/lib/easy_x/runtime-write.lock`（`flock`）串行化；安装进度记录于 `/var/lib/easy_x/install-progress.json`，异常时按步骤逆序回滚本机改动。
+- **原子锁与回滚**：写操作通过 `/var/lib/easy_x/runtime-write.lock`（`flock`）串行化；模式 3 的优选刷新另持 `/var/lib/easy_x/preferred-ip-refresh.lock` 防定时器与手动 `refresh-ips` 撞车（探测期不持写锁，只在发布订阅时进入写锁）；安装进度记录于 `/var/lib/easy_x/install-progress.json`，异常时按步骤逆序回滚本机改动。
 - **探测持久化**：`easy_x-probe-log.service`（`After=ufw.service`）在开机时自动重建 `GFW_CHK:` iptables `LOG` 规则。
 
 ## 3. 订阅事务与分发
@@ -58,14 +56,14 @@
 
 1. 校验 Cloudflare Token 与目标 Zone。
 2. 模式 2 以云端现状收敛 ACM 证书与 CloudFront 分发，立即落盘 `state.json` 并等待 `Status=Deployed`（上限 900 秒）。
-3. 同步各模式 DNS 记录、模式 3 Transform Rule 或模式 4 Gcore 资源与边缘证书，落盘 `state.json`。
+3. 同步各模式 DNS 记录与模式 3 的 Transform Rule，落盘 `state.json`。
 4. 执行公网入口探活验收。
 
 瞬时错误重试（最多 3 次，退避 2s/4s）：AWS 限流错误与只读 `5xx`、Cloudflare `429` 与 `GET` 请求的 `5xx`/网络异常自动重试。
 
-## 6. CDN 流量计量与熔断（模式 2/4）
+## 6. CDN 流量计量与熔断（模式 2）
 
-- **计量与周期**：`adapters/mangle.py` 读取 `127.0.0.1:10086` 下行字节计数（模式 2 系数 1，模式 4 系数 2），按 UTC 月份 `YYYY-MM` 写入 `/var/lib/easy_x/cdn-traffic.json`，并同步 `/etc/easy_x/caddy/subscription-userinfo`（`expire` 为下月 1 日 00:00 UTC）。
+- **计量与周期**：`adapters/mangle.py` 读取 `127.0.0.1:10086` 下行字节计数，按 UTC 月份 `YYYY-MM` 写入 `/var/lib/easy_x/cdn-traffic.json`，并同步 `/etc/easy_x/caddy/subscription-userinfo`（`expire` 为下月 1 日 00:00 UTC）。
 - **检查点先行**：切换阻断或解封前先持久化目标状态（`enforced=false`），待订阅头、Xray 与 Caddy 全部落地后置 `enforced=true`；未收敛状态由下次 `cdn-traffic-sync`、`apply` 或 `edit-sub` 自动补齐。
 - **跨月重置**：进入新 UTC 月份时自动清零用量并解除阻断。
 
@@ -88,7 +86,7 @@ easy_x/
 │   ├── __main__.py       # python3 -m easy_x 入口
 │   ├── paths.py          # 运行时路径布局
 │   ├── templates/        # 静态模板（mihomo.yaml、伪装页、聚合节点示例）
-│   ├── domain/           # 纯领域层（constants, topology, models, validators, errors, gcore_ip_pool）
+│   ├── domain/           # 纯领域层（constants, topology, models, validators, errors, cdn_ip_pool）
 │   ├── ports/            # 抽象端口协议（system, cloud, probe）
 │   ├── renderers/        # 纯函数渲染器（xray_server, caddy, subscription, camouflage）
 │   ├── adapters/         # 外部系统与云端适配器

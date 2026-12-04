@@ -4,13 +4,13 @@ import json
 from collections.abc import Mapping
 
 from easy_x.adapters._common import failure_message, json_string_field, validate_port
+from easy_x.domain.cdn_ip_pool import TcpProbeSample
 from easy_x.domain.constants import (
-    GCORE_OPTIMIZER_PROBE_COUNTRY,
+    CDN_OPTIMIZER_PROBE_COUNTRY,
     GLOBALPING_API_BASE_URL,
     GLOBALPING_MAX_PROBES_PER_MEASUREMENT,
 )
 from easy_x.domain.errors import CloudApiError, ExternalCommandError, ValidationError
-from easy_x.domain.gcore_ip_pool import TcpProbeSample
 from easy_x.domain.models import SecretStr
 from easy_x.domain.validators import validate_globalping_token, validate_ipv4
 from easy_x.ports.probe import GlobalpingQuota, TcpProbeRequest
@@ -25,9 +25,11 @@ def _int_header(headers: Mapping[str, str], name: str) -> int | None:
     if raw is None:
         return None
     try:
-        return int(raw.strip())
+        value = int(raw.strip())
     except ValueError:
         return None
+    # 负数不是有效额度或窗口：留着会让等待时长变负（sleep 报 ValueError）。
+    return value if value >= 0 else None
 
 
 class GlobalpingAdapter:
@@ -75,7 +77,14 @@ class GlobalpingAdapter:
             except (UnicodeDecodeError, json.JSONDecodeError):
                 document = None
         if not 200 <= response.status < 300:
-            raise CloudApiError(f"globalping {method} {path} returned http {response.status}")
+            normalized = {name.lower(): value for name, value in response.headers.items()}
+            reset_seconds = _int_header(normalized, "x-ratelimit-reset")
+            if reset_seconds is None:
+                reset_seconds = _int_header(normalized, "retry-after")
+            raise CloudApiError(
+                f"globalping {method} {path} returned http {response.status}",
+                retry_after_seconds=reset_seconds,
+            )
         if not isinstance(document, Mapping):
             raise CloudApiError(f"globalping {method} {path} returned a malformed document")
         return document, response.headers
@@ -90,7 +99,7 @@ class GlobalpingAdapter:
         """Run one TCP ping measurement and return the China-mainland samples plus the quota."""
         target = validate_ipv4(request.target_ip)
         country = request.country.strip().upper()
-        if country != GCORE_OPTIMIZER_PROBE_COUNTRY:
+        if country != CDN_OPTIMIZER_PROBE_COUNTRY:
             raise ValidationError("Globalping 探测必须限定中国大陆探针（country=CN）")
         carriers = tuple(request.carrier_asns)
         if not carriers or any(
