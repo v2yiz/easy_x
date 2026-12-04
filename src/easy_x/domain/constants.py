@@ -38,7 +38,7 @@ PRIVATE_IPV4_CIDRS: tuple[str, ...] = (
 )
 
 RESERVED_NODE_NAMES: frozenset[str] = frozenset(
-    {"AUTO", "CDN-AUTO", "CDN-FALLBACK", "PROXY", "GLOBAL", "DIRECT", "REJECT", "PASS"}
+    {"AUTO", "备用-CDN-AUTO", "CDN-FALLBACK", "PROXY", "GLOBAL", "DIRECT", "REJECT", "PASS"}
 )
 
 CF_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,512}\Z")

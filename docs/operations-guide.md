@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.14.3 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.14.4 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`。
@@ -142,7 +142,7 @@ sudo easy_x edit-sub --config-file sub.json     # 从 JSON 文件发布
 
 - **配置结构**：顶层支持 `allowedTokens`（用户名到 Token 映射）、`nodes`（外部 VLESS 节点列表，模板见 `src/easy_x/templates/aggregation.example.json`）及模式 2 可选的 `cdnEdgeAddress`（模式 3 启用 Globalping 优选后由优选缓存接管，旧实例如需启用优选，卸载后重装并配置 Globalping Token 即可）。
 - **可选节点**：节点配置 `"optional": true` 时仅出现在 `&node=all` 订阅中；缺省字段默认 `port=443`、`udp=true`、`fp=chrome`。
-- **模式 3 优选节点**：由 `sudo easy_x refresh-ips` 探测大陆三网（电信/联通/移动），剔除丢包 >20% 的候选后按 `0.6×p50 + 0.4×p90 + 15.0×loss_ratio` 各取前 2，按 IP 去重后生成最多 6 个节点并汇总至 `CDN-AUTO` 组；优选只服务订阅产物，未部署订阅时既不跑安装期探测也不装 2 小时定时器。
+- **模式 3 优选节点**：由 `sudo easy_x refresh-ips` 探测大陆三网（电信/联通/移动），剔除丢包 >20% 的候选后按 `0.6×p50 + 0.4×p90 + 15.0×loss_ratio` 各取前 2，按 IP 去重后生成最多 6 个节点并汇总至 `备用-CDN-AUTO` 组；优选只服务订阅产物，未部署订阅时既不跑安装期探测也不装 2 小时定时器。
 - **路径与鉴权**：`/subscribe` 与 `/sub` 校验 Token（非法返回 `403`），其余路径返回 `404`。
 
 ## 6. CDN 流量保护（模式 2）

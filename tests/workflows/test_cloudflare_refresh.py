@@ -72,9 +72,9 @@ def test_cloudflare_cold_start_and_regular_refresh_budget_sizes(tmp_path: Path) 
     assert timer.exists()
     assert "OnActiveSec=2h" in timer.read_text(encoding="utf-8")
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
-    assert "name: CDN-AUTO" in mihomo
+    assert "name: 备用-CDN-AUTO" in mihomo
     # 组隐身后不再靠面板“全部测速”连带刷新：必须由内核每轮自测全部成员。
-    cdn_auto = mihomo.split("- name: CDN-AUTO", 1)[1].split("- name:", 1)[0]
+    cdn_auto = mihomo.split("- name: 备用-CDN-AUTO", 1)[1].split("- name:", 1)[0]
     assert "hidden: true" in cdn_auto
     assert "lazy: false" in cdn_auto
     assert "tolerance: 25" in cdn_auto
@@ -106,7 +106,7 @@ def test_cloudflare_without_globalping_token_keeps_classic_single_node(tmp_path:
     assert not host.paths.cloudflare_cdn_ips_file.exists()
     assert not (host.paths.systemd_dir / "easy_x-cloudflare-ip-refresh.timer").exists()
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
-    assert "name: CDN-AUTO" not in mihomo
+    assert "name: 备用-CDN-AUTO" not in mihomo
 
 
 def test_cloudflare_without_subscription_skips_refresh_and_timer(tmp_path: Path) -> None:

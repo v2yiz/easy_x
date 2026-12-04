@@ -28,9 +28,9 @@ _GROUP_MARKER = "# EASY_X_PROXY_GROUP"
 # 优选模式的自动测速组：成员恒为实际渲染出的优选节点，永不为空。
 # hidden + lazy: false 是一对：组在面板主列表里不占位，又不能靠“面板全部测速”
 # 顺带刷新，所以必须让内核每 interval 无条件测一轮成员，否则隐藏后数字永不更新。
-_CDN_AUTO_GROUP = "CDN-AUTO"
-_CDN_AUTO_BLOCK_HEAD = (
-    f"    - name: {_CDN_AUTO_GROUP}",
+_CDN_BACKUP_GROUP = "备用-CDN-AUTO"
+_CDN_BACKUP_BLOCK_HEAD = (
+    f"    - name: {_CDN_BACKUP_GROUP}",
     "      type: url-test",
     "      hidden: true",
     "      url: 'https://www.gstatic.com/generate_204'",
@@ -107,7 +107,7 @@ def render_subscription_bundle(
     files: dict[str, bytes] = {}
     groups = (
         [
-            *_CDN_AUTO_BLOCK_HEAD,
+            *_CDN_BACKUP_BLOCK_HEAD,
             *(f"        - {json_scalar(name)}" for name in cdn_node_names),
         ]
         if use_cdn_auto
@@ -118,14 +118,14 @@ def render_subscription_bundle(
         uris = [uri for _, _, uri, _ in chosen]
         names = [name for _, name, _, _ in chosen]
         if use_cdn_auto:
-            # 直连 Reality 排第一，CDN-AUTO 紧随其后；单个优选节点仅留在 CDN-AUTO 内，
+            # 直连 Reality 排第一，备用-CDN-AUTO 紧随其后；单个优选节点仅留在该组内，
             # 不平铺进 PROXY 组，避免主选择列表被多个边缘节点刷屏。
             cdn_set = set(cdn_node_names)
             non_cdn = [name for name in names if name not in cdn_set]
             names = (
-                [non_cdn[0], _CDN_AUTO_GROUP, *non_cdn[1:]]
+                [non_cdn[0], _CDN_BACKUP_GROUP, *non_cdn[1:]]
                 if spec.direct_reality and non_cdn
-                else [_CDN_AUTO_GROUP, *non_cdn]
+                else [_CDN_BACKUP_GROUP, *non_cdn]
             )
         blocks = [block for _, _, _, block in chosen]
         files[f"base64{suffix}.txt"] = base64.b64encode("\n".join(uris).encode()) + b"\n"
