@@ -308,9 +308,10 @@ def test_terminal_input_drops_escape_sequences_from_typed_lines(
     # stdout 不是终端（管道/重定向）：走整行读，终端直接把转义序列交上来。
     monkeypatch.setattr(sys, "stdin", StringIO("node\x1b[D.example.com\r\n"))
     assert stdin.read_line("直连域名: ") == "node.example.com"
-    # stdout 是终端时 input() 挂着 readline，残留的括号粘贴标记同样要被剔除。
+    # stdin 与 stdout 都是终端时 input() 才挂着 readline：粘贴标记同样要被剔除。
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda: "\x1b[200~token-1234567\x1b[201~")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "\x1b[200~token-1234567\x1b[201~")
     assert stdin.read_line("订阅访问密码: ") == "token-1234567"
     # 隐藏输入走 getpass（自己读 /dev/tty），同样只留可打印内容。
     monkeypatch.setattr(getpass, "getpass", lambda label: "\x1b[201~s3cret\r")
@@ -324,14 +325,51 @@ def test_terminal_input_accepts_an_empty_answer_and_reports_eof(
     stdin = StdioPromptIO()
     monkeypatch.setattr(sys, "stdin", StringIO("\n"))
     assert stdin.read_line("部署模式: ") == ""
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda: "")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "")
     assert stdin.read_line("部署模式: ") == ""
 
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
     monkeypatch.setattr(sys, "stdin", StringIO(""))
     with pytest.raises(UserInputError):
         stdin.read_line("部署模式: ")
+
+
+def test_terminal_prompt_text_is_handed_to_the_line_editor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """提示文案得交给 readline 当 prompt：先自己打印再读空提示，重绘会从第 0 列擦掉它。"""
+    stdin = StdioPromptIO()
+    written: list[str] = []
+    prompts: list[str] = []
+
+    def _typed(prompt: str) -> str:
+        prompts.append(prompt)
+        return "node.example.com"
+
+    monkeypatch.setattr(stdin, "write", written.append)
+    monkeypatch.setattr("builtins.input", _typed)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+    assert stdin.read_line("CDN 节点域名（默认 node.example.com）: ") == "node.example.com"
+    assert prompts == ["CDN 节点域名（默认 node.example.com）: "]
+    # 终端上不能再把同一行文案预先写到 stderr：那样行编辑不知道它占了哪些列。
+    assert written == []
+
+    # 管道/重定向没有 readline，文案照旧先写到 stderr，回显由管道自带。
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    monkeypatch.setattr(sys, "stdin", StringIO("direct.example.com\n"))
+    assert stdin.read_line("直连域名: ") == "direct.example.com"
+    assert written == ["直连域名: "]
+
+    # 只有 stdout 是终端（stdin 被管道接走）时 readline 不会生效：仍走整行读，
+    # 文案留在 stderr，不把提示推到可能是 --json 载荷的 stdout 上。
+    monkeypatch.setattr(sys, "stdin", StringIO("edge.example.com\n"))
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    assert stdin.read_line("节点名称: ") == "edge.example.com"
+    assert written == ["直连域名: ", "节点名称: "]
 
 
 def test_prompt_layer_enables_terminal_line_editing() -> None:

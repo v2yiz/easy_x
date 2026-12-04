@@ -28,7 +28,7 @@
 
 - **模式 1（纯 Reality）**：下发单个 VLESS Reality 直连节点。
 - **模式 2（Reality + CloudFront）**：下发 Reality 直连与 CloudFront VLESS WebSocket 节点；`cdnEdgeAddress` 替换连接地址，SNI 与 `Host` 保持节点域名。
-- **模式 3（Reality + CloudFlare）**：下发 Reality 直连与橙云 VLESS XHTTP 节点（`mode: auto`，ALPN `h2`）；配置 Globalping Token 时下发 `CDN-AUTO`（自动测速组）与去重后的最多 6 个三网优选节点（不逐个平铺进 `PROXY` 分组），未配置时回退为单节点（SNI 与 `Host` 保持节点域名）。
+- **模式 3（Reality + CloudFlare）**：下发 Reality 直连与橙云 VLESS XHTTP 节点（`mode: auto`，ALPN `h2`）；配置 Globalping Token 时下发 `CDN-AUTO`（自动测速组，在客户端组列表默认隐藏，内核每 5 分钟自测一轮全部优选节点，仅当有节点比当前快 25ms 以上才切换）与去重后的最多 6 个三网优选节点（不逐个平铺进 `PROXY` 分组），未配置时回退为单节点（SNI 与 `Host` 保持节点域名）。
 - **时钟同步**：Reality 启用 2 分钟时间窗校验，客户端设备需开启系统自动网络校时。
 - **iOS**：`Clash Mi` 直接使用全平台统一的 50 MiB 低内存 Mihomo 模板；`Shadowrocket` 获取节点列表后使用内置分流规则即可。
 - **Android Google FCM 推送**：在系统与客户端中确保 Google Play 服务走代理并允许后台无限制运行，调整后重启设备生效。

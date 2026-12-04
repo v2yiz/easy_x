@@ -73,6 +73,11 @@ def test_cloudflare_cold_start_and_regular_refresh_budget_sizes(tmp_path: Path) 
     assert "OnActiveSec=2h" in timer.read_text(encoding="utf-8")
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
     assert "name: CDN-AUTO" in mihomo
+    # 组隐身后不再靠面板“全部测速”连带刷新：必须由内核每轮自测全部成员。
+    cdn_auto = mihomo.split("- name: CDN-AUTO", 1)[1].split("- name:", 1)[0]
+    assert "hidden: true" in cdn_auto
+    assert "lazy: false" in cdn_auto
+    assert "tolerance: 25" in cdn_auto
 
     # 二次日常刷新：已有缓存，按 36 候选（含历史精英复检）探测。
     host.globalping.calls.clear()

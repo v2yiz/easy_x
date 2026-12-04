@@ -78,15 +78,17 @@ class StdioPromptIO:
         if flush_pending:
             with contextlib.suppress(OSError, ValueError, termios.error):
                 termios.tcflush(sys.stdin, termios.TCIFLUSH)
-        self.write(label)
-        # 只有终端同时承载 stdout 时才借用 readline：它把回显写到 stdout，
-        # stdout 被重定向时按键会混进文件（--json 的输出就会被撕开）。
+        # 只有 stdin 与 stdout 都是终端时 CPython 才会真的挂上 readline：它把提示与
+        # 回显写到 stdout，stdout 被重定向时按键会混进文件（--json 的输出就会被撕开）。
+        # 提示文案必须当 readline 的 prompt 传进去：它按可见宽度记账，方向键、Ctrl-U
+        # 与退格只动输入；先自己打印再读空提示，行编辑重绘时会从第 0 列开始把文案擦掉。
         # 回车的空答案是合法输入（由调用方补默认值），只有 EOF 算输入已关闭。
-        if sys.stdout.isatty():
+        if sys.stdin.isatty() and sys.stdout.isatty():
             try:
-                return _strip_terminal_input(input())
+                return _strip_terminal_input(input(label))
             except EOFError as exc:
                 raise UserInputError("标准输入已关闭，无法读取交互输入") from exc
+        self.write(label)
         line = sys.stdin.readline()
         if not line:
             raise UserInputError("标准输入已关闭，无法读取交互输入")

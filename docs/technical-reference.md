@@ -16,7 +16,7 @@
 | **源站守卫** | Token 鉴权 | `X-Easy-X-Origin-Key`（CloudFront 源站头） | `X-Easy-X-Origin-Key`（Transform Rule） |
 | **证书拓扑** | 双 lineage (`split_le`) | 单 lineage (`single_le`) + ACM | 双 lineage (`split_le`) |
 | **本机流量熔断** | — | 985 GiB | — |
-| **客户端优选** | — | `cdnEdgeAddress` | Globalping 三网优选 `CDN-AUTO`（可选） |
+| **客户端优选** | — | `cdnEdgeAddress` | Globalping 三网优选 `CDN-AUTO`（可选，隐藏组） |
 | **443 探测日志** | 启用 | 启用 | 启用 |
 
 ### 流量分流链路

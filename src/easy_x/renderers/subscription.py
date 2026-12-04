@@ -26,14 +26,18 @@ _NAME_MARKER = "# EASY_X_PROXY_NAME"
 _GROUP_MARKER = "# EASY_X_PROXY_GROUP"
 
 # 优选模式的自动测速组：成员恒为实际渲染出的优选节点，永不为空。
+# hidden + lazy: false 是一对：组在面板主列表里不占位，又不能靠“面板全部测速”
+# 顺带刷新，所以必须让内核每 interval 无条件测一轮成员，否则隐藏后数字永不更新。
 _CDN_AUTO_GROUP = "CDN-AUTO"
 _CDN_AUTO_BLOCK_HEAD = (
     f"    - name: {_CDN_AUTO_GROUP}",
     "      type: url-test",
+    "      hidden: true",
     "      url: 'https://www.gstatic.com/generate_204'",
     "      interval: 300",
-    "      tolerance: 50",
-    "      lazy: true",
+    # 比当前节点快 25ms 以上才换，兼顾“贴近最优”与避免抖动频繁切。
+    "      tolerance: 25",
+    "      lazy: false",
     "      proxies:",
 )
 
