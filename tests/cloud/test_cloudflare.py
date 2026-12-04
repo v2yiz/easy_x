@@ -1,7 +1,9 @@
 """Tests split from orig_cloud.py."""
 
 import json
+from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +16,7 @@ from easy_x.domain.constants import CF_MANAGED_COMMENT, ORIGIN_KEY_HEADER
 from easy_x.domain.errors import CloudApiError, ValidationError
 from easy_x.domain.models import SecretStr
 from easy_x.ports.cloud import DnsRecord
+from easy_x.ports.system import HttpResponse
 from tests.cloud.support import (
     _CF_TOKEN,
     _ORIGIN_SECRET,
@@ -634,7 +637,7 @@ def test_cloudflare_follows_result_info_cursors() -> None:
                 [{"id": "rs-1", "kind": "zone", "phase": CF_TRANSFORM_RULESET_PHASE}],
                 {"total_pages": 5, "cursors": {"after": "cursor-1"}},
             ),
-            ("GET", _cf_url("/zones/zone-1/rulesets?cursor=cursor-1&per_page=100")): (
+            ("GET", _cf_url("/zones/zone-1/rulesets?cursor=cursor-1&per_page=50")): (
                 _cf_success([{"id": "rs-2", "kind": "zone", "phase": "other"}], {})
             ),
             ("GET", _cf_url("/zones/zone-1/rulesets/rs-1")): _cf_success(
@@ -647,6 +650,40 @@ def test_cloudflare_follows_result_info_cursors() -> None:
     )
     assert deleted == ()
     assert http.methods() == ["GET", "GET", "GET"]
+
+
+def test_cloudflare_rulesets_pagination_respects_the_per_page_ceiling() -> None:
+    """rulesets 列表的 per_page 上限是 50：超了直接 400，Transform Rule 就建不出来。"""
+
+    class _PerPageLimitedHttp:
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str] | None = None,
+            body: bytes | None = None,
+            timeout: float = 30.0,
+            resolve_ip: str | None = None,
+            ca_file: Path | None = None,
+        ) -> HttpResponse:
+            per_page = url.split("per_page=", 1)[-1].split("&", 1)[0]
+            if per_page.isdigit() and int(per_page) > 50:
+                return _cf_failure(
+                    400,
+                    code=10500,
+                    message="query parameter error: per_page cannot be greater than 50",
+                )
+            if method == "POST":
+                ref = cloudflare_rule_ref("node.example.com")
+                return _cf_success({"id": "rs-1", "rules": [{"id": "rule-1", "ref": ref}]})
+            return _cf_success([])
+
+    identifiers = CloudflareAdapter(_PerPageLimitedHttp()).ensure_transform_rule_header(
+        _CF_TOKEN, "zone-1", "node.example.com", _ORIGIN_SECRET
+    )
+
+    assert identifiers == ("rs-1", "rule-1")
 
 
 def test_cloudflare_lists_acme_challenge_records_by_underscore_name() -> None:
@@ -747,10 +784,10 @@ def test_cloudflare_does_not_retry_a_rejected_create(monkeypatch: pytest.MonkeyP
 def test_cloudflare_list_active_zones_pages_through_every_zone() -> None:
     http = _FakeHttpClient(
         {
-            ("GET", _cf_url("/zones?page=1&per_page=100&status=active")): _cf_success(
+            ("GET", _cf_url("/zones?page=1&per_page=50&status=active")): _cf_success(
                 [{"id": "zone-1", "name": "example.com"}], {"total_pages": 2}
             ),
-            ("GET", _cf_url("/zones?page=2&per_page=100&status=active")): _cf_success(
+            ("GET", _cf_url("/zones?page=2&per_page=50&status=active")): _cf_success(
                 [{"id": "zone-2", "name": "other.test"}], {"total_pages": 2}
             ),
         }

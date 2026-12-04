@@ -31,7 +31,8 @@ CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4"
 CF_TRANSFORM_RULESET_PHASE = "http_request_late_transform"
 CF_RULE_REF_PREFIX = "easy_x-"
 _CF_TRANSFORM_RULESET_NAME = "easy_x-transform-rules"
-_PAGE_SIZE = 100
+# rulesets 与 zones 列表的 per_page 上限就是 50，超了直接 400：两者统一按 50 分页。
+_PAGE_SIZE = 50
 _RULE_HOST_RE = re.compile(r'http\.host\s+eq\s+"([^"]+)"')
 _API_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 _CF_ATTEMPTS = 3

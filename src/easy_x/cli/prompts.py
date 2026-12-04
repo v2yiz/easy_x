@@ -458,7 +458,12 @@ _DEFAULT_SUB_DOWNLOAD_NAME = "EASY-X"
 _PROMPTED_FIELDS: tuple[tuple[str, str, str, str | None], ...] = (
     ("cf_zone", "Cloudflare 根域名（如 example.com）", "always", None),
     ("direct_domain", "直连域名（一级子域名，如 direct.example.com）", "reality", None),
-    ("cf_node_domain", "CDN 节点域名（一级子域名，如 node.example.com）", "cloudflare", None),
+    (
+        "cf_node_domain",
+        "CDN 节点域名（一级子域名，如 node.example.com；部署订阅时订阅链接也用该域名）",
+        "cloudflare",
+        None,
+    ),
     (
         "subscription_domain",
         "订阅域名（一级子域名，兼作 CloudFront 节点域名，如 sub.example.com）",

@@ -477,7 +477,10 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
 
     assert code == 0, err.getvalue() or out.getvalue()
     rendered = "".join(io.written)
-    assert "CDN 节点域名（一级子域名，如 node.example.com）（默认 node.example.com）" in rendered
+    assert (
+        "CDN 节点域名（一级子域名，如 node.example.com；部署订阅时订阅链接也用该域名）"
+        "（默认 node.example.com）"
+    ) in rendered
     state = host.state_store.load_state()
     assert state.protocol is ProtocolId.REALITY_CLOUDFLARE
     assert state.direct_domain == "direct.example.com"

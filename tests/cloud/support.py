@@ -206,7 +206,7 @@ def _dns_records_url(
     name: str | None = None,
     record_type: str | None = None,
 ) -> str:
-    parameters = [f"page={page}", "per_page=100"]
+    parameters = [f"page={page}", "per_page=50"]
     if name is not None:
         parameters.append(f"name={name}")
     if record_type is not None:
@@ -214,7 +214,7 @@ def _dns_records_url(
     return _cf_url(f"/zones/{zone_id}/dns_records?{'&'.join(parameters)}")
 
 def _rulesets_url(zone_id: str, *, page: int = 1) -> str:
-    return _cf_url(f"/zones/{zone_id}/rulesets?page={page}&per_page=100")
+    return _cf_url(f"/zones/{zone_id}/rulesets?page={page}&per_page=50")
 
 def _dns_payload(
     record_id: str,
