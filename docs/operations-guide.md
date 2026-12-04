@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.14.4 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.15.0 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`。
@@ -85,12 +85,15 @@ sudo easy_x apply-cloud
 
 ### 3.2 SSH 端口迁移
 
-需要迁移 SSH 端口时执行 `sudo easy_x init`，支持三选一：`1` 迁至 `22222`（默认）、`2` 保持现状、`3` 手工输入（`1024–65535` 可用端口）。
+首次 `sudo easy_x install`（含主机初始化半途中断后重跑 `install`）或独立执行 `sudo easy_x init` 时都会询问 SSH 端口保护，支持三选一：`1` 迁至 `22222`（默认）、`2` 保持现状、`3` 手工输入（`1024–65535` 可用端口）。后续需要修改端口时可随时再运行 `sudo easy_x init`。
 
-- 迁移按「UFW 放行新端口 → 写入 `/etc/ssh/sshd_config.d/99-easy_x-port.conf` → `sshd -t` 校验并 reload → 轮询确认监听 → 同步 Fail2ban → 更新标记」顺序执行，确保新旧端口平滑过渡。
+- 迁移按「UFW 放行新端口 → 写入 `/etc/ssh/sshd_config.d/99-easy_x-port.conf` → 注释掉主配置里其它未注释的 `Port` 行（标记 `# easy_x-managed`，便于回退）→ `sshd -t` 校验并 reload → 按 socket 属主确认 sshd 只在新端口上监听 → 同步 Fail2ban → 更新标记」顺序执行。`Port` 在 sshd 里是累加的，只写 drop-in 会让 sshd 继续监听 `22`，所以主配置那几行必须注释。
+- 迁移失败（`sshd -t` 被拒或 reload 后没绑上）时两个文件都会回滚并再次 reload，旧端口继续可用。
 - 迁移成功后保持当前会话，先在云厂商安全组放行新端口，另开终端验证 `ssh -p <新端口> <用户>@<IP>` 可达后再关闭旧会话。
-- 收尾菜单支持将旧端口的 UFW 放行规则就地替换为拒绝规则（回滚命令：`sudo ufw allow <旧端口>/tcp comment easy_x-managed`）。
+- 收尾菜单支持把仍可达的旧端口的 UFW 放行规则就地替换为拒绝规则（回滚命令：`sudo ufw allow <旧端口>/tcp comment easy_x-managed`）。
+- 「保持现状」的语义按当前状态显示：已登记端口的主机就保持那个端口；未登记时则是不迁移、回到镜像自带的 `22`，并撤掉上一轮中断留下的 easy_x 端口配置（菜单会写明要撤掉哪个端口）。已登记端口的主机若想退回 `22`：`easy_x uninstall` 会保留主机初始化基线（含 `host-init.json` 与端口），不会退回，需要手工还原主配置并删除 `/var/lib/easy_x/host-init.json` 后再跑 `sudo easy_x init`。
 - 若系统启用了 `ssh.socket`（部分 Ubuntu 24.04+ 镜像），先执行 `systemctl disable --now ssh.socket && systemctl enable --now ssh.service` 再迁移端口。
+- 迁移要求 `sshd -T` 最后只剩目标端口。`Port` 写在别的 `sshd_config.d/*.conf`，或用 `ListenAddress <地址>:22` 表达的镜像，easy_x 不改别人的文件，会明确报「仍有 Port …」并回滚；这种机型需要先手工把那一行去掉再迁移。
 
 ### 3.3 UFW 与 Fail2ban 基线
 

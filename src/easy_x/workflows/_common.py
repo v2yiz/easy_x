@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from easy_x.adapters._common import failure_message
+from easy_x.adapters.host_init import sshd_owned_ports
 from easy_x.domain.errors import CloudApiError, ConfigError, ExternalCommandError, StateError
 from easy_x.domain.models import SecretStr
 from easy_x.domain.validators import matches_domain_scope
@@ -168,6 +169,15 @@ def listening_tcp_ports(container: ServiceContainer) -> set[int]:
         if len(tokens) >= 4 and tokens[3].rpartition(":")[2].isdigit():
             ports.add(int(tokens[3].rpartition(":")[2]))
     return ports
+
+
+def sshd_listening_ports(container: ServiceContainer) -> set[int]:
+    """Ports sshd itself holds, so a not-yet-reloaded sshd socket is not "another service".
+
+    Parsing lives in the host-init adapter so the migration code and the prompts share one
+    notion of ownership.
+    """
+    return sshd_owned_ports(container.runner.run(["ss", "-ltnpH"]).stdout)
 
 
 def read_camouflage_manifest(

@@ -12,6 +12,7 @@ from pathlib import Path
 from easy_x.adapters._common import TCP_TUNING_SETTINGS
 from easy_x.adapters.core_installer import ArchName, CoreInstallResult, CoreName
 from easy_x.adapters.fs import AtomicFileStore
+from easy_x.adapters.host_init import _PORT_LINE_RE
 from easy_x.adapters.lock import FlockLockProvider
 from easy_x.domain.cdn_ip_pool import TcpProbeSample
 from easy_x.domain.constants import (
@@ -128,6 +129,7 @@ class _Runner:
         store: _Store,
         sysctl_file: Path,
         ufw_defaults: Path,
+        sshd_config: Path,
     ) -> None:
         self.calls: list[tuple[str, ...]] = []
         self.active: set[str] = set()
@@ -161,6 +163,20 @@ class _Runner:
         self._unit_dir = unit_dir
         self._xray_config = xray_config
         self._sshd_dropin = sshd_dropin
+        self._sshd_config = sshd_config
+
+    def _base_ports(self) -> tuple[int, ...]:
+        """``Port`` lines the image's own ``sshd_config`` asks for.
+
+        Reading the file (isn't the knob) keeps the double honest: easy_x comments those
+        lines out when it migrates, and sshd must then stop reporting them.
+        """
+        if not self._sshd_config.exists():
+            return self.sshd_base_ports
+        return tuple(
+            int(match.group(1))
+            for match in _PORT_LINE_RE.finditer(self._sshd_config.read_text(encoding="utf-8"))
+        )
 
     def run(
         self,
@@ -205,19 +221,22 @@ class _Runner:
             return CommandResult(0, "", "")
         if args[0] == "iptables":
             return CommandResult(0, "", "")
-        if args[:2] == ("ss", "-ltnH"):
+        if args[:2] in {("ss", "-ltnH"), ("ss", "-ltnpH")}:
             if self.caddy_bind_lag_samples:
                 self.caddy_bind_lag_samples -= 1
                 if self.caddy_bind_lag_samples == 0:
                     self.listen_ports.add(PORT_LOCAL_REALITY_CAMOUFLAGE)
             # sshd 按 drop-in 监听：真实主机 reload 后新端口会出现在 ss 里。
-            listening = {*self.listen_ports, *self._dropin_ports(), *self.sshd_base_ports}
-            listing = "".join(
-                f"LISTEN 0 4096 127.0.0.1:{port} 0.0.0.0:*\n" for port in sorted(listening)
-            )
+            # 配置里一个 Port 都没有时 sshd 回到内置默认的 22。
+            sshd_ports = {*self._dropin_ports(), *self._base_ports()} or {_SSHD_DEFAULT_PORT}
+            listing = ""
+            for port in sorted({*self.listen_ports, *sshd_ports}):
+                owner = "sshd" if port in sshd_ports else "easy-x-xray"
+                suffix = f' users:(("{owner}",pid=1,fd=3))' if args[1] == "-ltnpH" else ""
+                listing += f"LISTEN 0 4096 127.0.0.1:{port} 0.0.0.0:*{suffix}\n"
             return CommandResult(0, listing, "")
         if args[:2] == ("sshd", "-T"):
-            ports = [*self._dropin_ports(), *self.sshd_base_ports]
+            ports = [*self._dropin_ports(), *self._base_ports()] or [_SSHD_DEFAULT_PORT]
             return CommandResult(0, "".join(f"port {port}\n" for port in dict.fromkeys(ports)), "")
         if args[:3] == ("ufw", "status", "verbose"):
             state = "active" if self.ufw_active else "inactive"
@@ -796,6 +815,10 @@ class _Host:
     def __init__(self, root: Path) -> None:
         self.paths = PathLayout.for_root(root)
         self.root = root
+        # 真机上镜像自带一行未注释的 Port 22：适配器需要能在文件里把它注释掉。
+        sshd_config = root / "etc" / "ssh" / "sshd_config"
+        sshd_config.parent.mkdir(parents=True, exist_ok=True)
+        sshd_config.write_text("Port 22\n", encoding="utf-8")
         self.store = _Store()
         self.runner = _Runner(
             self.paths.systemd_dir,
@@ -804,6 +827,7 @@ class _Host:
             store=self.store,
             sysctl_file=root / "etc" / "sysctl.d" / "99-easy_x.conf",
             ufw_defaults=root / "etc" / "default" / "ufw",
+            sshd_config=root / "etc" / "ssh" / "sshd_config",
         )
         self.http = _Http(self.store, root)
         self.cloudflare = _Cloudflare()

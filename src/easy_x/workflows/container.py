@@ -121,6 +121,7 @@ class ServiceContainer:
                 sshd_dropin_file=(
                     host_root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
                 ),
+                sshd_config_file=host_root / "etc" / "ssh" / "sshd_config",
                 fstab_file=host_root / "etc" / "fstab",
                 fail2ban_jail_file=(
                     host_root / "etc" / "fail2ban" / "jail.d" / "99-easy_x-sshd.conf"

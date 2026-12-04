@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from easy_x.adapters.host_init import restore_managed_ports
 from easy_x.cli.app import main
 from easy_x.cli.prompts import StdioPromptIO, prompt_grub_pc
 from easy_x.domain.errors import UserInputError
@@ -152,45 +153,93 @@ def test_install_requires_a_terminal(tmp_path: Path) -> None:
 
 def test_install_auto_initializes_uninitialized_host(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    code, out, err, _ = _install(host, ["2", *_CLOUDFLARE_ANSWERS], [_CF_TOKEN, ""])
+    code, out, err, _ = _install(host, ["2", "", *_CLOUDFLARE_ANSWERS], [_CF_TOKEN, ""])
     assert code == 0, err or out
     marker = host.state_store.load_host_init_marker()
     assert marker is not None
     assert marker.tcp_acceleration == "bbr"
-    # SSH 端口不归 install 管：首次初始化保持现状，改端口用 sudo easy_x init。
-    assert marker.ssh_port is None
+    # 首次 install 也会问 SSH 端口保护（默认 1 迁到 22222），并把主机初始化完整跑完。
+    assert marker.ssh_port == 22222
     assert "host.apt" in host.calls.entries
-    assert not any(entry.startswith("host.ssh:") for entry in host.calls.entries)
+    assert "host.ssh:22222" in host.calls.entries
     assert host.paths.state_file.exists()
 
 
-def test_install_checks_the_host_before_asking_for_credentials(tmp_path: Path) -> None:
+def test_install_finishes_host_init_after_interrupted_run_with_snapshot(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.paths.ufw_snapshot_file.parent.mkdir(parents=True, exist_ok=True)
-    host.paths.ufw_snapshot_file.write_text("{}", encoding="utf-8")
+    host.paths.ufw_snapshot_file.write_text(
+        '{"schema_version":1,"active":false,"ufw_default_ipv6":"yes","rules_text":""}',
+        encoding="utf-8",
+    )
 
-    # tty=True 且没有脚本化答案：任何提问都会抛 AssertionError，故成功断言即证明未提问。
-    code, out, err = _run(["install", "--json"], host=host, tty=True)
+    # 上一轮初始化半途中断留下装前快照（无 marker）：重跑 install 会问加速模式与 SSH 端口，
+    # 然后把服务器初始化完整跑完，不再被“未显式指定 TCP 加速模式”卡死。
+    code, out, err, io = _install(host, ["2", "", *_CLOUDFLARE_ANSWERS], [_CF_TOKEN, ""])
 
-    assert code == 2, err or out
-    assert "未显式指定 TCP 加速模式" in json.loads(out)["error"]
-    assert not host.paths.install_progress_file.exists()
+    assert code == 0, err or out
+    assert "SSH 端口选项（1-3）" in "".join(io.written)
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.tcp_acceleration == "bbr"
+    assert marker.ssh_port == 22222
+    assert host.paths.state_file.exists()
 
 
-def test_install_reports_the_ssh_drop_in_port_before_asking_for_credentials(
-    tmp_path: Path,
-) -> None:
-    host = _Host(tmp_path / "root")
+def _seed_interrupted_port_migration(host: _Host) -> tuple[Path, Path]:
+    """上一轮迁到 22222 后被中断：drop-in 已写、标记没落，镜像的 Port 22 还在。"""
     drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
     drop_in.parent.mkdir(parents=True, exist_ok=True)
     drop_in.write_text("Port 22222\n", encoding="utf-8")
+    sshd_config = host.root / "etc" / "ssh" / "sshd_config"
+    sshd_config.parent.mkdir(parents=True, exist_ok=True)
+    sshd_config.write_text("Port 22\n", encoding="utf-8")
+    host.runner.sshd_ports = (22, 22222)
+    host.runner.sshd_owned_ports = {22, 22222}
+    host.runner.listen_ports.update({22, 22222})
+    return drop_in, sshd_config
 
-    code, out, err = _run(["install", "--json"], host=host, tty=True)
 
-    assert code == 2, err or out
-    error = json.loads(out)["error"]
-    assert "当前 Port 22222" in error
-    assert "sudo easy_x init" in error
+def test_install_keeps_the_port_an_interrupted_migration_already_switched(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    drop_in, sshd_config = _seed_interrupted_port_migration(host)
+
+    # 端口提问里选 1（迁到 22222）：沿用已写的配置，并把主机初始化完整跑完。
+    code, out, err, io = _install(
+        host, ["2", "1", *_CLOUDFLARE_ANSWERS], [_CF_TOKEN, ""]
+    )
+
+    assert code == 0, err or out
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.ssh_port == 22222
+    assert drop_in.read_text(encoding="utf-8") == "Port 22222\n"
+    commented = sshd_config.read_text(encoding="utf-8")
+    assert "easy_x-managed" in commented and "Port 22" in commented
+    assert restore_managed_ports(commented) == "Port 22\n"
+    assert host.paths.state_file.exists()
+
+
+def test_install_keeps_22_and_drops_the_port_an_interrupted_migration_wrote(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    drop_in, _ = _seed_interrupted_port_migration(host)
+
+    # 选 2（保持现状）：回到镜像自带的 22，撤掉 easy_x 写的 22222。
+    code, out, err, io = _install(
+        host, ["2", "2", *_CLOUDFLARE_ANSWERS], [_CF_TOKEN, ""]
+    )
+
+    assert code == 0, err or out
+    assert "撤掉 easy_x 写的 22222" in "".join(io.written)
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.ssh_port is None
+    assert not drop_in.exists()
+    assert host.runner.sshd_ports == (22,)
 
 
 def test_install_cloudfront_derives_cf_domains_from_the_subscription_and_direct_domain(
@@ -378,3 +427,61 @@ def test_prompt_layer_enables_terminal_line_editing() -> None:
 
     # 真行为要真终端才能验；这里守住唯一入口——提示层必须把那套行编辑拉进来。
     assert hasattr(prompts, "readline")
+
+
+def test_install_repairs_a_port_drift_on_an_initialized_host(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, ssh_port=22222)
+    # drop-in 丢了、sshd 退回 22：端口侧漂移，install 应该问一次并修好。
+    host.host_init.drop_in.unlink()
+    host.runner.sshd_ports = (22,)
+    host.calls.entries.clear()
+
+    code, out, err, io = _install(host, ["2", *_CLOUDFLARE_ANSWERS], [_CF_TOKEN, ""])
+
+    assert code == 0, err or out
+    assert "保持现状（22222）" in "".join(io.written)
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.ssh_port == 22222
+    assert host.host_init.drop_in.read_text(encoding="utf-8") == "Port 22222\n"
+
+
+def test_install_can_cancel_a_port_drift_back_to_22(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)  # 标记里没有端口
+    _seed_interrupted_port_migration(host)
+
+    code, out, err, io = _install(host, ["2", *_CLOUDFLARE_ANSWERS], [_CF_TOKEN, ""])
+
+    assert code == 0, err or out
+    assert "撤掉 easy_x 写的 22222" in "".join(io.written)
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.ssh_port is None
+    assert not host.host_init.drop_in.exists()
+
+
+def test_install_rejects_a_non_port_drift_before_asking_for_credentials(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    host.host_init.verify_error = "sysctl 文件缺少 net.core.rmem_max = 16777216"
+
+    io = _FakeIO(tty=True)  # 没有任何脚本化答案：一旦提问就会炸
+    out = StringIO()
+    err = StringIO()
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    # ConfigError → 退出码 4；关键是没有向操作者提任何问题。
+    assert code == 4, err.getvalue() or out.getvalue()
+    assert io.written == []
+    assert not host.paths.state_file.exists()

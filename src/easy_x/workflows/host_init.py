@@ -6,11 +6,16 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
-from easy_x.domain.constants import HOST_INIT_SCHEMA_VERSION
+from easy_x.domain.constants import (
+    HOST_INIT_SCHEMA_VERSION,
+    PORT_LOCAL_CDN_BACKEND,
+    PORT_LOCAL_REALITY_CAMOUFLAGE,
+    PORT_PUBLIC_HTTPS,
+)
 from easy_x.domain.errors import ConfigError, ExternalCommandError, StateError, UserInputError
 from easy_x.domain.models import HostInitMarker, TcpAcceleration
 from easy_x.domain.validators import validate_tcp_acceleration
-from easy_x.workflows._common import listening_tcp_ports
+from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import (
     ServiceContainer,
     install_skyline_setup_unit,
@@ -39,7 +44,13 @@ class HostInitResult:
     """Outcome of one `easy_x init` invocation."""
 
     marker: HostInitMarker
-    status: Literal["initialized", "already_initialized", "ssh_port_changed"]
+    status: Literal[
+        "initialized",
+        "already_initialized",
+        "ssh_port_changed",
+        "ssh_port_repaired",
+        "ssh_port_cleared",
+    ]
     warnings: tuple[str, ...] = ()
 
 
@@ -155,20 +166,44 @@ def _resolve_mode(
     )
 
 
-def _assert_ssh_port_replay(
-    container: ServiceContainer, *, marker: HostInitMarker | None, ssh_port: int | None
-) -> None:
-    """Refuse to guess the port when a drop-in exists but no port is known."""
+def _assert_port_not_held_by_others(container: ServiceContainer, port: int) -> None:
+    """Refuse a port some other service holds; sshd's own stale socket is not another one.
+
+    A migration that failed after writing the drop-in can leave ``sshd -T`` without the old
+    port while the running sshd still holds its socket: refusing there would block the very
+    repair that brings the configuration back, and blame a service that does not exist.
+    """
+    if port not in listening_tcp_ports(container) or port in sshd_listening_ports(container):
+        return
+    raise ConfigError(f"SSH 端口 {port} 已被本机其它服务监听，拒绝迁移")
+
+
+def has_ssh_port_drift(container: ServiceContainer) -> bool:
+    """Whether the marker / drop-in / listeners disagree on the SSH port.
+
+    Only the port part of the baseline can be repaired in place; every other drift still
+    needs ``--force``. Callers only need the yes/no answer — the repair target comes from
+    the operator's answer or from the marker, never from guessing a drop-in port.
+    """
+    marker = StateStore(container.fs, container.paths).load_host_init_marker()
+    if marker is None:
+        return False
+    try:
+        container.host_init.verify_ssh_port(marker, ssh_ports=current_ssh_ports(container))
+    except ConfigError:
+        return True
+    return False
+
+
+def base_ssh_ports(container: ServiceContainer) -> tuple[int, ...]:
+    """The ports sshd uses once easy_x stops managing the SSH port."""
+    return container.host_init.base_ssh_ports()
+
+
+def drop_in_ssh_ports(container: ServiceContainer) -> tuple[int, ...]:
+    """The ports an existing easy_x drop-in asks sshd for (empty when there is none)."""
     drop_in = _read_drop_in(container)
-    if drop_in is None or ssh_port is not None:
-        return
-    if marker is not None and marker.ssh_port is not None:
-        # 标记端口是权威来源：重放按它重写 drop-in，不算“猜”。
-        return
-    raise UserInputError(
-        f"检测到 {drop_in.path}（当前 Port {drop_in.port_hint}）但标记里没有登记端口；"
-        "请先运行 sudo easy_x init 迁移端口，或 sudo easy_x init --force 重建基线"
-    )
+    return () if drop_in is None else drop_in.ports
 
 
 def assert_init_ready(
@@ -197,7 +232,9 @@ def assert_init_ready(
         marker_broken=False,
         tcp_acceleration=tcp_acceleration,
     )
-    _assert_ssh_port_replay(container, marker=None, ssh_port=ssh_port)
+    if ssh_port is not None and ssh_port not in current_ssh_ports(container):
+        _assert_port_not_held_by_others(container, ssh_port)
+        container.host_init.assert_ssh_port_changeable()
     return None
 
 
@@ -246,11 +283,14 @@ def run_init(
         validate_tcp_acceleration(mode)
         if ssh_port is not None and (isinstance(ssh_port, bool) or not 1 <= ssh_port <= 65535):
             raise UserInputError("ssh_port 必须是 1..65535 的整数")
+        # force 重放没显式给端口时沿用标记里的端口：直接调用本函数的代码不该被
+        # 静默撤销已登记的迁移（CLI 总会把“保持现状”解析成具体端口）。
         effective_port = (
-            ssh_port if ssh_port is not None else (marker.ssh_port if marker is not None else None)
+            ssh_port
+            if ssh_port is not None or marker is None or not force
+            else marker.ssh_port
         )
-        _assert_ssh_port_replay(container, marker=marker, ssh_port=ssh_port)
-        if ssh_port is not None and ssh_port not in current_ssh_ports(container):
+        if effective_port is not None and effective_port not in current_ssh_ports(container):
             container.host_init.assert_ssh_port_changeable()
         warnings: list[str] = []
         packages = [
@@ -323,15 +363,31 @@ def run_init(
         ssh_ports = current_ssh_ports(container)
         if effective_port is not None:
             # 端口被其它服务占着时 sshd 绑定会失败，reload 不一定报错却能把自己锁在外面。
-            if effective_port in listening_tcp_ports(container) and (
-                effective_port not in ssh_ports
-            ):
-                raise ConfigError(f"SSH 端口 {effective_port} 已被本机其它服务监听，拒绝迁移")
+            if effective_port not in ssh_ports:
+                _assert_port_not_held_by_others(container, effective_port)
             notify(f"开始：把 SSH 端口迁到 {effective_port}")
             container.firewall.allow_tcp_port(effective_port)
             container.host_init.configure_ssh_port(effective_port)
             ssh_ports = current_ssh_ports(container)
             notify(f"已完成：把 SSH 端口迁到 {effective_port}")
+        else:
+            # “不迁移”：撤掉 easy_x 的端口托管，回到镜像自带的 Port 行。
+            # 与迁移同序：先把回退端口放行，再让 sshd 切过去，避免切换后失联。
+            notify("开始：撤销 easy_x 的 SSH 端口托管")
+            for port in base_ssh_ports(container):
+                container.firewall.allow_tcp_port(port)
+            container.host_init.restore_base_ssh_port()
+            ssh_ports = current_ssh_ports(container)
+            for port in sorted(
+                container.firewall.managed_allow_ports()
+                - _NON_SSH_MANAGED_PORTS
+                - set(ssh_ports)
+            ):
+                container.firewall.deny_tcp_port(port)
+            notify(
+                "已完成：撤销 easy_x 的 SSH 端口托管"
+                f"（sshd 监听 {'、'.join(map(str, ssh_ports))}）"
+            )
         for port in ssh_ports:
             container.firewall.allow_tcp_port(port)
         notify("开始：配置 Fail2ban")
@@ -380,10 +436,14 @@ def change_ssh_port(container: ServiceContainer, *, port: int) -> HostInitMarker
                 "请先执行 sudo easy_x init"
             )
         current = current_ssh_ports(container)
-        if port != marker.ssh_port or port not in current:
+        drop_in = _read_drop_in(container)
+        # drop-in 丢了但 sshd 还没重启时，端口仍在监听；主配置里还留着未注释的旧 Port 时
+        # sshd 会双监听：两者都得当“待修”，否则 install/apply 的前置校验会一直被挡。
+        stale_drop_in = drop_in is None or port not in drop_in.ports
+        applied = container.host_init.port_configuration_applied(port)
+        if port != marker.ssh_port or port not in current or stale_drop_in or not applied:
             if port not in current:
-                if port in listening_tcp_ports(container):
-                    raise ConfigError(f"SSH 端口 {port} 已被本机其它服务监听，拒绝迁移")
+                _assert_port_not_held_by_others(container, port)
                 container.host_init.assert_ssh_port_changeable()
             container.firewall.allow_tcp_port(port)
             container.host_init.configure_ssh_port(port)
@@ -396,12 +456,54 @@ def change_ssh_port(container: ServiceContainer, *, port: int) -> HostInitMarker
         return updated
 
 
+def clear_ssh_port(container: ServiceContainer) -> HostInitMarker:
+    """Stop managing the SSH port on an initialized host: back to the image's Port lines."""
+    paths = container.paths
+    store = StateStore(container.fs, paths)
+    with container.lock.acquire(paths.runtime_write_lock):
+        marker = store.load_host_init_marker()
+        if marker is None:
+            raise StateError(
+                f"未完成服务器初始化：缺少 {paths.host_init_marker_file}；"
+                "请先执行 sudo easy_x init"
+            )
+        fallback = base_ssh_ports(container)
+        for port in fallback:
+            container.firewall.allow_tcp_port(port)
+        container.host_init.restore_base_ssh_port()
+        for port in sorted(
+            container.firewall.managed_allow_ports()
+            - _NON_SSH_MANAGED_PORTS
+            - set(fallback)
+        ):
+            container.firewall.deny_tcp_port(port)
+        container.host_init.configure_fail2ban(ssh_port=min(current_ssh_ports(container)))
+        updated = replace(marker, ssh_port=None)
+        store.save_host_init_marker(updated)
+        _verify_initialized(container, updated)
+        return updated
+
+
+# easy_x 自己占用的非 SSH 端口：算旧 SSH 端口时永远排除，免得收尾菜单去 deny 443。
+_NON_SSH_MANAGED_PORTS = frozenset(
+    {PORT_PUBLIC_HTTPS, PORT_LOCAL_CDN_BACKEND, PORT_LOCAL_REALITY_CAMOUFLAGE}
+)
+
+
 def stale_ssh_ports(container: ServiceContainer) -> tuple[int, ...]:
-    """Ports sshd still listens on besides the one recorded in the marker."""
+    """Ports still reachable for SSH besides the recorded one.
+
+    sshd-bound ports cover a host that has not reloaded yet; easy_x's UFW ALLOW rules
+    cover the same host after the old ``Port`` lines were commented out — otherwise the
+    closing menu would never offer to close the port the migration just left behind.
+    """
     marker = StateStore(container.fs, container.paths).load_host_init_marker()
     if marker is None or marker.ssh_port is None:
         return ()
-    return tuple(port for port in current_ssh_ports(container) if port != marker.ssh_port)
+    reachable = set(current_ssh_ports(container)) | (
+        container.firewall.managed_allow_ports() - _NON_SSH_MANAGED_PORTS
+    )
+    return tuple(sorted(port for port in reachable if port != marker.ssh_port))
 
 
 def retire_stale_ssh_ports(container: ServiceContainer) -> tuple[int, ...]:
@@ -425,7 +527,7 @@ def retire_stale_ssh_ports(container: ServiceContainer) -> tuple[int, ...]:
         allowed = container.firewall.managed_allow_ports()
         if marker.ssh_port not in allowed:
             raise ConfigError(f"新端口 {marker.ssh_port} 没有 UFW 放行规则，拒绝收旧端口")
-        stale = tuple(port for port in listening if port != marker.ssh_port)
+        stale = stale_ssh_ports(container)
         for port in stale:
             container.firewall.deny_tcp_port(port)
         still_open = container.firewall.open_ports()

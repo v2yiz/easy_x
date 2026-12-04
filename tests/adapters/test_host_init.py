@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from easy_x.adapters.host_init import restore_managed_ports
 from easy_x.domain.errors import (
     ConfigError,
     ExternalCommandError,
@@ -273,7 +274,7 @@ def test_host_init_rolls_back_when_sshd_never_listens_after_the_reload(tmp_path:
     with pytest.raises(ExternalCommandError) as excinfo:
         initializer.configure_ssh_port(22222)
 
-    assert "没有监听 22222" in str(excinfo.value)
+    assert "未能只监听 22222" in str(excinfo.value)
     dropin = tmp_path / "sshd_config.d" / "99-easy_x-port.conf"
     assert not dropin.exists()
     # 回滚后又 reload 了一次，让旧端口重新生效。
@@ -296,20 +297,47 @@ def test_host_init_rejects_ssh_ports_that_do_not_take_effect(
     assert ("systemctl", "reload", "ssh") not in runner.calls
 
 
-def test_host_init_accepts_a_base_image_that_also_keeps_port_22(tmp_path: Path) -> None:
+def test_host_init_comments_the_image_port_line(tmp_path: Path) -> None:
+    """Port 累加：只写 drop-in 会让 sshd 继续听 22，必须把镜像那行注释掉。"""
+    (tmp_path / "sshd_config").write_text("Port 22\n", encoding="utf-8")
     entries: dict[tuple[str, ...], CommandResult] = {
         ("sshd", "-t"): CommandResult(0, "", ""),
-        ("sshd", "-T"): CommandResult(0, "port 22\nport 22222\n", ""),
-        ("ss", "-ltnH"): CommandResult(
-            0, "LISTEN 0 128 0.0.0.0:22222 0.0.0.0:*\n", ""
+        ("sshd", "-T"): CommandResult(0, "port 22222\n", ""),
+        ("ss", "-ltnpH"): CommandResult(
+            0, 'LISTEN 0 128 0.0.0.0:22222 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n', ""
         ),
     }
     runner = _RecordingRunner(_table(entries))
     _host_initializer(tmp_path, runner).configure_ssh_port(22222)
+
+    commented = (tmp_path / "sshd_config").read_text(encoding="utf-8")
+    assert "easy_x-managed" in commented and "Port 22" in commented
+    assert not commented.lstrip().startswith("Port")
+    # 往返：还原函数必须把这一行变回可用的 Port 行。
+    assert restore_managed_ports(commented) == "Port 22\n"
     assert (tmp_path / "sshd_config.d" / "99-easy_x-port.conf").read_text(
         encoding="utf-8"
     ) == "Port 22222\n"
     assert ("systemctl", "reload", "ssh") in runner.calls
+
+
+def test_host_init_rejects_a_config_that_still_listens_on_the_old_port(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "sshd_config").write_text("Port 22\n", encoding="utf-8")
+    entries: dict[tuple[str, ...], CommandResult] = {
+        ("sshd", "-t"): CommandResult(0, "", ""),
+        ("sshd", "-T"): CommandResult(0, "port 22\nport 22222\n", ""),
+    }
+    runner = _RecordingRunner(_table(entries))
+    with pytest.raises(ExternalCommandError) as excinfo:
+        _host_initializer(tmp_path, runner).configure_ssh_port(22222)
+
+    assert "拒绝只监听 22222" in str(excinfo.value)
+    # 两个文件都回到原样，而且没有 reload 过。
+    assert (tmp_path / "sshd_config").read_text(encoding="utf-8") == "Port 22\n"
+    assert not (tmp_path / "sshd_config.d" / "99-easy_x-port.conf").exists()
+    assert ("systemctl", "reload", "ssh") not in runner.calls
 
 
 def test_host_init_configures_fail2ban(tmp_path: Path) -> None:
@@ -415,3 +443,141 @@ def test_host_init_restores_an_existing_ssh_dropin_when_the_new_port_fails(
         initializer.configure_ssh_port(22222)
 
     assert dropin.read_text(encoding="utf-8") == "Port 22\n"
+
+
+def test_host_init_skips_a_second_apply_when_the_port_is_already_in_place(
+    tmp_path: Path,
+) -> None:
+    entries: dict[tuple[str, ...], CommandResult] = {
+        ("sshd", "-T"): CommandResult(0, "port 22222\n", ""),
+        ("ss", "-ltnpH"): CommandResult(
+            0, 'LISTEN 0 128 0.0.0.0:22222 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n', ""
+        ),
+        ("ss", "-ltnH"): CommandResult(0, "LISTEN 0 128 0.0.0.0:22222 0.0.0.0:*\n", ""),
+    }
+    runner = _RecordingRunner(_table(entries))
+    initializer = _host_initializer(tmp_path, runner)
+    initializer.configure_ssh_port(22222)
+    sshd_config = tmp_path / "sshd_config"
+    config_before = sshd_config.read_bytes() if sshd_config.exists() else b""
+    drop_in = tmp_path / "sshd_config.d" / "99-easy_x-port.conf"
+    drop_in_before = drop_in.read_bytes()
+    runner.calls.clear()
+
+    initializer.configure_ssh_port(22222)
+
+    # 已就绪：不 reload、不重写文件，只做一次只读探测。
+    assert ("systemctl", "reload", "ssh") not in runner.calls
+    assert drop_in.read_bytes() == drop_in_before
+    if sshd_config.exists():
+        assert sshd_config.read_bytes() == config_before
+
+
+def test_host_init_rolls_back_when_the_base_port_never_comes_back(tmp_path: Path) -> None:
+    (tmp_path / "sshd_config").write_text("#Port 22  # easy_x-managed\n", encoding="utf-8")
+    drop_in = tmp_path / "sshd_config.d" / "99-easy_x-port.conf"
+    drop_in.parent.mkdir(parents=True, exist_ok=True)
+    drop_in.write_text("Port 22222\n", encoding="utf-8")
+    entries: dict[tuple[str, ...], CommandResult] = {
+        ("sshd", "-T"): CommandResult(0, "port 22222\n", ""),
+    }
+    runner = _RecordingRunner(_table(entries))
+
+    with pytest.raises(ExternalCommandError) as excinfo:
+        _host_initializer(tmp_path, runner).restore_base_ssh_port()
+
+    assert "无法回到镜像自带的端口" in str(excinfo.value)
+    # 两个文件都回到原样，而且没有 reload 过。
+    assert (tmp_path / "sshd_config").read_text(encoding="utf-8") == (
+        "#Port 22  # easy_x-managed\n"
+    )
+    assert drop_in.read_text(encoding="utf-8") == "Port 22222\n"
+    assert ("systemctl", "reload", "ssh") not in runner.calls
+
+
+def test_host_init_rejects_a_marker_port_whose_image_line_is_still_active(
+    tmp_path: Path,
+) -> None:
+    from easy_x.domain.models import HostInitMarker
+
+    (tmp_path / "sshd_config").write_text("Port 22\n", encoding="utf-8")
+    drop_in = tmp_path / "sshd_config.d" / "99-easy_x-port.conf"
+    drop_in.parent.mkdir(parents=True, exist_ok=True)
+    drop_in.write_text("Port 22222\n", encoding="utf-8")
+    initializer = _host_initializer(tmp_path, _RecordingRunner())
+    marker = HostInitMarker(schema_version=1, tcp_acceleration="bbr", ssh_port=22222)
+
+    with pytest.raises(ConfigError, match="未注释的 Port 22"):
+        initializer.verify_ssh_port(marker, ssh_ports=(22, 22222))
+
+
+def test_host_init_rejects_managed_comments_without_a_recorded_port(
+    tmp_path: Path,
+) -> None:
+    from easy_x.domain.models import HostInitMarker
+
+    (tmp_path / "sshd_config").write_text("#Port 22  # easy_x-managed\n", encoding="utf-8")
+    initializer = _host_initializer(tmp_path, _RecordingRunner())
+    marker = HostInitMarker(schema_version=1, tcp_acceleration="bbr", ssh_port=None)
+
+    with pytest.raises(ConfigError, match="还留着 easy_x 注释掉的 Port 行"):
+        initializer.verify_ssh_port(marker, ssh_ports=(22,))
+
+
+def test_host_init_verifies_old_ports_are_gone_with_only_a_commented_port(
+    tmp_path: Path,
+) -> None:
+    """镜像默认只有 `#Port 22`：没有可注释的行，也必须确认 22 真的停了。"""
+    (tmp_path / "sshd_config").write_text("#Port 22\n", encoding="utf-8")
+    still_both = 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n' \
+        'LISTEN 0 128 0.0.0.0:22222 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n'
+    entries: dict[tuple[str, ...], CommandResult] = {
+        ("sshd", "-t"): CommandResult(0, "", ""),
+        ("sshd", "-T"): CommandResult(0, "port 22222\n", ""),
+        ("ss", "-ltnpH"): CommandResult(0, still_both, ""),
+    }
+    runner = _RecordingRunner(_table(entries))
+
+    with pytest.raises(ExternalCommandError) as excinfo:
+        _host_initializer(tmp_path, runner).configure_ssh_port(22222)
+
+    # leaving 里必须包含迁移前就在听的 22，否则这里会假成功。
+    assert "未能只监听 22222" in str(excinfo.value)
+    assert (tmp_path / "sshd_config").read_text(encoding="utf-8") == "#Port 22\n"
+
+
+def test_host_init_does_not_skip_an_apply_while_sshd_still_holds_two_ports(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "sshd_config").write_text("#Port 22  # easy_x-managed\n", encoding="utf-8")
+    drop_in = tmp_path / "sshd_config.d" / "99-easy_x-port.conf"
+    drop_in.parent.mkdir(parents=True, exist_ok=True)
+    drop_in.write_text("Port 22222\n", encoding="utf-8")
+    entries: dict[tuple[str, ...], CommandResult] = {
+        ("ss", "-ltnpH"): CommandResult(
+            0,
+            'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n'
+            'LISTEN 0 128 0.0.0.0:22222 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n',
+            "",
+        ),
+    }
+    runner = _RecordingRunner(_table(entries))
+    initializer = _host_initializer(tmp_path, runner)
+
+    # 配置已就绪但 sshd 还绑着 22：不能早退。
+    assert initializer.port_configuration_applied(22222) is False
+
+
+def test_host_init_surfaces_sshd_t_failures_instead_of_blaming_ports(
+    tmp_path: Path,
+) -> None:
+    entries: dict[tuple[str, ...], CommandResult] = {
+        ("sshd", "-t"): CommandResult(1, "", "Missing privilege separation directory: /run/sshd\n"),
+    }
+    runner = _RecordingRunner(_table(entries))
+
+    with pytest.raises(ExternalCommandError) as excinfo:
+        _host_initializer(tmp_path, runner).configure_ssh_port(22222)
+
+    assert "sshd -t 拒绝了配置" in str(excinfo.value)
+    assert "privilege separation" in str(excinfo.value)

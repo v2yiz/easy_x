@@ -19,6 +19,12 @@ from easy_x.ports.system import CommandResult, CommandRunner, FileStore
 _MEMINFO_FILE = Path("/proc/meminfo")
 _SWAPS_FILE = Path("/proc/swaps")
 _PORT_LINE_RE = re.compile(r"(?m)^\s*Port\s+(\d+)\s*$", re.IGNORECASE)
+# 未注释的 ``Port N`` 行；注释掉时保留缩进，并贴上归属标记以便原样恢复。
+_ACTIVE_PORT_LINE_RE = re.compile(r"(?m)^([ \t]*)Port([ \t]+)(\d+)[ \t]*$", re.IGNORECASE)
+_MANAGED_PORT_COMMENT_RE = re.compile(
+    r"(?m)^([ \t]*)#[ \t]*Port[ \t]+(\d+)[ \t]+# easy_x-managed[ \t]*$", re.IGNORECASE
+)
+_SSHD_DEFAULT_PORT = 22
 _SSH_UNIT = "ssh"
 _SSH_SOCKET_UNIT = "ssh.socket"
 # reload 后给 sshd 足够时间重新绑定（15 × 0.2s）；超时视为迁移失败并回滚。
@@ -49,6 +55,55 @@ _GRUB_PC_SKIP_WARNING = (
     "内核升级仍会 update-grub）；要补写引导器请执行 sudo dpkg-reconfigure grub-pc"
 )
 
+def sshd_owned_ports(listing: str) -> set[int]:
+    """Ports ``ss -ltnp`` attributes to sshd itself.
+
+    ``sshd -T`` reports what the configuration asks for; ``ss`` reports who really holds
+    each socket. A failed or skipped reload leaves sshd bound to a port its configuration
+    no longer mentions, and ``-p`` without root shows no owner at all: the empty result
+    then keeps callers on the conservative "someone else holds it" path.
+    """
+    ports: set[int] = set()
+    for line in listing.splitlines():
+        tokens = line.split()
+        if '"sshd"' not in line or len(tokens) < 4:
+            continue
+        port = tokens[3].rpartition(":")[2]
+        if port.isdigit():
+            ports.add(int(port))
+    return ports
+
+
+def comment_foreign_ports(text: str, port: int) -> tuple[str, tuple[int, ...]]:
+    """Comment out every active ``Port`` line except ``port``, tagging easy_x's edits.
+
+    ``Port`` accumulates in sshd: a drop-in cannot cancel the image's own ``Port 22``, so
+    the only way to stop listening on it is to comment it out. The tag makes the edit
+    reversible without keeping a separate backup.
+    """
+    commented: list[int] = []
+
+    def replace(match: re.Match[str]) -> str:
+        value = int(match.group(3))
+        if value == port:
+            return match.group(0)
+        commented.append(value)
+        return f"{match.group(1)}#Port{match.group(2)}{value}  # easy_x-managed"
+
+    return _ACTIVE_PORT_LINE_RE.sub(replace, text), tuple(commented)
+
+
+def restore_managed_ports(text: str) -> str:
+    """Turn easy_x's commented-out ``Port`` lines back into active ones."""
+    return _MANAGED_PORT_COMMENT_RE.sub(lambda m: f"{m.group(1)}Port {m.group(2)}", text)
+
+
+def _base_port_set(text: str | None) -> set[int]:
+    """The ports a config asks for; sshd falls back to its built-in 22 when it names none."""
+    ports = {int(entry) for entry in _PORT_LINE_RE.findall(text or "")}
+    return ports or {_SSHD_DEFAULT_PORT}
+
+
 def _apt_detail(result: CommandResult) -> str:
     """The tail of apt output: dpkg names the failing package in its last lines."""
     lines = [line.strip() for line in f"{result.stdout}\n{result.stderr}".splitlines()]
@@ -64,6 +119,7 @@ class HostInitializer:
         fs: FileStore,
         sysctl_file: Path = Path("/etc/sysctl.d/99-easy_x.conf"),
         sshd_dropin_file: Path = Path("/etc/ssh/sshd_config.d/99-easy_x-port.conf"),
+        sshd_config_file: Path = Path("/etc/ssh/sshd_config"),
         fstab_file: Path = Path("/etc/fstab"),
         fail2ban_jail_file: Path = Path("/etc/fail2ban/jail.d/99-easy_x-sshd.conf"),
     ) -> None:
@@ -71,6 +127,7 @@ class HostInitializer:
         self._fs = fs
         self._sysctl_file = sysctl_file
         self._sshd_dropin_file = sshd_dropin_file
+        self._sshd_config_file = sshd_config_file
         self._fstab_file = fstab_file
         self._fail2ban_jail_file = fail2ban_jail_file
 
@@ -260,24 +317,7 @@ class HostInitializer:
             if actual != value:
                 raise ConfigError(f"sysctl 运行值 {name}={actual!r}，期望 {value!r}")
         port = marker.ssh_port if marker.ssh_port is not None else min(ssh_ports)
-        if marker.ssh_port is not None and marker.ssh_port not in ssh_ports:
-            raise ConfigError(f"sshd 未监听初始化端口 {marker.ssh_port}")
-        drop_in = self._fs.read_text(self._sshd_dropin_file) if self._fs.exists(
-            self._sshd_dropin_file
-        ) else None
-        if marker.ssh_port is None and drop_in is not None:
-            raise ConfigError(
-                f"服务器初始化校验失败：检测到未登记的 SSH 端口配置 {self._sshd_dropin_file}"
-            )
-        drop_in_ports = {
-            int(entry) for entry in _PORT_LINE_RE.findall(drop_in or "")
-        }
-        missing_drop_in = marker.ssh_port is not None and marker.ssh_port not in drop_in_ports
-        if missing_drop_in:
-            raise ConfigError(
-                f"服务器初始化校验失败：SSH drop-in 缺失或未包含 Port {marker.ssh_port}；"
-                f"请执行 sudo easy_x init --force 重放"
-            )
+        self.verify_ssh_port(marker, ssh_ports=ssh_ports)
         jail = (
             self._fs.read_text(self._fail2ban_jail_file)
             if self._fs.exists(self._fail2ban_jail_file)
@@ -304,58 +344,241 @@ class HostInitializer:
         if not is_systemd_active(self._runner, _FAIL2BAN_UNIT) or enabled.returncode != 0:
             raise ConfigError("Fail2ban 服务未启用或未运行")
 
-    def configure_ssh_port(self, port: int) -> None:
-        """Move sshd to a new port and prove it listens before trusting the reload."""
-        validate_port(port)
-        previous = (
-            self._fs.read_bytes(self._sshd_dropin_file)
-            if self._fs.exists(self._sshd_dropin_file)
-            else None
+    def verify_ssh_port(self, marker: HostInitMarker, *, ssh_ports: tuple[int, ...]) -> None:
+        """Raise when the marker, the drop-in and the listeners disagree on the port.
+
+        ``init`` calls this separately to tell repairable port drift apart from the drift
+        that only ``--force`` can fix: the marker is the source of truth, the drop-in and
+        sshd follow it.
+        """
+        drop_in = self._fs.read_text(self._sshd_dropin_file) if self._fs.exists(
+            self._sshd_dropin_file
+        ) else None
+        if marker.ssh_port is not None and marker.ssh_port not in ssh_ports:
+            raise ConfigError(f"sshd 未监听初始化端口 {marker.ssh_port}")
+        if marker.ssh_port is None and drop_in is not None:
+            raise ConfigError(
+                f"服务器初始化校验失败：检测到未登记的 SSH 端口配置 {self._sshd_dropin_file}；"
+                "请执行 sudo easy_x init 或 sudo easy_x init --force 修复"
+            )
+        drop_in_ports = {int(entry) for entry in _PORT_LINE_RE.findall(drop_in or "")}
+        if marker.ssh_port is not None and marker.ssh_port not in drop_in_ports:
+            raise ConfigError(
+                f"服务器初始化校验失败：SSH drop-in 缺失或未包含 Port {marker.ssh_port}；"
+                f"请执行 sudo easy_x init --force 重放"
+            )
+        config = self._read_config_text() or ""
+        if marker.ssh_port is None:
+            if _MANAGED_PORT_COMMENT_RE.search(config):
+                raise ConfigError(
+                    "服务器初始化校验失败：主配置里还留着 easy_x 注释掉的 Port 行，"
+                    "却没有登记端口；请执行 sudo easy_x init --force 修复"
+                )
+            return
+        stray = sorted(
+            {int(entry) for entry in _PORT_LINE_RE.findall(config)} - {marker.ssh_port}
         )
-        self._fs.write_atomic(self._sshd_dropin_file, f"Port {port}\n".encode(), mode=0o644)
-        syntax = self._runner.run(["sshd", "-t"])
-        effective = self._runner.run(["sshd", "-T"]) if syntax.returncode == 0 else syntax
-        ports = {
-            fields[1]
-            for line in effective.stdout.splitlines()
-            for fields in [line.split()]
-            if effective.returncode == 0 and line.startswith("port ") and len(fields) > 1
-        }
-        # Base images may ship an uncommented ``Port 22``; sshd then listens on both.
-        if str(port) not in ports:
-            self._restore_dropin(previous)
-            raise ExternalCommandError(f"sshd rejected the configuration for port {port}")
-        try:
-            run_checked(self._runner, ["systemctl", "reload", _SSH_UNIT])
-        except ExternalCommandError:
-            self._restore_dropin(previous)
-            raise
-        # 配置层通过不等于真的绑上了：sshd reload 时绑定失败会退出，而 systemctl 仍返回 0。
-        confirmed = False
-        for _ in range(_LISTEN_POLL_ATTEMPTS):
-            listing = self._runner.run(["ss", "-ltnH"]).stdout
-            if any(
-                len(fields) >= 4 and fields[3].rpartition(":")[2] == str(port)
-                for fields in (line.split() for line in listing.splitlines())
-            ):
-                confirmed = True
-                break
-            time.sleep(_LISTEN_POLL_SECONDS)
-        if not confirmed:
-            # 回滚 drop-in 再 reload，让旧端口重新可用；恢复失败也要把原始原因报出来。
-            self._restore_dropin(previous)
-            self._runner.run(["systemctl", "reload", _SSH_UNIT])
-            raise ExternalCommandError(
-                f"sshd reload 后没有监听 {port}（已回滚配置，旧端口继续可用）；"
-                "请检查 sshd 日志或端口占用后重试"
+        if stray:
+            raise ConfigError(
+                f"服务器初始化校验失败：主配置里还有未注释的 Port "
+                f"{'、'.join(map(str, stray))}，sshd 会继续在旧端口上监听；"
+                "请执行 sudo easy_x init 修复"
             )
 
-    def _restore_dropin(self, previous: bytes | None) -> None:
-        """Put the drop-in back exactly as it was before this attempt."""
-        if previous is None:
-            self._fs.remove(self._sshd_dropin_file)
-        else:
-            self._fs.write_atomic(self._sshd_dropin_file, previous, mode=0o644)
+    def configure_ssh_port(self, port: int) -> None:
+        """Move sshd to ``port`` and prove it answers on that port only.
+
+        ``Port`` accumulates in sshd, so the drop-in alone leaves the image's own
+        ``Port 22`` alive: every other active ``Port`` line gets commented out, tagged as
+        easy_x-managed so it can be put back. Both files are restored and sshd reloaded
+        when the configuration is rejected or the new port does not come up.
+        """
+        validate_port(port)
+        if self.port_configuration_applied(port):
+            return
+        previous_drop_in = self._read_bytes(self._sshd_dropin_file)
+        previous_config = self._read_bytes(self._sshd_config_file)
+        # 镜像默认就是 `#Port 22`，二次改端口时主配置里也没有旧端口：只靠“注释掉的行”
+        # 会漏掉真正要停的那个端口，所以迁移前先记下 sshd 当时在听/在配的端口。
+        before = self._sshd_bound_ports() or self._sshd_configured_ports()
+        reloaded = False
+        try:
+            self._fs.write_atomic(
+                self._sshd_dropin_file, f"Port {port}\n".encode(), mode=0o644
+            )
+            config = self._read_config_text()
+            commented: tuple[int, ...] = ()
+            if config is not None:
+                updated, commented = comment_foreign_ports(config, port)
+                if updated != config:
+                    self._fs.write_atomic(
+                        self._sshd_config_file, updated.encode(), mode=0o644
+                    )
+            syntax = self._runner.run(["sshd", "-t"])
+            if syntax.returncode != 0:
+                detail = (syntax.stderr or syntax.stdout).strip() or (
+                    f"退出码 {syntax.returncode}"
+                )
+                raise ExternalCommandError(f"sshd -t 拒绝了配置：{detail}")
+            configured = self._sshd_configured_ports()
+            if configured != {port}:
+                # 不是 sshd 拒绝，而是仍有别处写着 Port：其它 drop-in 或 ListenAddress。
+                raise ExternalCommandError(
+                    f"easy_x 拒绝只监听 {port} 的配置：sshd -T 仍报告 Port "
+                    f"{'、'.join(map(str, sorted(configured))) or '无'}；"
+                    "请检查 /etc/ssh/sshd_config.d/ 下的其它文件或 ListenAddress"
+                )
+            run_checked(self._runner, ["systemctl", "reload", _SSH_UNIT])
+            reloaded = True
+            self._confirm_listening(
+                {port}, leaving=(before | set(commented)) - {port}, target=port
+            )
+        except (ExternalCommandError, OSError, UnicodeDecodeError):
+            self._restore_files(previous_drop_in, previous_config)
+            if reloaded:
+                self._runner.run(["systemctl", "reload", _SSH_UNIT])
+            raise
+
+    def restore_base_ssh_port(self) -> None:
+        """Stop managing the SSH port: drop the drop-in and put the base Port lines back."""
+        config = self._read_config_text()
+        drop_in_exists = self._fs.exists(self._sshd_dropin_file)
+        restored = restore_managed_ports(config) if config is not None else None
+        if not drop_in_exists and (restored is None or restored == config):
+            return
+        previous_drop_in = self._read_bytes(self._sshd_dropin_file)
+        previous_config = self._read_bytes(self._sshd_config_file)
+        previous_drop_in_text = previous_drop_in.decode("utf-8") if previous_drop_in else None
+        base_ports = _base_port_set(restored)
+        # 被撤掉的 drop-in 端口也要确认停了：它们不在主配置里，只能从 drop-in 里读。
+        dropped = (
+            {int(entry) for entry in _PORT_LINE_RE.findall(previous_drop_in_text)}
+            if previous_drop_in_text is not None
+            else set()
+        )
+        managed = (
+            {int(entry) for entry in _PORT_LINE_RE.findall(config or "")} - base_ports
+        ) | (dropped - base_ports)
+        before = self._sshd_bound_ports() or self._sshd_configured_ports()
+        reloaded = False
+        try:
+            if drop_in_exists:
+                self._fs.remove(self._sshd_dropin_file)
+            if restored is not None and restored != config:
+                self._fs.write_atomic(
+                    self._sshd_config_file, restored.encode(), mode=0o644
+                )
+            syntax = self._runner.run(["sshd", "-t"])
+            if syntax.returncode != 0:
+                detail = (syntax.stderr or syntax.stdout).strip() or (
+                    f"退出码 {syntax.returncode}"
+                )
+                raise ExternalCommandError(f"sshd -t 拒绝了配置：{detail}")
+            configured = self._sshd_configured_ports()
+            if not base_ports <= configured:
+                raise ExternalCommandError(
+                    "easy_x 无法回到镜像自带的端口：sshd -T 仍报告 Port "
+                    f"{'、'.join(map(str, sorted(configured))) or '无'}"
+                )
+            run_checked(self._runner, ["systemctl", "reload", _SSH_UNIT])
+            reloaded = True
+            self._confirm_listening(
+                base_ports, leaving=(managed | before) - base_ports, target=None
+            )
+        except (ExternalCommandError, OSError, UnicodeDecodeError):
+            self._restore_files(previous_drop_in, previous_config)
+            if reloaded:
+                self._runner.run(["systemctl", "reload", _SSH_UNIT])
+            raise
+
+    def port_configuration_applied(self, port: int) -> bool:
+        """Whether sshd already answers on ``port`` alone with easy_x's files in place."""
+        drop_in = (
+            self._fs.read_text(self._sshd_dropin_file)
+            if self._fs.exists(self._sshd_dropin_file)
+            else ""
+        )
+        if {int(entry) for entry in _PORT_LINE_RE.findall(drop_in)} != {port}:
+            return False
+        config = self._read_config_text() or ""
+        if {int(entry) for entry in _PORT_LINE_RE.findall(config)} - {port}:
+            return False
+        bound = self._sshd_bound_ports()
+        return bound == {port} if bound else port in self._listening_ports()
+
+    def base_ssh_ports(self) -> tuple[int, ...]:
+        """The ports the image's own ``Port`` lines ask for once easy_x steps back."""
+        return tuple(sorted(_base_port_set(restore_managed_ports(self._read_config_text() or ""))))
+
+    def _read_bytes(self, path: Path) -> bytes | None:
+        return self._fs.read_bytes(path) if self._fs.exists(path) else None
+
+    def _read_config_text(self) -> str | None:
+        return (
+            self._fs.read_text(self._sshd_config_file)
+            if self._fs.exists(self._sshd_config_file)
+            else None
+        )
+
+    def _restore_files(self, drop_in: bytes | None, config: bytes | None) -> None:
+        """Put both sshd files back exactly as they were before this attempt."""
+        for path, previous in (
+            (self._sshd_dropin_file, drop_in),
+            (self._sshd_config_file, config),
+        ):
+            if previous is not None:
+                self._fs.write_atomic(path, previous, mode=0o644)
+            elif self._fs.exists(path):
+                self._fs.remove(path)
+
+    def _sshd_configured_ports(self) -> set[int]:
+        result = self._runner.run(["sshd", "-T"])
+        if result.returncode != 0:
+            return set()
+        return {
+            int(fields[1])
+            for line in result.stdout.splitlines()
+            for fields in [line.split()]
+            if len(fields) >= 2 and fields[0] == "port" and fields[1].isdigit()
+        }
+
+    def _sshd_bound_ports(self) -> set[int]:
+        return sshd_owned_ports(self._runner.run(["ss", "-ltnpH"]).stdout)
+
+    def _listening_ports(self) -> set[int]:
+        ports: set[int] = set()
+        for line in self._runner.run(["ss", "-ltnH"]).stdout.splitlines():
+            fields = line.split()
+            if len(fields) >= 4 and fields[3].rpartition(":")[2].isdigit():
+                ports.add(int(fields[3].rpartition(":")[2]))
+        return ports
+
+    def _confirm_listening(
+        self, expected: set[int], *, leaving: set[int], target: int | None
+    ) -> None:
+        """Wait until sshd really holds ``expected`` and none of ``leaving``.
+
+        ``systemctl reload`` returns 0 even when sshd cannot bind, so the sockets are the
+        proof. Without socket owners (non-root) only the expected ports can be checked.
+        """
+        for _ in range(_LISTEN_POLL_ATTEMPTS):
+            bound = self._sshd_bound_ports()
+            if bound:
+                if expected <= bound and not (bound & leaving):
+                    return
+            elif expected <= self._listening_ports():
+                return
+            time.sleep(_LISTEN_POLL_SECONDS)
+        wanted = (
+            f"只监听 {target}"
+            if target is not None
+            else f"回到 {'、'.join(map(str, sorted(expected)))} 并不再监听 "
+            f"{'、'.join(map(str, sorted(leaving))) or '旧端口'}"
+        )
+        raise ExternalCommandError(
+            f"sshd reload 后未能{wanted}（已回滚配置并重新加载；"
+            "若旧端口仍未恢复，请用云控制台 VNC 登录排查）"
+        )
 
     def assert_ssh_port_changeable(self) -> None:
         """Refuse to migrate the SSH port while the socket unit owns the listener."""

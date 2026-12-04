@@ -44,6 +44,7 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
+            "2",  # SSH 端口：保持现状
             "3",  # 部署模式 reality-cloudflare
             "1",  # 订阅部署：部署
             "example.com",
@@ -123,6 +124,7 @@ def test_install_interactive_cloudfront_skips_cf_node_domain_auto_detects_ip_and
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
+            "2",  # SSH 端口：保持现状
             "9",  # 非法编号 -> 重新提问
             "reality-foo",  # 不再接受协议名 -> 再次重新提问
             "2",  # reality-cloudfront
@@ -212,6 +214,7 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
+            "2",  # SSH 端口：保持现状
             "3",  # 部署模式 reality-cloudflare
             "1",  # 订阅部署：部署
             "example.com",
@@ -280,6 +283,7 @@ def test_install_interactive_cloudfront_accepts_all_defaults_and_autogenerates_o
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
+            "2",  # SSH 端口：保持现状
             "2",  # mode 2 (reality-cloudfront)
             "1",  # 订阅部署：部署
             "example.com",  # cf_zone
@@ -382,6 +386,7 @@ def test_install_interactive_reality_accepts_mode_and_field_defaults(
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
+            "2",  # SSH 端口：保持现状
             "",  # 部署模式：回车走默认 1 (reality)
             "1",  # 订阅部署：部署
             "example.com",  # cf_zone
@@ -448,6 +453,7 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
+            "2",  # SSH 端口：保持现状
             "3",  # 部署模式 reality-cloudflare
             "1",  # 订阅部署：部署
             "example.com",
@@ -497,6 +503,7 @@ def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> No
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
+            "2",  # SSH 端口：保持现状
             "3",  # 部署模式 reality-cloudflare
             "1",  # 订阅部署：部署
             "example.com",
@@ -557,6 +564,7 @@ def test_install_interactive_reprompts_when_the_token_table_has_an_invalid_usern
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
+            "2",  # SSH 端口：保持现状
             "3",  # 部署模式 reality-cloudflare
             "1",  # 订阅部署：部署
             "example.com",
@@ -599,6 +607,7 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
         tty=True,
         lines=[
             "2",  # 加速模式 bbr
+            "2",  # SSH 端口：保持现状
             "3",  # 部署模式 reality-cloudflare
             "1",  # 订阅部署：部署
             "example.com",
@@ -637,10 +646,11 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
 
 
 def _fresh_install_lines(acceleration_answer: str, *extra: str) -> list[str]:
-    """Fresh-host answers: the acceleration question (and its retries) comes first."""
+    """Fresh-host answers: acceleration and SSH port come before deployment fields."""
     return [
         acceleration_answer,
         *extra,
+        "",  # SSH 端口：默认迁到 22222
         "3",
         "1",  # 订阅部署：部署
         "example.com",
@@ -782,7 +792,11 @@ def test_init_interactive_can_keep_the_current_port(tmp_path: Path) -> None:
     marker = host.state_store.load_host_init_marker()
     assert marker is not None
     assert marker.ssh_port is None
-    assert not any(entry.startswith("host.ssh:") for entry in host.calls.entries)
+    # “保持现状”不该发起迁移，只允许幂等的撤销调用。
+    assert not any(
+        entry.startswith("host.ssh:") and entry != "host.ssh:restore"
+        for entry in host.calls.entries
+    )
 
 
 def test_init_interactive_moves_the_port_on_an_initialized_host(tmp_path: Path) -> None:
@@ -791,7 +805,7 @@ def test_init_interactive_moves_the_port_on_an_initialized_host(tmp_path: Path) 
     before = host.state_store.load_host_init_marker()
     assert before is not None and before.ssh_port is None
 
-    io = _FakeIO(tty=True, lines=["3", "22443"])  # 手输 22443
+    io = _FakeIO(tty=True, lines=["3", "22443", "3"])  # 手输 22443；收尾不动旧端口
     out = StringIO()
     err = StringIO()
 
@@ -868,6 +882,174 @@ def test_init_without_force_surfaces_baseline_drift(tmp_path: Path) -> None:
     # 漂移不能再被默默咽下：要报出来，并且提示可执行的修复命令。
     assert "net.core.rmem_max = 16777216" in text
     assert "sudo easy_x init --force" in text
+
+
+def test_init_repairs_a_lost_drop_in_without_moving_the_recorded_port(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr", ssh_port=22222)
+    # 上一轮中断/回滚：drop-in 丢了，sshd 退回基础镜像的 22。
+    host.host_init.drop_in.unlink()
+    host.runner.sshd_ports = (22,)
+
+    io = _FakeIO(tty=True, lines=["2"])  # 保持现状：按标记里登记的端口修，不退回 22
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["init"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    text = out.getvalue() + "".join(io.written)
+    assert code == 0, err.getvalue() or text
+    # 菜单要直接写明“保持现状”就是 22222，不能让人以为会退回 22。
+    assert "保持现状（22222）" in text
+    assert "SSH 端口已迁到 22222" in text
+    assert host.host_init.drop_in.read_text(encoding="utf-8") == "Port 22222\n"
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.ssh_port == 22222
+    assert 22222 in host.runner.sshd_ports
+
+
+def test_init_keeps_the_recorded_port_when_only_other_baseline_drifted(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr", ssh_port=22222)
+    # 基础镜像自带的 Port 22 让 sshd 同时监听两个；漂移来自 sysctl，不是端口。
+    host.runner.sshd_ports = (22, 22222)
+    host.host_init.verify_error = "sysctl 文件缺少 net.core.rmem_max = 16777216"
+
+    io = _FakeIO(tty=True, lines=["2", "3"])  # 保持现状；收尾菜单不动旧端口
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["init"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    text = out.getvalue()
+    assert code == 0, err.getvalue() or text
+    assert "net.core.rmem_max = 16777216" in text
+    # 漂移与端口无关时不能动端口：min(current_ports) 会把已迁移的 22222 改回 22。
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.ssh_port == 22222
+    assert host.host_init.drop_in.read_text(encoding="utf-8") == "Port 22222\n"
+
+
+def test_init_keeps_22_and_drops_the_port_an_interrupted_migration_wrote(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr")  # 标记里没有端口
+    # 中断在写 drop-in 与写标记之间：drop-in 已写、sshd 已在听，标记还是空的。
+    host.host_init.drop_in.parent.mkdir(parents=True, exist_ok=True)
+    host.host_init.drop_in.write_text("Port 22222\n", encoding="utf-8")
+    host.runner.sshd_ports = (22, 22222)
+
+    io = _FakeIO(tty=True, lines=["2"])  # 保持现状
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["init"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    text = out.getvalue()
+    assert code == 0, err.getvalue() or text
+    # “保持现状”就是保持 22：撤掉上一轮中断留下的 22222 托管，标记留空。
+    assert "保持现状（22；撤掉 easy_x 写的 22222）" in "".join(io.written)
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.ssh_port is None
+    assert not host.host_init.drop_in.exists()
+    assert set(host.runner.sshd_ports) == {22}
+
+
+def test_init_rewrites_a_drop_in_deleted_while_sshd_kept_the_port(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr", ssh_port=22222)
+    # 未 reload 时 sshd 仍持有 22222，但配置已丢：不修 drop-in 就永远停在漂移里。
+    host.host_init.drop_in.unlink()
+    host.runner.sshd_ports = (22,)
+    host.runner.listen_ports.add(22222)
+    host.runner.sshd_owned_ports.add(22222)
+
+    io = _FakeIO(tty=True, lines=["2"])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["init"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    text = out.getvalue()
+    # 旧 sshd 自己还握着 22222，不能报“已被本机其它服务监听”，也不能误报成“已迁”。
+    assert code == 0, err.getvalue() or text
+    assert "已被本机其它服务监听" not in err.getvalue() + text
+    assert "SSH 端口配置已修复为 22222" in text
+    assert host.host_init.drop_in.read_text(encoding="utf-8") == "Port 22222\n"
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.ssh_port == 22222
+
+
+def test_init_force_repairs_a_lost_drop_in(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr", ssh_port=22222)
+    host.host_init.drop_in.unlink()
+    host.runner.sshd_ports = (22,)
+    # 未 reload 的旧 sshd 还握着 22222：--force 重放也不能被“已被其它服务监听”挡住。
+    host.runner.listen_ports.add(22222)
+    host.runner.sshd_owned_ports.add(22222)
+
+    io = _FakeIO(tty=True, lines=["2"])  # 选 2（回到已登记的 22222），验证 --force 回放路径
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["init", "--force"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    text = out.getvalue()
+    assert code == 0, err.getvalue() or text
+    # --force 下“保持现状”就是按标记端口重放，菜单要直接写那个端口。
+    assert "保持现状（22222）" in "".join(io.written)
+    assert host.host_init.drop_in.read_text(encoding="utf-8") == "Port 22222\n"
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.ssh_port == 22222
+    io.assert_all_lines_consumed()
 
 
 def test_init_interactive_rejects_reserved_privileged_and_busy_ports(tmp_path: Path) -> None:
@@ -950,7 +1132,7 @@ def test_install_offers_to_retire_the_old_port_and_reboot(tmp_path: Path) -> Non
 
     text = out.getvalue() + "".join(io.written)
     assert code == 0, err.getvalue() or text
-    assert "sshd 仍监听旧端口 22" in text
+    assert "旧端口 22 仍可连" in text
     assert "已收掉旧端口：22" in text
     assert "firewall.deny:22" in host.calls.entries
     assert "runner:systemctl reboot" in host.calls.entries
@@ -1544,3 +1726,63 @@ def test_without_subscription_skips_the_subscription_site_and_certificate(
     edit_code, edit_out, _ = _run(["edit-sub", "--config-file", str(config), "--json"], host=host)
     assert edit_code == 4
     assert "未部署订阅" in json.loads(edit_out)["error"]
+
+
+def test_init_accepts_a_port_the_old_sshd_still_holds(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr", ssh_port=22222)
+    # drop-in 丢了、配置退回 22，但旧 sshd 进程还握着 22222 的 socket。
+    host.host_init.drop_in.unlink()
+    host.runner.sshd_ports = (22,)
+    host.runner.listen_ports.update({22, 22222})
+    host.runner.sshd_owned_ports.update({22, 22222})
+
+    io = _FakeIO(tty=True, lines=["3", "22222"])
+    out = StringIO()
+    err = StringIO()
+    code = main(
+        ["init"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    text = out.getvalue() + "".join(io.written)
+    assert code == 0, err.getvalue() or text
+    # sshd 自己的旧 socket 不能算“其它服务”，否则手输同一端口会被无理由拒掉。
+    assert "已被本机其它服务监听" not in text
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.ssh_port == 22222
+
+
+def test_init_clears_a_managed_port_comment_left_without_a_record(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr")  # 标记里没有端口
+    # 上一轮撤到一半：drop-in 没了，主配置里还留着 easy_x 注释掉的 Port 22。
+    sshd_config = host.host_init.sshd_config
+    sshd_config.parent.mkdir(parents=True, exist_ok=True)
+    sshd_config.write_text("#Port 22  # easy_x-managed\n", encoding="utf-8")
+
+    io = _FakeIO(tty=True, lines=["2"])  # 保持现状：回到 22
+    out = StringIO()
+    err = StringIO()
+    code = main(
+        ["init"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    text = out.getvalue()
+    assert code == 0, err.getvalue() or text
+    # 漂移检测按布尔用：猜不出“登记端口”也必须能就地修，而不是报“无需变更”。
+    assert "已撤销 easy_x 的 SSH 端口托管" in text
+    assert sshd_config.read_text(encoding="utf-8") == "Port 22\n"
+    marker = host.state_store.load_host_init_marker()
+    assert marker is not None
+    assert marker.ssh_port is None

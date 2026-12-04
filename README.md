@@ -57,12 +57,13 @@ sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/m
 核心交互选项：
 
 - **TCP 加速**：`1` skyline（默认）/ `2` bbr / `3` default
+- **SSH 端口**（首次初始化或初始化未完成时）：`1` 迁到 `22222`（默认，并把镜像自带的 `Port 22` 注释掉）/ `2` 保持现状（不迁移，回到镜像自带的 `22`）/ `3` 手工输入
 - **部署模式**：`1` 纯 Reality（默认）/ `2` Reality + CloudFront / `3` Reality + CloudFlare
 - **订阅部署**：`1` 部署订阅（默认）/ `2` 仅输出节点 URI
 - **CDN 优选前缀**（模式 2）：回车采用自动生成的 10 位前缀
 - **定时重启**：`1` 每天 04:00（默认）/ `2` 自定义小时 / `3` 关闭（支持 `--reboot-hour <0-23>`）
 
-安装完成后按提示重启一次主机，使内核与 TCP 加速生效。需要迁移 SSH 端口时执行 `sudo easy_x init`（默认迁至 `22222`），并在云安全组放行新端口后另开终端验证。
+安装完成后按提示重启一次主机，使内核与 TCP 加速生效。迁到新端口后先在云安全组放行，再用 `ssh -p <新端口>` 另开终端验证可达。初始化完成后想再改端口，执行 `sudo easy_x init`（默认迁至 `22222`）。
 
 ## 客户端导入
 
@@ -80,7 +81,7 @@ sudo easy_x show
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `easy_x init` | 主机初始化或交互迁移 SSH 端口 |
+| `easy_x init` | 主机初始化；交互迁移 SSH 端口，或修复端口侧漂移 |
 | `easy_x status` | 查看服务状态、本月 CDN 流量与脱敏配置 |
 | `easy_x show` | 查看订阅链接与节点 URI |
 | `easy_x apply` | 在本机重建代理、Caddy 与订阅配置 |

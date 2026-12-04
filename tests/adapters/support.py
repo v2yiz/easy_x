@@ -224,6 +224,7 @@ def _host_initializer(
         _VirtualStore(virtual if virtual is not None else {}),
         sysctl_file=tmp_path / "sysctl.d" / "99-easy_x.conf",
         sshd_dropin_file=tmp_path / "sshd_config.d" / "99-easy_x-port.conf",
+        sshd_config_file=tmp_path / "sshd_config",
         fstab_file=tmp_path / "fstab",
         fail2ban_jail_file=tmp_path / "fail2ban" / "99-easy_x-sshd.conf",
     )

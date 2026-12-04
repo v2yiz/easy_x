@@ -4,6 +4,7 @@
 
 import json
 import os
+import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
@@ -13,6 +14,11 @@ from pathlib import Path
 
 from easy_x.adapters.core_installer import ArchName, CoreInstallResult, CoreName
 from easy_x.adapters.fs import AtomicFileStore
+from easy_x.adapters.host_init import (
+    _PORT_LINE_RE,
+    comment_foreign_ports,
+    restore_managed_ports,
+)
 from easy_x.adapters.lock import FlockLockProvider, SystemClock
 from easy_x.adapters.mangle import TrafficCounters
 from easy_x.adapters.probe_log import PROBE_LOG_PREFIX
@@ -48,6 +54,9 @@ from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# 与 workflows/host_init.py 的 _DROPIN_PORT_RE 同形：多出尾随内容的行不算端口。
+_DROP_IN_PORT_LINE = re.compile(r"^\s*Port\s+(\d+)\s*$", re.IGNORECASE | re.MULTILINE)
 
 _TEMPLATES = _REPO_ROOT / "src" / "easy_x" / "templates"
 
@@ -176,6 +185,8 @@ class _Runner:
     def __init__(self, calls: _Calls) -> None:
         self._calls = calls
         self.listen_ports: set[int] = {443, 9443, 10086}
+        # ``ss -ltnpH`` 里属于 sshd 自己的端口；未列出的监听端口算“其它服务”。
+        self.sshd_owned_ports: set[int] = set()
         self.sshd_ports: tuple[int, ...] = (22,)
         self.journalctl_returncode = 0
         self.journalctl_stdout = ""
@@ -195,11 +206,13 @@ class _Runner:
     ) -> CommandResult:
         args = tuple(argv)
         self._calls.add("runner:" + " ".join(args))
-        if args[:2] == ("ss", "-ltnH"):
-            listing = "\n".join(
-                f"LISTEN 0 4096 0.0.0.0:{port} 0.0.0.0:*" for port in sorted(self.listen_ports)
-            )
-            return CommandResult(0, listing + "\n", "")
+        if args[:2] in {("ss", "-ltnH"), ("ss", "-ltnpH")}:
+            listing = ""
+            for port in sorted(self.listen_ports):
+                owner = "sshd" if port in self.sshd_owned_ports else "easy-x-xray"
+                suffix = f' users:(("{owner}",pid=1,fd=3))' if args[1] == "-ltnpH" else ""
+                listing += f"LISTEN 0 4096 0.0.0.0:{port} 0.0.0.0:*{suffix}\n"
+            return CommandResult(0, listing, "")
         if args[0] == "journalctl":
             return CommandResult(self.journalctl_returncode, self.journalctl_stdout, "")
         if args[0] == "bash":
@@ -325,9 +338,12 @@ class _Skyline:
 
 
 class _HostInit:
-    def __init__(self, calls: _Calls, drop_in: Path, runner: "_Runner") -> None:
+    def __init__(
+        self, calls: _Calls, drop_in: Path, sshd_config: Path, runner: "_Runner"
+    ) -> None:
         self._calls = calls
         self.drop_in = drop_in
+        self.sshd_config = sshd_config
         self._runner = runner
         # Setting this makes the invariant check fail, the way drifted host state does.
         self.verify_error: str | None = None
@@ -357,13 +373,99 @@ class _HostInit:
         self._calls.add("host.verify")
         if self.verify_error is not None:
             raise ConfigError(self.verify_error)
+        self._require_ssh_port(marker, ssh_ports=ssh_ports)
+
+    def verify_ssh_port(self, marker: object, *, ssh_ports: Sequence[int]) -> None:
+        """Mirror the adapter: the marker port must be in the drop-in and be listened."""
+        self._calls.add("host.verify_ssh_port")
+        self._require_ssh_port(marker, ssh_ports=ssh_ports)
+
+    def _require_ssh_port(self, marker: object, *, ssh_ports: Sequence[int]) -> None:
+        port = getattr(marker, "ssh_port", None)
+        drop_in_ports = self._drop_in_ports()
+        if port is None:
+            # 与适配器同：drop-in 只要存在就算未登记，不看它里面有没有 Port 行。
+            if self.drop_in.exists():
+                raise ConfigError(
+                    f"服务器初始化校验失败：检测到未登记的 SSH 端口配置 {self.drop_in}"
+                )
+            if self._managed_comments():
+                raise ConfigError(
+                    "服务器初始化校验失败：主配置里还留着 easy_x 注释掉的 Port 行，"
+                    "却没有登记端口；请执行 sudo easy_x init 修复"
+                )
+            return
+        if port not in ssh_ports:
+            raise ConfigError(f"sshd 未监听初始化端口 {port}")
+        if port not in drop_in_ports:
+            raise ConfigError(
+                f"服务器初始化校验失败：SSH drop-in 缺失或未包含 Port {port}；"
+                "请执行 sudo easy_x init --force 重放"
+            )
+        stray = sorted(set(self._base_ports()) - {port})
+        if stray:
+            raise ConfigError(
+                "服务器初始化校验失败：主配置里还有未注释的 Port "
+                f"{'、'.join(map(str, stray))}，sshd 会继续在旧端口上监听；"
+                "请执行 sudo easy_x init 修复"
+            )
+
+    def _config_text(self) -> str:
+        return (
+            self.sshd_config.read_text(encoding="utf-8")
+            if self.sshd_config.exists()
+            else ""
+        )
+
+    def _base_ports(self) -> tuple[int, ...]:
+        return tuple(int(m.group(1)) for m in _PORT_LINE_RE.finditer(self._config_text()))
+
+    def _managed_comments(self) -> bool:
+        return "# easy_x-managed" in self._config_text()
+
+    def base_ssh_ports(self) -> tuple[int, ...]:
+        """与适配器同：撤销托管后 sshd 用的端口（没有 Port 行时是 22）。"""
+        return self._base_ports() or (22,)
+
+    def port_configuration_applied(self, port: int) -> bool:
+        if self._drop_in_ports() != (port,):
+            return False
+        if set(self._base_ports()) - {port}:
+            return False
+        return port in self._runner.sshd_ports
+
+    def _drop_in_ports(self) -> tuple[int, ...]:
+        if not self.drop_in.exists():
+            return ()
+        return tuple(
+            int(match.group(1))
+            for match in _DROP_IN_PORT_LINE.finditer(self.drop_in.read_text(encoding="utf-8"))
+        )
 
     def configure_timezone_and_time_sync(self) -> None:
         self._calls.add("host.time_sync")
 
     def configure_ssh_port(self, port: int) -> None:
         self._calls.add(f"host.ssh:{port}")
+        self.drop_in.parent.mkdir(parents=True, exist_ok=True)
+        self.drop_in.write_text(f"Port {port}\n", encoding="utf-8")
+        if self.sshd_config.exists():
+            # 与适配器同：注释掉主配置里其它未注释的 Port 行，否则 sshd 会双监听。
+            updated, _ = comment_foreign_ports(self._config_text(), port)
+            self.sshd_config.write_text(updated, encoding="utf-8")
         self._runner.sshd_ports = (port,)
+        self._runner.sshd_owned_ports = {port}
+
+    def restore_base_ssh_port(self) -> None:
+        self._calls.add("host.ssh:restore")
+        if self.drop_in.exists():
+            self.drop_in.unlink()
+        if self.sshd_config.exists():
+            self.sshd_config.write_text(
+                restore_managed_ports(self._config_text()), encoding="utf-8"
+            )
+        self._runner.sshd_ports = self._base_ports() or (22,)
+        self._runner.sshd_owned_ports = set(self._runner.sshd_ports)
 
     def assert_ssh_port_changeable(self) -> None:
         self._calls.add("host.ssh_socket_check")
@@ -773,6 +875,7 @@ class _Host:
         self.host_init = _HostInit(
             self.calls,
             root / 'etc' / 'ssh' / 'sshd_config.d' / '99-easy_x-port.conf',
+            root / 'etc' / 'ssh' / 'sshd_config',
             self.runner,
         )
         self.cores = _Cores(self.calls)

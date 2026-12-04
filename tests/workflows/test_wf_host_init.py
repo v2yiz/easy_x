@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from easy_x.adapters.host_init import restore_managed_ports
 from easy_x.domain.errors import (
     ConfigError,
     UserInputError,
@@ -143,7 +144,7 @@ def test_init_is_idempotent_and_force_rebuilds_a_missing_drop_in(tmp_path: Path)
     drop_in.unlink()
     jail.unlink()
 
-    replayed = host_init.run_init(host.container, force=True)
+    replayed = host_init.run_init(host.container, ssh_port=22222, force=True)
 
     assert replayed.status == "initialized"
     assert replayed.marker.ssh_port == 22222
@@ -180,8 +181,8 @@ def test_force_replays_the_sysctl_baseline_after_it_drifted(tmp_path: Path) -> N
     with pytest.raises(ConfigError, match="net.core.rmem_max = 16777216"):
         host_init.require_initialized(host.container)
 
-    # 端口沿用标记，不必再问一次。
-    replayed = host_init.run_init(host.container, force=True)
+    # 已初始化主机重放时按显式答案走（CLI 会把“保持现状”解析成标记端口）。
+    replayed = host_init.run_init(host.container, ssh_port=22222, force=True)
 
     assert replayed.status == "initialized"
     assert "net.core.rmem_max = 16777216" in tuning.read_text(encoding="utf-8")
@@ -200,17 +201,19 @@ def test_init_refuses_to_switch_the_acceleration_mode_even_with_force(tmp_path: 
     ] == "bbr"
 
 
-def test_init_keeps_every_sshd_port_reachable_and_jails_the_migrated_one(
-    tmp_path: Path,
-) -> None:
+def test_init_comments_the_image_port_and_jails_the_migrated_one(tmp_path: Path) -> None:
     host = _Host(tmp_path)
 
     result = host_init.run_init(host.container, tcp_acceleration="bbr", ssh_port=22222)
 
     jail = host.root / "etc" / "fail2ban" / "jail.d" / "99-easy_x-sshd.conf"
     assert result.marker.ssh_port == 22222
-    # The image's own Port 22 stays open and the drop-in port is added once, in sshd -T order.
-    assert host.runner.ufw_rules == [22222, 22]
+    # Port 累加：只写 drop-in 会让 sshd 继续听 22，必须把它注释掉。
+    sshd_config = host.root / "etc" / "ssh" / "sshd_config"
+    commented = sshd_config.read_text(encoding="utf-8")
+    assert "easy_x-managed" in commented and "Port 22" in commented
+    assert restore_managed_ports(commented) == "Port 22\n"
+    assert host.runner.ufw_rules == [22222]
     assert "port = 22222" in jail.read_text(encoding="utf-8")
 
 
@@ -232,7 +235,7 @@ def test_init_requires_an_explicit_mode_after_a_half_finished_run(tmp_path: Path
     assert not host.paths.host_init_marker_file.exists()
 
 
-def test_init_names_the_drop_in_port_when_the_mode_and_port_are_both_missing(
+def test_init_clears_a_leftover_drop_in_when_no_port_answer_is_given(
     tmp_path: Path,
 ) -> None:
     host = _Host(tmp_path)
@@ -240,16 +243,22 @@ def test_init_names_the_drop_in_port_when_the_mode_and_port_are_both_missing(
     drop_in.parent.mkdir(parents=True, exist_ok=True)
     drop_in.write_text("Port 22222\n", encoding="utf-8")
     host.paths.ufw_snapshot_file.parent.mkdir(parents=True, exist_ok=True)
-    host.paths.ufw_snapshot_file.write_text("{}", encoding="utf-8")
+    host.paths.ufw_snapshot_file.write_text(
+        '{"schema_version":1,"active":false,"ufw_default_ipv6":"yes","rules_text":""}',
+        encoding="utf-8",
+    )
 
     with pytest.raises(UserInputError) as excinfo:
         host_init.run_init(host.container)
     assert "未显式指定 TCP 加速模式" in str(excinfo.value)
     assert "sudo easy_x init --force" in str(excinfo.value)
 
-    with pytest.raises(UserInputError) as excinfo:
-        host_init.run_init(host.container, tcp_acceleration="bbr")
-    assert "当前 Port 22222" in str(excinfo.value)
+    # 显式选了模式但没有端口答案：撤掉 easy_x 的托管，回到镜像自带端口。
+    result = host_init.run_init(host.container, tcp_acceleration="bbr")
+
+    assert result.marker.ssh_port is None
+    assert not drop_in.exists()
+    assert host.runner.run(["sshd", "-T"]).stdout.split() == ["port", "22"]
 
 
 def test_init_refuses_a_port_another_service_already_listens_on(tmp_path: Path) -> None:
@@ -367,3 +376,103 @@ def test_init_pins_the_timezone_and_enables_time_sync(tmp_path: Path) -> None:
     assert ("timedatectl", "set-timezone", "Asia/Shanghai") in host.runner.calls
     assert ("timedatectl", "set-ntp", "true") in host.runner.calls
     assert ("systemctl", "enable", "--now", "systemd-timesyncd") in host.runner.calls
+
+
+def test_has_ssh_port_drift_and_force_replay_socket_check(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _init(host, tcp_acceleration="bbr", ssh_port=22222)
+    assert host_init.has_ssh_port_drift(host.container) is False
+
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    drop_in.unlink()
+    assert host_init.has_ssh_port_drift(host.container) is True
+
+    # ssh.socket 接管端口时，--force 重放标记端口也必须被拒。
+    host.runner.active.add("ssh.socket")
+    with pytest.raises(ConfigError, match="ssh.socket"):
+        host_init.run_init(host.container, ssh_port=22222, force=True)
+
+
+def test_has_ssh_port_drift_covers_unregistered_drop_in_shapes(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _init(host, tcp_acceleration="bbr")  # marker.ssh_port is None
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    drop_in.parent.mkdir(parents=True, exist_ok=True)
+
+    # 未登记 drop-in、多端口 drop-in、以及“没有 drop-in 但主配置留着托管注释”
+    # 都是端口侧漂移：调用方按布尔用，不能因为“猜不出一个端口”就报 False。
+    drop_in.write_text("Port 22222\n", encoding="utf-8")
+    assert host_init.has_ssh_port_drift(host.container) is True
+
+    drop_in.write_text("Port 22222\nPort 22223\n", encoding="utf-8")
+    assert host_init.has_ssh_port_drift(host.container) is True
+
+    drop_in.unlink()
+    sshd_config = host.root / "etc" / "ssh" / "sshd_config"
+    sshd_config.write_text("#Port 22  # easy_x-managed\n", encoding="utf-8")
+    assert host_init.has_ssh_port_drift(host.container) is True
+
+
+def test_clear_ssh_port_goes_back_to_the_image_port_and_closes_the_old_one(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _init(host, tcp_acceleration="bbr", ssh_port=22222)
+    assert host.runner.ufw_rules == [22222]
+    # 迁移后 UFW 只放行了 22222：撤销托管时必须先把 22 放行，否则重连即失联。
+    marker = host_init.clear_ssh_port(host.container)
+
+    jail = host.root / "etc" / "fail2ban" / "jail.d" / "99-easy_x-sshd.conf"
+    sshd_config = host.root / "etc" / "ssh" / "sshd_config"
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    assert marker.ssh_port is None
+    assert sshd_config.read_text(encoding="utf-8") == "Port 22\n"
+    assert not drop_in.exists()
+    assert host.runner.run(["sshd", "-T"]).stdout.split() == ["port", "22"]
+    assert host.runner.ufw_rules == [22]
+    assert host.runner.ufw_denies == [22222]
+    assert "port = 22" in jail.read_text(encoding="utf-8")
+    assert host_init.require_initialized(host.container).ssh_port is None
+
+
+def test_stale_ssh_ports_notices_a_port_only_ufw_still_allows(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _init(host, tcp_acceleration="bbr", ssh_port=22222)
+    # 旧版本的 init 曾给 22 放过行：sshd 已不监听，但 UFW 规则还在。
+    host.runner.ufw_rules.append(22)
+    assert host.runner.run(["sshd", "-T"]).stdout.split() == ["port", "22222"]
+
+    assert host_init.stale_ssh_ports(host.container) == (22,)
+    # 443 这类 easy_x 自己的端口不能被当成旧 SSH 端口。
+    host.runner.ufw_rules.append(443)
+    assert host_init.stale_ssh_ports(host.container) == (22,)
+
+
+def test_force_replay_without_a_port_answer_keeps_the_recorded_port(tmp_path: Path) -> None:
+    """直接调用 run_init(force=True) 不能把已登记的迁移静默撤销回 22。"""
+    host = _Host(tmp_path)
+    _init(host, tcp_acceleration="bbr", ssh_port=22222)
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    drop_in.unlink()
+
+    replayed = host_init.run_init(host.container, force=True)
+
+    assert replayed.marker.ssh_port == 22222
+    assert drop_in.read_text(encoding="utf-8") == "Port 22222\n"
+    assert host.runner.run(["sshd", "-T"]).stdout.split() == ["port", "22222"]
+
+
+def test_run_init_cancelling_the_port_also_closes_the_old_ufw_rule(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _init(host, tcp_acceleration="bbr")  # 标记里没有端口
+    drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
+    drop_in.parent.mkdir(parents=True, exist_ok=True)
+    drop_in.write_text("Port 22222\n", encoding="utf-8")
+    host.runner.ufw_rules.append(22222)  # 上一轮已经放行过新端口
+
+    result = host_init.run_init(host.container, force=True)
+
+    assert result.marker.ssh_port is None
+    assert not drop_in.exists()
+    assert 22222 in host.runner.ufw_denies
+    assert 22222 not in host.runner.ufw_rules

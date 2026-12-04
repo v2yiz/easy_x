@@ -63,11 +63,11 @@ from easy_x.workflows import (
     traffic_guard,
     uninstall,
 )
-from easy_x.workflows._common import listening_tcp_ports
+from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.14.4"
+DEFAULT_VERSION = "0.15.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -247,7 +247,10 @@ def _offer_reboot(container: ServiceContainer, io: PromptIO, *, required: bool) 
         return
     io.write("收尾：安装完成后需要重启一次，加速与内核改动才会生效。\n")
     if stale:
-        io.write(f"  - sshd 仍监听旧端口 {'、'.join(str(port) for port in stale)}（UFW 仍放行）\n")
+        io.write(
+            f"  - 旧端口 {'、'.join(str(port) for port in stale)} 仍可连"
+            "（sshd 在监听或 UFW 仍放行）\n"
+        )
         actions = {
             "1": "reboot-retire",
             "2": "retire",
@@ -287,6 +290,38 @@ def _offer_reboot(container: ServiceContainer, io: PromptIO, *, required: bool) 
         )
 
 
+def _ask_ssh_port(
+    io: PromptIO, container: ServiceContainer, *, recorded: int | None
+) -> int | None:
+    """Ask the one-time SSH port question and resolve "keep" for this host's state.
+
+    A recorded port means "keep" keeps it. Without one, "keep" means going back to the
+    image's own ``Port`` lines, so any easy_x drop-in left behind by an interrupted run is
+    dropped — the menu says so instead of showing a port the tool is about to move away
+    from.
+    """
+    current_ports = host_init.current_ssh_ports(container)
+    busy_ports = listening_tcp_ports(container) - sshd_listening_ports(container)
+    drop_in_ports = host_init.drop_in_ssh_ports(container)
+    if recorded is not None:
+        keep_text = f"保持现状（{recorded}）"
+    else:
+        base = host_init.base_ssh_ports(container)
+        note = (
+            f"；撤掉 easy_x 写的 {'、'.join(map(str, drop_in_ports))}"
+            if drop_in_ports
+            else ""
+        )
+        keep_text = f"保持现状（{base[0]}{note}）"
+    return prompt_ssh_port(
+        io,
+        current_ports=current_ports,
+        listening_ports=busy_ports,
+        keep_port=recorded,
+        keep_text=keep_text,
+    )
+
+
 def _cmd_init(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
@@ -294,7 +329,6 @@ def _cmd_init(
         raise UserInputError("init 只支持交互运行：请在终端中运行")
     _warn_on_proxied_session(io)
     current_ports = host_init.current_ssh_ports(container)
-    listening_ports = listening_tcp_ports(container)
     try:
         existing = StateStore(container.fs, container.paths).load_host_init_marker()
     except (ConfigError, StateError):
@@ -305,9 +339,7 @@ def _cmd_init(
         result = host_init.run_init(
             container,
             tcp_acceleration=prompt_tcp_acceleration(io),
-            ssh_port=prompt_ssh_port(
-                io, current_ports=current_ports, listening_ports=listening_ports
-            ),
+            ssh_port=_ask_ssh_port(io, container, recorded=None),
             arch=_resolve_arch(args.arch),
             force=bool(args.force),
             choose_grub_pc=partial(_choose_grub_pc, io, container),
@@ -315,37 +347,39 @@ def _cmd_init(
         )
     elif args.force:
         # --force 重放整条主机基线（apt/时区/sysctl/UFW/Fail2ban），加速模式沿用标记；
-        # 端口“保持现状”时 run_init 按标记里的端口重放，不必再单独迁一次。
+        # 端口“保持现状”时按标记里的端口重放，菜单也直接写那个端口。
         result = host_init.run_init(
             container,
-            ssh_port=prompt_ssh_port(
-                io, current_ports=current_ports, listening_ports=listening_ports
-            ),
+            ssh_port=_ask_ssh_port(io, container, recorded=existing.ssh_port),
             arch=_resolve_arch(args.arch),
             force=True,
             choose_grub_pc=partial(_choose_grub_pc, io, container),
             on_step=lambda message: io.write(f"{message}\n"),
         )
     else:
-        chosen = prompt_ssh_port(
-            io, current_ports=current_ports, listening_ports=listening_ports
-        )
-        # 标记与 drop-in 可能因为上轮中断而对不上；“保持现状”按 sshd 实际监听的端口对齐，
-        # 否则 install/apply 的前置校验会一直被这条不一致挡住。
-        drift: str | None = None
+        # 漂移判定要在端口提问之前：菜单要能写清“保持现状”到底是哪个端口。
         try:
             host_init.require_initialized(container)
-            consistent = True
+            drift: str | None = None
         except ConfigError as exc:
-            consistent = False
             drift = str(exc)
-        target = chosen if chosen is not None else (None if consistent else min(current_ports))
-        if target is not None and not (
-            target == existing.ssh_port and target in current_ports
-        ):
+        chosen = _ask_ssh_port(io, container, recorded=existing.ssh_port)
+        # 只有端口侧的漂移能就地修；其它不变量仍需 --force，别在这里白跑一趟。
+        port_drifted = drift is not None and host_init.has_ssh_port_drift(container)
+        if chosen is None and port_drifted:
             result = host_init.HostInitResult(
-                marker=host_init.change_ssh_port(container, port=target),
-                status="ssh_port_changed",
+                marker=host_init.clear_ssh_port(container),
+                status="ssh_port_cleared",
+            )
+        elif chosen is not None and (chosen != existing.ssh_port or port_drifted):
+            live_sshd_ports = sshd_listening_ports(container)
+            already_listening = (
+                chosen in live_sshd_ports if live_sshd_ports else chosen in current_ports
+            )
+            result = host_init.HostInitResult(
+                marker=host_init.change_ssh_port(container, port=chosen),
+                # 端口已经在听时只是补齐了配置，不能报成“已迁”。
+                status="ssh_port_repaired" if already_listening else "ssh_port_changed",
             )
         else:
             result = host_init.HostInitResult(
@@ -372,6 +406,12 @@ def _cmd_init(
                 {
                     "already_initialized": "服务器初始化已完成（无需变更）",
                     "ssh_port_changed": f"SSH 端口已迁到 {marker.ssh_port}",
+                    "ssh_port_repaired": (
+                        f"SSH 端口配置已修复为 {marker.ssh_port}（监听端口未变）"
+                    ),
+                    "ssh_port_cleared": (
+                        "已撤销 easy_x 的 SSH 端口托管，sshd 回到镜像自带端口"
+                    ),
                     "initialized": "服务器初始化已完成",
                 }[result.status],
                 *(
@@ -422,11 +462,43 @@ def _cmd_install(
                     "请按上面的失败步骤手工处理后重跑 sudo easy_x install"
                 )
             io.write("本机残留已清理，继续本次安装\n")
-    # 主机初始化是否可用不依赖交互答案：先校验，避免填完凭据才被拒。
-    marker = host_init.assert_init_ready(container)
-    # 加速模式属于主机基线，且初始化先于部署执行：放在部署字段之前问，
-    # 不让操作者填完域名与密钥才被问到一个主机级选项。
-    tcp_acceleration = None if marker is not None else prompt_tcp_acceleration(io)
+    # 主机初始化是否可用不依赖部署凭据：已初始化先做基线校验；未初始化（含首次安装与
+    # 上轮初始化半途中断残留）先问主机级选项（加速模式与 SSH 端口保护）再统一预检，
+    # 避免填完域名与密钥才被拒，也让中断后重跑 install 可以把服务器初始化完整跑完。
+    existing_marker = store.load_host_init_marker()
+    tcp_acceleration = None
+    ssh_port: int | None = None
+    port_hint: str | None = None
+    if existing_marker is None:
+        tcp_acceleration = prompt_tcp_acceleration(io)
+        ssh_port = _ask_ssh_port(io, container, recorded=None)
+        port_hint = (
+            f"SSH 端口将迁到 {ssh_port}"
+            if ssh_port is not None
+            else "SSH 端口保持镜像自带端口（不迁移、不托管）"
+        )
+        host_init.assert_init_ready(
+            container, tcp_acceleration=tcp_acceleration, ssh_port=ssh_port
+        )
+    else:
+        ssh_port = existing_marker.ssh_port
+        try:
+            host_init.assert_init_ready(container)
+        except ConfigError:
+            # 端口侧漂移（旧 Port 未注释、drop-in 丢失等）能就地修：问一次并落地，
+            # 不让“重跑 install 把初始化跑完”变成必须另跑 init --force。
+            if not host_init.has_ssh_port_drift(container):
+                raise
+            ssh_port = _ask_ssh_port(io, container, recorded=existing_marker.ssh_port)
+            if ssh_port is None:
+                host_init.clear_ssh_port(container)
+                port_hint = "已按你的选择撤销 easy_x 的 SSH 端口托管"
+            else:
+                host_init.change_ssh_port(container, port=ssh_port)
+                port_hint = f"SSH 端口已按你的选择处理为 {ssh_port}"
+            port_hint += "（继续安装后请确认能连上）"
+    if port_hint is not None:
+        io.write(f"{port_hint}；请在云厂商安全组同步放行对应端口。\n")
     answers = collect_install_answers(io, http=container.http)
     # 定时重启策略在凭据全部收齐后问：命令行已给小时就不再问。
     reboot_hour = (
@@ -446,6 +518,7 @@ def _cmd_install(
             globalping_token=answers.globalping_token,
             arch=_resolve_arch(args.arch),
             tcp_acceleration=tcp_acceleration,
+            ssh_port=ssh_port,
             scheduled_reboot_hour=reboot_hour,
             camouflage=args.camouflage,
             camouflage_seed=args.camouflage_seed,
@@ -470,6 +543,7 @@ def _cmd_install(
             {
                 "protocol": state.protocol.value,
                 "domains": domains,
+                "ssh_port": ssh_port,
                 "subscription_urls": dict(info.subscription_urls),
                 "node_uris": list(info.node_uris),
                 "warnings": list(result.warnings),
@@ -482,6 +556,15 @@ def _cmd_install(
             out,
             [
                 f"安装完成：{state.protocol.value}",
+                *(
+                    [
+                        f"SSH 端口已迁到 {ssh_port}（请先在云厂商安全组放行，"
+                        f"并用 ssh -p {ssh_port} <用户>@<IP> 验证）"
+                    ]
+                    # 本次没动端口（沿用已登记端口）时不能报“已迁”。
+                    if port_hint is not None and ssh_port is not None
+                    else []
+                ),
                 *(f"{name}：{value}" for name, value in domains.items()),
                 *(f"警告：{warning}" for warning in result.warnings),
                 *(f"云资源：{entry}" for entry in result.retained_cloud_inventory),

@@ -405,19 +405,26 @@ def prompt_ssh_port(
     *,
     current_ports: Sequence[int],
     listening_ports: Collection[int],
+    keep_port: int | None,
+    keep_text: str,
 ) -> int | None:
-    """Pick the sshd port for a fresh host; ``None`` keeps the ports already in use."""
-    shown = "、".join(str(port) for port in current_ports)
+    """Pick the sshd port; ``None`` means "stop managing it".
+
+    ``keep_port`` is what the second answer yields on this host: the recorded port when
+    one is registered, ``None`` when keeping things as they were means going back to the
+    image's own ``Port`` lines. ``keep_text`` spells that out so the menu never promises a
+    port the tool is about to move away from.
+    """
     io.write(
         "SSH 端口（迁移后需在云厂商安全组同步放行新端口）：\n"
         f"  1. 迁到 {_SSH_PORT_DEFAULT}（默认，减少 22 端口被扫描的噪音）\n"
-        f"  2. 保持现状（sshd 当前监听 {shown}）\n"
+        f"  2. {keep_text}\n"
         "  3. 手工输入\n"
     )
     while True:
         choice = io.read_line("SSH 端口选项（1-3）: ").strip() or "1"
         if choice == "2":
-            return None
+            return keep_port
         if choice not in {"1", "3"}:
             io.write("输入无效：请选择 1、2 或 3\n")
             continue
