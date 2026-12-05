@@ -397,6 +397,8 @@ def test_caddyfile_full_matrix(
         content, state=state, blocked=blocked, subscription_ok=subscription_ok
     )
     assert "auto_https off" in content
+    assert "read_body_idle -1s" in content
+    assert "write_idle -1s" in content
     assert "header -Server" in content
     assert "@easy_x_sub path /subscribe /sub" in content
     assert f"'{_TOKEN_ALICE}'" in content
@@ -548,7 +550,6 @@ def test_subscription_mihomo_external_nodes() -> None:
     assert '  - name: "edge"' in mihomo
     assert '        - "direct-node"' in mihomo
     assert '        - "备用-CDN-固定"' in mihomo
-    assert "name: 备用-CDN-均衡" in mihomo
     assert '        - "reality-ext"' in mihomo
     assert '  - name: "edge-Shopify"' in mihomo
     assert '    server: "shops.myshopify.com"' in mihomo

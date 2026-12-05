@@ -38,7 +38,7 @@ Host *
 
 > [!NOTE]
 > - **模式 2**：使用 AWS CloudFront（`PriceClass_100`），内置 985 GiB 月度下行流量熔断保护，对齐免费额度。
-> - **模式 3**：通过 Cloudflare 橙云转发备选链路，Zone 需设为 `Full (strict)` 并开启 `Network → gRPC`；部署订阅且配置 Globalping Token 后自动启用官方段交集抽样 + 本地 H2 预检 + 三网 IP 精选（优选只服务订阅产物，未部署订阅时不探测、不装定时器）；订阅恒带 6 个固定大厂边缘域名节点，收在手动组 `备用-CDN-固定`（末项另附隐藏负载均衡组 `备用-CDN-均衡`，默认不选中）。
+> - **模式 3**：通过 Cloudflare 橙云转发备选链路，Zone 需设为 `Full (strict)` 并开启 `Network → gRPC`；部署订阅且配置 Globalping Token 后自动启用官方段交集抽样 + 本地 H2 预检 + 三网 IP 精选（优选只服务订阅产物，未部署订阅时不探测、不装定时器）；订阅恒带 6 个固定大厂边缘域名节点，收在手动组 `备用-CDN-固定`。
 
 **<span style="color:red">模式推荐：</span>**
 

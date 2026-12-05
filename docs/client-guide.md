@@ -28,7 +28,7 @@
 
 - **模式 1（纯 Reality）**：下发单个 VLESS Reality 直连节点。
 - **模式 2（Reality + CloudFront）**：下发 Reality 直连与 CloudFront VLESS WebSocket 节点；`cdnEdgeAddress` 替换连接地址，SNI 与 `Host` 保持节点域名。
-- **模式 3（Reality + CloudFlare）**：下发 Reality 直连与橙云 VLESS XHTTP 节点（`mode: stream-up`，ALPN `h2`；mihomo 的 `auto` 在非 Reality 场景会被解释为 `packet-up`，服务端 `scStreamUpServerSecs` 保活因此不生效，改为 `stream-up` 后该保活才真正工作）；配置 Globalping Token 时下发 `备用-CDN-AUTO`（自动测速组，在客户端组列表默认隐藏，内核每 5 分钟自测一轮全部优选节点，仅当有节点比当前快 25ms 以上才切换）与去重后的最多 6 个三网优选节点（不逐个平铺进 `PROXY` 分组），未配置时回退为单节点（SNI 与 `Host` 保持节点域名）；无论是否配置 Token，都另发 6 个固定大厂边缘域名节点（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`），收在手动切换组 `备用-CDN-固定`，晚高峰链路被限速时可在客户端手动锁到指定大厂段；末项另附隐藏负载均衡组 `备用-CDN-均衡`（默认不选中，切过去按连接轮询 6 个大厂边缘域以分散单 IP 限速）。
+- **模式 3（Reality + CloudFlare）**：下发 Reality 直连与橙云 VLESS XHTTP 节点（`mode: stream-up`，ALPN `h2`；mihomo 的 `auto` 在非 Reality 场景会被解释为 `packet-up`，服务端 `scStreamUpServerSecs` 保活因此不生效，改为 `stream-up` 后该保活才真正工作）；配置 Globalping Token 时下发 `备用-CDN-AUTO`（自动测速组，在客户端组列表默认隐藏，内核每 5 分钟自测一轮全部优选节点，仅当有节点比当前快 25ms 以上才切换）与去重后的最多 6 个三网优选节点（不逐个平铺进 `PROXY` 分组），未配置时回退为单节点（SNI 与 `Host` 保持节点域名）；无论是否配置 Token，都另发 6 个固定大厂边缘域名节点（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`），收在手动切换组 `备用-CDN-固定`，晚高峰链路被限速时可在客户端手动锁到指定大厂段。
 - **时钟同步**：Reality 启用 2 分钟时间窗校验，客户端设备需开启系统自动网络校时。
 - **iOS**：`Clash Mi` 直接使用全平台统一的 50 MiB 低内存 Mihomo 模板；`Shadowrocket` 获取节点列表后使用内置分流规则即可。
 - **Android Google FCM 推送**：在系统与客户端中确保 Google Play 服务走代理并允许后台无限制运行，调整后重启设备生效。

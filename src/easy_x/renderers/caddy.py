@@ -35,12 +35,18 @@ _SUB_MATCHERS = (
     "@easy_x_sub_all",
 )
 
+# Caddy 2.11.6+ 默认启用 1 分钟 read_body_idle / write_idle 流空闲超时，
+# 会强杀 XHTTP stream-up 静默超过 60s 的长流，显式置 -1s 关闭（保留 read_header 与 idle）。
 _GLOBAL_OPTIONS = (
     "{",
     "\tadmin unix/%(admin_socket)s",
     "\tauto_https off",
     "\tservers {",
     "\t\tprotocols h1 h2",
+    "\t\ttimeouts {",
+    "\t\t\tread_body_idle -1s",
+    "\t\t\twrite_idle -1s",
+    "\t\t}",
     "\t}",
     "}",
     "",
@@ -98,6 +104,8 @@ _REQUIRED_SNIPPETS: tuple[tuple[str, str], ...] = (
     ("auto_https off", "Caddyfile 缺少 auto_https off"),
     ("admin unix/", "Caddyfile 缺少 admin socket"),
     ("protocols h1 h2", "Caddyfile 缺少 h1/h2 协议声明"),
+    ("read_body_idle -1s", "Caddyfile 缺少 read_body_idle -1s"),
+    ("write_idle -1s", "Caddyfile 缺少 write_idle -1s"),
     ("header -Server", "Caddyfile 缺少 header -Server"),
 )
 
