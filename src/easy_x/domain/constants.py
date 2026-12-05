@@ -151,14 +151,15 @@ CLOUDFLARE_PREFERRED_CIDRS: tuple[tuple[str, str], ...] = (
     ("141.101.64.0/18", "T3"),
     ("198.41.128.0/17", "T3"),
 )
-# 模式 3 固化的 6 个大厂 Cloudflare 边缘接入域：零 Globalping 额度，分散覆盖 104.18 /
-# 23.227.38 / 104.21 / 104.26 / 172.67 等独立 IP 段，放进独立手动组 备用-CDN-固定。
+# 模式 3 固化的 6 个大厂 Cloudflare 边缘接入域（零 Globalping 额度，不参与官方段交集，放进独立手动组
+# 备用-CDN-固定）：涵盖 2 个独立企业/BYOIP 段（23.227.38.x、208.103.161.x，不在公开 ips-v4 内）与
+# 4 组互不重叠的官方边缘段（104.18 / 104.16 / 104.19，以及 time.is 同时解析的 104.26 与 172.67）。
 CLOUDFLARE_FIXED_EDGE_ENDPOINTS: tuple[tuple[str, str], ...] = (
-    ("Visa-SG", "www.visa.com.sg"),
-    ("Visa-HK", "www.visa.com.hk"),
-    ("Visa-JP", "www.visa.co.jp"),
     ("Shopify", "shops.myshopify.com"),
-    ("iCook-HK", "icook.hk"),
+    ("Notion", "www.notion.so"),
+    ("Visa-SG", "www.visa.com.sg"),
+    ("Canva", "www.canva.com"),
+    ("DigitalOcean", "www.digitalocean.com"),
     ("TimeIS", "time.is"),
 )
 
