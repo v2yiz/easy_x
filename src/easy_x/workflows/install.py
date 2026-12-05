@@ -266,10 +266,10 @@ def run_install(
         if spec.ip_optimizer != "none" and direct_node_name is not None:
             preferred = preferred_node_names(cf_node_prefix)
             if direct_node_name in preferred:
-                # 优选模式会渲染 <prefix><序号> 节点：直连节点占用同名会让 Mihomo
-                # 报重名，并把直连 Reality 节点从 PROXY 分组里静默过滤掉。
+                # 优选模式会渲染 <prefix><序号> 与 <prefix>-<大厂域> 节点：直连节点占用同名会让
+                # Mihomo 报重名，并把直连 Reality 节点从 PROXY 分组里静默过滤掉。
                 raise ValidationError(
-                    f"直连节点名不能占用优选节点名 {preferred[0]}–{preferred[-1]}"
+                    f"直连节点名不能占用优选或固定节点名：{direct_node_name}"
                 )
     elif request.cf_node_domain is not None or request.cf_node_prefix is not None:
         raise ValidationError(f"{request.protocol.value} 不使用 CDN 节点域名与 CDN 节点名")

@@ -38,7 +38,17 @@ PRIVATE_IPV4_CIDRS: tuple[str, ...] = (
 )
 
 RESERVED_NODE_NAMES: frozenset[str] = frozenset(
-    {"AUTO", "备用-CDN-AUTO", "CDN-FALLBACK", "PROXY", "GLOBAL", "DIRECT", "REJECT", "PASS"}
+    {
+        "AUTO",
+        "备用-CDN-AUTO",
+        "备用-CDN-固定",
+        "CDN-FALLBACK",
+        "PROXY",
+        "GLOBAL",
+        "DIRECT",
+        "REJECT",
+        "PASS",
+    }
 )
 
 CF_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,512}\Z")
@@ -137,6 +147,16 @@ CLOUDFLARE_PREFERRED_CIDRS: tuple[tuple[str, str], ...] = (
     ("108.162.192.0/18", "T3"),
     ("141.101.64.0/18", "T3"),
     ("198.41.128.0/17", "T3"),
+)
+# 模式 3 固化的 6 个大厂 Cloudflare 边缘接入域：零 Globalping 额度，分散覆盖 104.18 /
+# 23.227.38 / 104.21 / 104.26 / 172.67 等独立 IP 段，放进独立手动组 备用-CDN-固定。
+CLOUDFLARE_FIXED_EDGE_ENDPOINTS: tuple[tuple[str, str], ...] = (
+    ("Visa-SG", "www.visa.com.sg"),
+    ("Visa-HK", "www.visa.com.hk"),
+    ("Visa-JP", "www.visa.co.jp"),
+    ("Shopify", "shops.myshopify.com"),
+    ("iCook-HK", "icook.hk"),
+    ("TimeIS", "time.is"),
 )
 
 GLOBALPING_API_BASE_URL = "https://api.globalping.io/v1"

@@ -6,6 +6,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from easy_x.domain.cdn_ip_pool import fixed_cdn_endpoints
 from easy_x.domain.errors import ConfigError
 from easy_x.domain.models import State, VlessRealityNode, VlessXhttpNode
 from easy_x.domain.topology import get_topology
@@ -40,6 +41,14 @@ _CDN_BACKUP_BLOCK_HEAD = (
     "      lazy: false",
     "      proxies:",
 )
+# 固化的大厂边缘域名手动切换组：晚高峰看视频卡时可手动锁到指定大厂段，
+# 避免被 url-test 按 0 字节 204 延迟切回限速免费段。
+_CDN_FIXED_GROUP = "备用-CDN-固定"
+_CDN_FIXED_BLOCK_HEAD = (
+    f"    - name: {_CDN_FIXED_GROUP}",
+    "      type: select",
+    "      proxies:",
+)
 
 
 @dataclass(frozen=True)
@@ -60,6 +69,7 @@ def render_subscription_bundle(
     spec = get_topology(state.protocol)
     products: list[tuple[bool, str, str, str]] = []
     cdn_node_names: list[str] = []
+    fixed_cdn_names: list[str] = []
     if spec.direct_reality:
         node_name = state.direct_node_name
         if node_name is None:
@@ -67,6 +77,7 @@ def render_subscription_bundle(
         direct = (build_xray_reality_uri(state), build_mihomo_xray_reality_yaml(state))
         products.append((False, node_name, *direct))
     use_cdn_auto = spec.ip_optimizer != "none" and bool(cdn_endpoints)
+    use_cdn_fixed = spec.ip_optimizer != "none" and spec.cdn_provider != "none"
     if spec.cdn_provider != "none":
         prefix = state.cf_node_prefix
         if prefix is None:
@@ -88,6 +99,19 @@ def render_subscription_bundle(
                     build_mihomo_xray_cdn_yaml(state, server_override=server, name_override=name),
                 )
             )
+        if use_cdn_fixed:
+            for name, domain in fixed_cdn_endpoints(prefix):
+                fixed_cdn_names.append(name)
+                products.append(
+                    (
+                        False,
+                        name,
+                        build_xray_cdn_uri(state, server_override=domain, name_override=name),
+                        build_mihomo_xray_cdn_yaml(
+                            state, server_override=domain, name_override=name
+                        ),
+                    )
+                )
     for node in state.subscription_config.nodes:
         if isinstance(node, VlessRealityNode):
             uri, block = (
@@ -105,28 +129,43 @@ def render_subscription_bundle(
         if sum(1 for line in lines if line == marker) != 1:
             raise ConfigError(f"Mihomo 模板占位符必须且只能出现一次：{marker}")
     files: dict[str, bytes] = {}
-    groups = (
-        [
-            *_CDN_BACKUP_BLOCK_HEAD,
-            *(f"        - {json_scalar(name)}" for name in cdn_node_names),
-        ]
-        if use_cdn_auto
-        else []
-    )
+    groups: list[str] = []
+    if use_cdn_auto:
+        groups.extend(
+            [
+                *_CDN_BACKUP_BLOCK_HEAD,
+                *(f"        - {json_scalar(name)}" for name in cdn_node_names),
+            ]
+        )
+    if use_cdn_fixed:
+        groups.extend(
+            [
+                *_CDN_FIXED_BLOCK_HEAD,
+                *(f"        - {json_scalar(name)}" for name in fixed_cdn_names),
+            ]
+        )
     for suffix, include_optional in (("", False), ("-all", True)):
         chosen = [entry for entry in products if include_optional or not entry[0]]
         uris = [uri for _, _, uri, _ in chosen]
         names = [name for _, name, _, _ in chosen]
-        if use_cdn_auto:
-            # 直连 Reality 排第一，备用-CDN-AUTO 紧随其后；单个优选节点仅留在该组内，
-            # 不平铺进 PROXY 组，避免主选择列表被多个边缘节点刷屏。
-            cdn_set = set(cdn_node_names)
-            non_cdn = [name for name in names if name not in cdn_set]
-            names = (
-                [non_cdn[0], _CDN_BACKUP_GROUP, *non_cdn[1:]]
-                if spec.direct_reality and non_cdn
-                else [_CDN_BACKUP_GROUP, *non_cdn]
-            )
+        if use_cdn_auto or use_cdn_fixed:
+            # 单个动态优选节点留在 备用-CDN-AUTO、固定大厂节点留在 备用-CDN-固定，
+            # 都不平铺进 PROXY 组，避免主选择列表被边缘节点刷屏。
+            grouped: set[str] = set()
+            inserted: list[str] = []
+            if use_cdn_auto:
+                grouped.update(cdn_node_names)
+                inserted.append(_CDN_BACKUP_GROUP)
+            if use_cdn_fixed:
+                grouped.update(fixed_cdn_names)
+                inserted.append(_CDN_FIXED_GROUP)
+            non_grouped = [name for name in names if name not in grouped]
+            if spec.direct_reality and non_grouped:
+                # 未启用动态优选时保留直连与默认单 CDN 节点在前，备用-CDN-固定紧随其后。
+                head_end = 1 if use_cdn_auto else min(len(non_grouped), 2)
+                names = [*non_grouped[:head_end], *inserted, *non_grouped[head_end:]]
+            else:
+                names = [*inserted, *non_grouped]
         blocks = [block for _, _, _, block in chosen]
         files[f"base64{suffix}.txt"] = base64.b64encode("\n".join(uris).encode()) + b"\n"
         output: list[str] = []

@@ -310,7 +310,7 @@ class State:
                 cf_node_prefix is not None
                 and get_topology(_as_str(raw, "protocol")).ip_optimizer != "none"
             ):
-                # 优选模式会渲染最多 6 个 <prefix><序号> 节点，加载 state.json 时同步拦截重名。
+                # 优选模式会渲染 <prefix><序号> 与固定大厂域节点，加载 state.json 时同步拦截重名。
                 local_names.extend(preferred_node_names(cf_node_prefix))
             raw_direct_node_name = _as_optional_str(raw, "direct_node_name")
             return cls(

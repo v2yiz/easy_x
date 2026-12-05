@@ -538,12 +538,18 @@ def test_subscription_mihomo_external_nodes() -> None:
     assert '  - name: "direct-node"' in mihomo
     assert '  - name: "edge"' in mihomo
     assert '        - "direct-node"' in mihomo
+    assert '        - "备用-CDN-固定"' in mihomo
     assert '        - "reality-ext"' in mihomo
+    assert '  - name: "edge-Shopify"' in mihomo
+    assert '    server: "shops.myshopify.com"' in mihomo
     assert "      support-x25519mlkem768: true" in mihomo
     assert "    network: xhttp" in mihomo
     assert '  - name: "opt-reality-ext"' not in mihomo
     all_mihomo = bundle.files["mihomo-all.yaml"].decode("utf-8")
     assert '  - name: "opt-reality-ext"' in all_mihomo
+    decoded = base64.b64decode(bundle.files["base64.txt"]).decode("utf-8")
+    assert "@shops.myshopify.com:443?" in decoded
+    assert "#edge-Shopify" in decoded
 
 
 def test_subscription_mihomo_template_is_unified_low_memory() -> None:

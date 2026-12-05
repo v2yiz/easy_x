@@ -15,6 +15,7 @@ from easy_x.domain.cdn_ip_pool import HttpProbeSample, SelectedEdgeIp, TcpProbeS
 from easy_x.domain.constants import (
     CDN_OPTIMIZER_CARRIER_ASNS,
     CDN_OPTIMIZER_PROBES_PER_CARRIER,
+    CLOUDFLARE_FIXED_EDGE_ENDPOINTS,
     CLOUDFLARE_OPTIMIZER_INITIAL_CANDIDATES,
     CLOUDFLARE_OPTIMIZER_REGULAR_CANDIDATES,
 )
@@ -81,6 +82,19 @@ def test_cloudflare_cold_start_and_regular_refresh_budget_sizes(tmp_path: Path) 
     assert "hidden: true" in cdn_auto
     assert "lazy: false" in cdn_auto
     assert "tolerance: 25" in cdn_auto
+    assert "name: 备用-CDN-固定" in mihomo
+    cdn_fixed = mihomo.split("- name: 备用-CDN-固定", 1)[1].split("- name:", 1)[0]
+    assert "type: select" in cdn_fixed
+    for suffix, domain in CLOUDFLARE_FIXED_EDGE_ENDPOINTS:
+        assert f'"edge-{suffix}"' in cdn_fixed
+        assert f'server: "{domain}"' in mihomo
+    # 固定节点只留在自己的手动组里，不平铺进 PROXY；AUTO 排在固定组之前。
+    proxy_group = mihomo.split("- name: PROXY", 1)[1].split("- name:", 1)[0]
+    assert '"备用-CDN-AUTO"' in proxy_group
+    assert '"备用-CDN-固定"' in proxy_group
+    for suffix, _domain in CLOUDFLARE_FIXED_EDGE_ENDPOINTS:
+        assert f'"edge-{suffix}"' not in proxy_group
+    assert mihomo.index('        - "备用-CDN-AUTO"') < mihomo.index('        - "备用-CDN-固定"')
 
     # 二次日常刷新：已有缓存，按 24 候选（含历史精英复检）探测。
     host.globalping.calls.clear()
@@ -112,6 +126,12 @@ def test_cloudflare_without_globalping_token_keeps_classic_single_node(tmp_path:
     assert not (host.paths.systemd_dir / "easy_x-cloudflare-ip-refresh.timer").exists()
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
     assert "name: 备用-CDN-AUTO" not in mihomo
+    # 没填 Globalping Token 时不启用动态优选，但 6 个固化大厂域仍然立即可用。
+    assert "name: 备用-CDN-固定" in mihomo
+    assert '        - "备用-CDN-固定"' in mihomo
+    for suffix, domain in CLOUDFLARE_FIXED_EDGE_ENDPOINTS:
+        assert f'"edge-{suffix}"' in mihomo
+        assert f'server: "{domain}"' in mihomo
 
 
 def test_cloudflare_without_subscription_skips_refresh_and_timer(tmp_path: Path) -> None:
@@ -177,6 +197,16 @@ def test_state_from_json_dict_rejects_mode3_external_node_colliding_with_preferr
     with pytest.raises(StateError, match="edge1"):
         State.from_json_dict(raw)
 
+    raw_fixed = _mode2_state().to_json_dict(include_secrets=True)
+    raw_fixed["subscription_config"] = json.loads(_subscription_document("edge-Shopify"))
+    with pytest.raises(StateError, match="edge-Shopify"):
+        State.from_json_dict(raw_fixed)
+
+    raw_group = _mode2_state().to_json_dict(include_secrets=True)
+    raw_group["subscription_config"] = json.loads(_subscription_document("备用-CDN-固定"))
+    with pytest.raises(StateError, match="备用-CDN-固定"):
+        State.from_json_dict(raw_group)
+
 
 def test_state_from_json_dict_rejects_direct_node_name_colliding_with_preferred_slot() -> None:
     raw = _mode2_state().to_json_dict(include_secrets=True)
@@ -192,7 +222,7 @@ def test_install_rejects_mode3_direct_node_name_colliding_with_preferred_slot(
 ) -> None:
     host = _Host(tmp_path)
 
-    with pytest.raises(ValidationError, match="优选节点名"):
+    with pytest.raises(ValidationError, match="固定节点名"):
         install.run_install(
             host.container,
             _request(ProtocolId.REALITY_CLOUDFLARE, direct_node_name="edge6"),

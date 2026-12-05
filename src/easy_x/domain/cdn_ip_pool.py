@@ -20,6 +20,7 @@ from easy_x.domain.constants import (
     CDN_OPTIMIZER_PER_CARRIER_LIMIT,
     CDN_OPTIMIZER_PROBE_COUNTRY,
     CLOUDFLARE_EXCLUDED_EGRESS_CIDRS,
+    CLOUDFLARE_FIXED_EDGE_ENDPOINTS,
     CLOUDFLARE_OPTIMIZER_INITIAL_CANDIDATES,
     CLOUDFLARE_PREFERRED_CIDRS,
 )
@@ -34,16 +35,26 @@ _CT_ASN, _CU_ASN, _CM_ASN = CDN_OPTIMIZER_CARRIER_ASNS
 _CARRIER_TAGS: Mapping[int, CarrierTag] = {_CT_ASN: "CT", _CU_ASN: "CU", _CM_ASN: "CM"}
 
 
+def fixed_cdn_endpoints(prefix: str) -> tuple[tuple[str, str], ...]:
+    """The fixed ``(node_name, domain)`` Cloudflare edge endpoints baked into mode 3."""
+    return tuple(
+        (f"{prefix}-{suffix}", domain) for suffix, domain in CLOUDFLARE_FIXED_EDGE_ENDPOINTS
+    )
+
+
 def preferred_node_names(
     prefix: str, *, per_carrier_limit: int = CDN_OPTIMIZER_PER_CARRIER_LIMIT
 ) -> tuple[str, ...]:
-    """Every ``<prefix><序号>`` node name the optimised subscription can render at most.
+    """Every dynamic or fixed CDN node name mode 3 can render at most.
 
-    The rendered names come from the preferred-IP cache, so the subscription editor has to
-    know them even before a cache exists: a same-named external node would collide.
+    The dynamic names come from the preferred-IP cache and the fixed names come from
+    :data:`CLOUDFLARE_FIXED_EDGE_ENDPOINTS`, so the subscription editor has to know them
+    all up front: a same-named external node would collide.
     """
     total = len(CDN_OPTIMIZER_CARRIER_ASNS) * per_carrier_limit
-    return tuple(f"{prefix}{index}" for index in range(1, total + 1))
+    dynamic = tuple(f"{prefix}{index}" for index in range(1, total + 1))
+    fixed = tuple(name for name, _domain in fixed_cdn_endpoints(prefix))
+    return (*dynamic, *fixed)
 
 
 @dataclass(frozen=True)

@@ -11,6 +11,7 @@ import pytest
 from easy_x.adapters.host_init import restore_managed_ports
 from easy_x.cli.app import main
 from easy_x.cli.prompts import StdioPromptIO, prompt_grub_pc
+from easy_x.domain.constants import CLOUDFLARE_FIXED_EDGE_ENDPOINTS
 from easy_x.domain.errors import UserInputError
 from easy_x.domain.models import (
     SecretStr,
@@ -106,7 +107,8 @@ def test_install_cloudflare_hides_secrets(tmp_path: Path) -> None:
     assert payload["subscription_urls"] == {
         "owner": f"https://node.example.com/subscribe?token={_OWNER_TOKEN}"
     }
-    assert len(payload["node_uris"]) == 2
+    # 1 直连 + 1 默认 CDN 节点 + 6 个固化大厂边缘节点。
+    assert len(payload["node_uris"]) == 2 + len(CLOUDFLARE_FIXED_EDGE_ENDPOINTS)
     assert out.count(_OWNER_TOKEN) == 1
     assert "sudo easy_x show" in payload["next"]
     assert host.paths.state_file.exists()

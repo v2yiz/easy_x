@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
 from easy_x.adapters.core_installer import resolve_local_arch
-from easy_x.domain.cdn_ip_pool import preferred_node_names
+from easy_x.domain.cdn_ip_pool import fixed_cdn_endpoints, preferred_node_names
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
     CERTBOT_LINEAGE_DIRECT,
@@ -396,7 +396,8 @@ def edit_subscription(
         )
         spec = get_topology(state.protocol)
         if spec.ip_optimizer != "none" and state.cf_node_prefix is not None:
-            # 优选模式另外渲染最多 6 个 <prefix><序号> 节点：同名外部节点会让 Mihomo 报重名。
+            # 优选模式另外渲染 <prefix><序号> 与固定 <prefix>-<大厂域> 节点：同名外部节点会让
+            # Mihomo 报重名。
             local_names = (*local_names, *preferred_node_names(state.cf_node_prefix))
         config = validate_subscription_config(raw, local_node_names=local_names)
         updated = replace(
@@ -524,6 +525,11 @@ def get_show_info(container: ServiceContainer) -> ShowSummary:
             )
         else:
             uris.append(build_xray_cdn_uri(state))
+        if state.deploy_subscription and state.cf_node_prefix is not None:
+            uris.extend(
+                build_xray_cdn_uri(state, server_override=domain, name_override=name)
+                for name, domain in fixed_cdn_endpoints(state.cf_node_prefix)
+            )
     elif spec.cdn_provider != "none":
         uris.append(build_xray_cdn_uri(state))
     return ShowSummary(protocol=state.protocol, subscription_urls=urls, node_uris=tuple(uris))
