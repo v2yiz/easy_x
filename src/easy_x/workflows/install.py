@@ -813,8 +813,8 @@ def run_install(
                         container.systemd.render_timer_unit(
                             description="easy_x Cloudflare preferred IP refresh timer",
                             unit=ip_service,
-                            on_unit_active_sec="2h",
-                            on_active_sec="2h",
+                            on_unit_active_sec="3h",
+                            on_active_sec="3h",
                             randomized_delay_sec="20m",
                         ),
                     ),

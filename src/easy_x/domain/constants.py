@@ -101,7 +101,7 @@ CDN_OPTIMIZER_HTTP_PROBE_PATH = "/__easy_x_404_check__"
 CLOUDFLARE_IPS_API_URL = "https://api.cloudflare.com/client/v4/ips"
 CLOUDFLARE_IPS_V4_TEXT_URL = "https://www.cloudflare.com/ips-v4"
 # 每候选 IP 合并跑 TCP Ping（6 额度）+ HTTPS GET（6 额度）= 12 额度：
-# 冷启动 30 候选 = 360 额度，常规 2h 刷新 24 候选 = 288 额度，均稳在 500/小时免费上限内。
+# 冷启动 30 候选 = 360 额度；常规每轮 24 候选 = 288 额度，3 小时一轮，均稳在 500/小时免费上限内。
 CLOUDFLARE_OPTIMIZER_INITIAL_CANDIDATES = 30
 CLOUDFLARE_OPTIMIZER_REGULAR_CANDIDATES = 24
 CLOUDFLARE_OPTIMIZER_INITIAL_PRECHECK = 45

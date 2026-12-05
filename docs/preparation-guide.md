@@ -168,4 +168,4 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
 1. 使用 GitHub 账号登录 [Globalping Dashboard](https://dash.globalping.io/)。
 2. 进入左侧 **Tokens → Generate a new token**，创建后立即保存（认证免费额度 500 tests/小时）。
 
-该 Token 在安装时以 `0600` 权限保存至 `/etc/easy_x/globalping.token`，供后台每 2 小时自动刷新三网优选 IP。
+该 Token 在安装时以 `0600` 权限保存至 `/etc/easy_x/globalping.token`，供后台每 3 小时自动刷新三网优选 IP。

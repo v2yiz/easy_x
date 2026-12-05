@@ -72,7 +72,8 @@ def test_cloudflare_cold_start_and_regular_refresh_budget_sizes(tmp_path: Path) 
     assert host.paths.cloudflare_cdn_ips_file.exists()
     timer = host.paths.systemd_dir / "easy_x-cloudflare-ip-refresh.timer"
     assert timer.exists()
-    assert "OnActiveSec=2h" in timer.read_text(encoding="utf-8")
+    assert "OnActiveSec=3h" in timer.read_text(encoding="utf-8")
+    assert "OnUnitActiveSec=3h" in timer.read_text(encoding="utf-8")
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
     assert "name: 备用-CDN-AUTO" in mihomo
     # 组隐身后不再靠面板“全部测速”连带刷新：必须由内核每轮自测全部成员。
@@ -125,7 +126,7 @@ def test_cloudflare_without_subscription_skips_refresh_and_timer(tmp_path: Path)
         globalping_token=SecretStr(_GLOBALPING_TOKEN),
     )
 
-    # 优选只服务订阅产物：不部署订阅时既不装 2h 定时器，也不跑这次冷启动探测。
+    # 优选只服务订阅产物：不部署订阅时既不装 3h 定时器，也不跑这次冷启动探测。
     assert host.globalping.calls == []
     assert host.cloudflare.h2_checked_sni == []
     assert not host.paths.cloudflare_cdn_ips_file.exists()
