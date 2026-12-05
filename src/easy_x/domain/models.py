@@ -288,7 +288,12 @@ class State:
         return payload
 
     @classmethod
-    def from_json_dict(cls, raw: Mapping[str, object]) -> "State":
+    def from_json_dict(
+        cls,
+        raw: Mapping[str, object],
+        *,
+        allow_legacy_node_name_conflicts: bool = False,
+    ) -> "State":
         # Local import keeps this module free of a models <-> validators import cycle.
         from easy_x.domain import validators as v
 
@@ -300,18 +305,22 @@ class State:
             )
             if not isinstance(config_raw := _require(raw, "subscription_config"), Mapping):
                 raise TypeError("state key must be an object: subscription_config")
-            local_names = [
-                name
-                for key in ("cf_node_prefix", "direct_node_name")
-                if (name := _as_optional_str(raw, key)) is not None
-            ]
+            local_names: list[str] = []
             cf_node_prefix = _as_optional_str(raw, "cf_node_prefix")
-            if (
-                cf_node_prefix is not None
-                and get_topology(_as_str(raw, "protocol")).ip_optimizer != "none"
-            ):
-                # 优选模式会渲染 <prefix><序号> 与固定大厂域节点，加载 state.json 时同步拦截重名。
-                local_names.extend(preferred_node_names(cf_node_prefix))
+            # 仅用于 edit-sub 读取升级前留下的旧 state.json：同时放行与本机节点名、
+            # 保留组名（如 备用-CDN-固定）的历史冲突，新配置写入前仍走完整严格校验。
+            if not allow_legacy_node_name_conflicts:
+                local_names = [
+                    name
+                    for key in ("cf_node_prefix", "direct_node_name")
+                    if (name := _as_optional_str(raw, key)) is not None
+                ]
+                if (
+                    cf_node_prefix is not None
+                    and get_topology(_as_str(raw, "protocol")).ip_optimizer != "none"
+                ):
+                    # 优选模式还会渲染 <prefix><序号> 与固定大厂域节点：加载时同步拦截重名。
+                    local_names.extend(preferred_node_names(cf_node_prefix))
             raw_direct_node_name = _as_optional_str(raw, "direct_node_name")
             return cls(
                 schema_version=_as_schema_version(raw, STATE_SCHEMA_VERSION),
@@ -325,7 +334,9 @@ class State:
                     _as_str(raw, "owner_token"), field_name="owner_token"
                 ),
                 subscription_config=v.validate_subscription_config(
-                    config_raw, local_node_names=local_names
+                    config_raw,
+                    local_node_names=local_names,
+                    allow_reserved_node_names=allow_legacy_node_name_conflicts,
                 ),
                 mihomo_template_snapshot=_as_str(raw, "mihomo_template_snapshot"),
                 scheduled_reboot_enabled=v.parse_bool(

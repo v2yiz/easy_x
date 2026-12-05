@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from easy_x.domain.cdn_ip_pool import fixed_cdn_endpoints
+from easy_x.domain.constants import CDN_BACKUP_AUTO_GROUP, CDN_BACKUP_FIXED_GROUP
 from easy_x.domain.errors import ConfigError
 from easy_x.domain.models import State, VlessRealityNode, VlessXhttpNode
 from easy_x.domain.topology import get_topology
@@ -29,7 +30,7 @@ _GROUP_MARKER = "# EASY_X_PROXY_GROUP"
 # 优选模式的自动测速组：成员恒为实际渲染出的优选节点，永不为空。
 # hidden + lazy: false 是一对：组在面板主列表里不占位，又不能靠“面板全部测速”
 # 顺带刷新，所以必须让内核每 interval 无条件测一轮成员，否则隐藏后数字永不更新。
-_CDN_BACKUP_GROUP = "备用-CDN-AUTO"
+_CDN_BACKUP_GROUP = CDN_BACKUP_AUTO_GROUP
 _CDN_BACKUP_BLOCK_HEAD = (
     f"    - name: {_CDN_BACKUP_GROUP}",
     "      type: url-test",
@@ -43,7 +44,7 @@ _CDN_BACKUP_BLOCK_HEAD = (
 )
 # 固化的大厂边缘域名手动切换组：晚高峰看视频卡时可手动锁到指定大厂段，
 # 避免被 url-test 按 0 字节 204 延迟切回限速免费段。
-_CDN_FIXED_GROUP = "备用-CDN-固定"
+_CDN_FIXED_GROUP = CDN_BACKUP_FIXED_GROUP
 _CDN_FIXED_BLOCK_HEAD = (
     f"    - name: {_CDN_FIXED_GROUP}",
     "      type: select",

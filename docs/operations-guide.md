@@ -145,6 +145,7 @@ sudo easy_x edit-sub --config-file sub.json     # 从 JSON 文件发布
 
 - **配置结构**：顶层支持 `allowedTokens`（用户名到 Token 映射）、`nodes`（外部 VLESS 节点列表，模板见 `src/easy_x/templates/aggregation.example.json`）及模式 2 可选的 `cdnEdgeAddress`（模式 3 启用 Globalping 优选后由优选缓存接管，旧实例如需启用优选，卸载后重装并配置 Globalping Token 即可）。
 - **可选节点**：节点配置 `"optional": true` 时仅出现在 `&node=all` 订阅中；缺省字段默认 `port=443`、`udp=true`、`fp=chrome`。
+- **旧配置重名自愈**：升级后新增的内置节点/分组名（如 `备用-CDN-固定`、`edge-Visa-SG`）与旧 `nodes` 里的外部节点重名时，`apply`、`show`、`refresh-ips` 等命令仍会因重名直接拒绝加载 `state.json`；此时用 `edit-sub` 把该外部节点改名或删掉再发布即可，无需手改 `state.json`（新配置仍走完整严格校验）。
 - **模式 3 优选节点**：由 `sudo easy_x refresh-ips` 探测大陆三网（电信/联通/移动），剔除丢包 >20% 或 HTTPS 不可用的候选后，按稳定性（每运营商 2 探针 × 16 包的分段丢包曲线 + 抖动惩罚）`0.50` + 延迟 `0.35` + HTTPS TTFB（取最快探针）`0.15` 综合分（`0–100`，越高越好；另预留 `bandwidth_mbps` 槽位，当前 Globalping 无实测带宽来源）各取前 2，按 IP 去重后生成最多 6 个节点并汇总至 `备用-CDN-AUTO` 组；另内置 6 个固定大厂 Cloudflare 边缘接入域（`www.visa.com.sg`、`www.visa.com.hk`、`www.visa.co.jp`、`shops.myshopify.com`、`icook.hk`、`time.is`，零 Globalping 额度）放进独立手动组 `备用-CDN-固定` 供晚高峰按需切换（第三方域若迁出橙云则对应节点失效，属预期，在客户端换到其他节点即可）；优选只服务订阅产物，未部署订阅时既不跑安装期探测也不装 3 小时定时器。
 - **路径与鉴权**：`/subscribe` 与 `/sub` 校验 Token（非法返回 `403`），其余路径返回 `404`。
 

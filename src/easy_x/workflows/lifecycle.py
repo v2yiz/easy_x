@@ -388,7 +388,9 @@ def edit_subscription(
     """Validate a new subscription document and publish it under the write lock."""
     with container.lock.acquire(container.paths.runtime_write_lock):
         store = StateStore(container.fs, container.paths)
-        state = store.load_state()
+        # 升级后新增内置节点/组名时允许 edit-sub 读出旧 state.json 以便改名自愈，
+        # 新写入的订阅配置仍在下方执行完整严格校验。
+        state = store.load_state(allow_legacy_node_name_conflicts=True)
         if not state.deploy_subscription:
             raise ConfigError("本机未部署订阅：需重新安装并选择部署订阅后才能编辑订阅")
         local_names = tuple(

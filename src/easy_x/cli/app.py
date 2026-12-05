@@ -724,7 +724,9 @@ def _cmd_edit_sub(
     if args.config_file is None:
         if not io.is_tty():
             raise UserInputError("edit-sub 需要 --config-file，或在交互终端中直接运行")
-        state = StateStore(container.fs, container.paths).load_state()
+        state = StateStore(container.fs, container.paths).load_state(
+            allow_legacy_node_name_conflicts=True
+        )
         if not state.deploy_subscription:
             # 未部署订阅时没有可编辑的订阅面：先拒绝，不要先问一遍再报错。
             raise ConfigError("本机未部署订阅：需重新安装并选择部署订阅后才能编辑订阅")

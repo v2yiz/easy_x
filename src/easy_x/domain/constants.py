@@ -37,11 +37,14 @@ PRIVATE_IPV4_CIDRS: tuple[str, ...] = (
     "192.88.99.0/24",
 )
 
+CDN_BACKUP_AUTO_GROUP = "备用-CDN-AUTO"
+CDN_BACKUP_FIXED_GROUP = "备用-CDN-固定"
+
 RESERVED_NODE_NAMES: frozenset[str] = frozenset(
     {
         "AUTO",
-        "备用-CDN-AUTO",
-        "备用-CDN-固定",
+        CDN_BACKUP_AUTO_GROUP,
+        CDN_BACKUP_FIXED_GROUP,
         "CDN-FALLBACK",
         "PROXY",
         "GLOBAL",

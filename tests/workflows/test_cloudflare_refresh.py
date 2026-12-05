@@ -208,6 +208,57 @@ def test_state_from_json_dict_rejects_mode3_external_node_colliding_with_preferr
         State.from_json_dict(raw_group)
 
 
+def test_edit_sub_can_repair_state_with_legacy_colliding_external_node(tmp_path: Path) -> None:
+    host = _CliHost(tmp_path / "root")
+    _seed_camouflage(host)
+    raw = _mode2_state().to_json_dict(include_secrets=True)
+    raw["subscription_config"] = json.loads(_subscription_document("edge-Shopify"))
+    host.paths.state_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.state_file.write_text(json.dumps(raw, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    # 常规 load_state 仍严格拦截，避免静默渲染出重名节点。
+    with pytest.raises(StateError, match="edge-Shopify"):
+        host.state_store.load_state()
+
+    # 但 edit-sub 必须能打开并替换掉重名外部节点，无需用户手改 state.json。
+    fixed_file = tmp_path / "fixed.json"
+    fixed_file.write_text(_subscription_document("custom-shopify"), encoding="utf-8")
+    out, err = StringIO(), StringIO()
+    code = main(
+        ["edit-sub", "--config-file", str(fixed_file), "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=_FakeIO(tty=False),
+        stdout=out,
+        stderr=err,
+    )
+    assert code == 0, err.getvalue() or out.getvalue()
+    repaired = host.state_store.load_state()
+    assert [node.name for node in repaired.subscription_config.nodes] == ["custom-shopify"]
+
+    # 交互式 edit-sub 同样必须能读出与保留组名（备用-CDN-固定）冲突的旧 state.json 并自愈。
+    raw_reserved = _mode2_state().to_json_dict(include_secrets=True)
+    raw_reserved["subscription_config"] = json.loads(_subscription_document("备用-CDN-固定"))
+    host.paths.state_file.write_text(
+        json.dumps(raw_reserved, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    tty_io = _FakeIO(tty=True, lines=["", _subscription_document("renamed-fixed")])
+    tty_out, tty_err = StringIO(), StringIO()
+    tty_code = main(
+        ["edit-sub", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=tty_io,
+        stdout=tty_out,
+        stderr=tty_err,
+    )
+    assert tty_code == 0, tty_err.getvalue() or tty_out.getvalue()
+    assert [node.name for node in host.state_store.load_state().subscription_config.nodes] == [
+        "renamed-fixed"
+    ]
+    tty_io.assert_all_lines_consumed()
+
+
 def test_state_from_json_dict_rejects_direct_node_name_colliding_with_preferred_slot() -> None:
     raw = _mode2_state().to_json_dict(include_secrets=True)
     # 直连节点名占用 <prefix><序号>：缓存生成后会渲染出两个同名节点。
