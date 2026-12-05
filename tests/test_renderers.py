@@ -550,6 +550,7 @@ def test_subscription_mihomo_external_nodes() -> None:
     assert '  - name: "edge"' in mihomo
     assert '        - "direct-node"' in mihomo
     assert '        - "备用-CDN-固定"' in mihomo
+    assert "name: 备用-CDN-均衡" in mihomo
     assert '        - "reality-ext"' in mihomo
     assert '  - name: "edge-Shopify"' in mihomo
     assert '    server: "shops.myshopify.com"' in mihomo

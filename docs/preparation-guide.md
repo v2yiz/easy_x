@@ -161,7 +161,7 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
 
 ## 4. Globalping 凭据准备（模式 3 可选）
 
-模式 3 如需启用 Cloudflare 三网 IP 精选，安装时提供下方的 Globalping API Token；不提供则动态优选回退为单个 CDN 节点（仍下发 6 个固定大厂边缘域名节点，收在手动组 `备用-CDN-固定`），其余功能不受影响。
+模式 3 如需启用 Cloudflare 三网 IP 精选，安装时提供下方的 Globalping API Token；不提供则动态优选回退为单个 CDN 节点（仍下发 6 个固定大厂边缘域名节点，收在手动组 `备用-CDN-固定`，末项附隐藏负载均衡组 `备用-CDN-均衡`，默认不选中），其余功能不受影响。
 
 ### 4.1 Globalping API Token
 

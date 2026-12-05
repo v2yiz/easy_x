@@ -7,7 +7,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from easy_x.domain.cdn_ip_pool import fixed_cdn_endpoints
-from easy_x.domain.constants import CDN_BACKUP_AUTO_GROUP, CDN_BACKUP_FIXED_GROUP
+from easy_x.domain.constants import (
+    CDN_BACKUP_AUTO_BALANCE_GROUP,
+    CDN_BACKUP_AUTO_GROUP,
+    CDN_BACKUP_BALANCE_GROUP,
+    CDN_BACKUP_FIXED_GROUP,
+)
 from easy_x.domain.errors import ConfigError
 from easy_x.domain.models import State, VlessRealityNode, VlessXhttpNode
 from easy_x.domain.topology import get_topology
@@ -27,14 +32,12 @@ _NODE_MARKER = "# EASY_X_PROXY_NODE"
 _NAME_MARKER = "# EASY_X_PROXY_NAME"
 _GROUP_MARKER = "# EASY_X_PROXY_GROUP"
 
-# 优选模式的自动测速组：成员恒为实际渲染出的优选节点，永不为空。
-# hidden + lazy: false 是一对：组在面板主列表里不占位，又不能靠“面板全部测速”
-# 顺带刷新，所以必须让内核每 interval 无条件测一轮成员，否则隐藏后数字永不更新。
+# 优选模式的自动测速组：成员恒为实际渲染出的优选节点，永不为空；
+# 面板可见便于直接查看各优选 IP 延迟，同时保留 lazy: false 让内核定时刷新。
 _CDN_BACKUP_GROUP = CDN_BACKUP_AUTO_GROUP
 _CDN_BACKUP_BLOCK_HEAD = (
     f"    - name: {_CDN_BACKUP_GROUP}",
     "      type: url-test",
-    "      hidden: true",
     "      url: 'https://www.gstatic.com/generate_204'",
     "      interval: 300",
     # 比当前节点快 25ms 以上才换，兼顾“贴近最优”与避免抖动频繁切。
@@ -42,12 +45,37 @@ _CDN_BACKUP_BLOCK_HEAD = (
     "      lazy: false",
     "      proxies:",
 )
+# 优选 IP 池的隐藏负载均衡组：同梯队低延迟优选 IP 按 round-robin 打散，在 PROXY 中紧跟自动测速组。
+_CDN_AUTO_BALANCE_GROUP = CDN_BACKUP_AUTO_BALANCE_GROUP
+_CDN_AUTO_BALANCE_BLOCK_HEAD = (
+    f"    - name: {_CDN_AUTO_BALANCE_GROUP}",
+    "      type: load-balance",
+    "      strategy: round-robin",
+    "      hidden: true",
+    "      url: 'https://www.gstatic.com/generate_204'",
+    "      interval: 300",
+    "      lazy: false",
+    "      proxies:",
+)
 # 固化的大厂边缘域名手动切换组：晚高峰看视频卡时可手动锁到指定大厂段，
-# 避免被 url-test 按 0 字节 204 延迟切回限速免费段。
+# 避免被 url-test 按 0 字节 204 延迟切回限速免费段；
+# 也可切到末项 备用-CDN-均衡 按连接轮询分散单 IP 限速。
 _CDN_FIXED_GROUP = CDN_BACKUP_FIXED_GROUP
 _CDN_FIXED_BLOCK_HEAD = (
     f"    - name: {_CDN_FIXED_GROUP}",
     "      type: select",
+    "      proxies:",
+)
+# 隐藏的负载均衡组：将 6 个大厂边缘域按 round-robin 打散，供 备用-CDN-固定 末项调用。
+_CDN_BALANCE_GROUP = CDN_BACKUP_BALANCE_GROUP
+_CDN_BALANCE_BLOCK_HEAD = (
+    f"    - name: {_CDN_BALANCE_GROUP}",
+    "      type: load-balance",
+    "      strategy: round-robin",
+    "      hidden: true",
+    "      url: 'https://www.gstatic.com/generate_204'",
+    "      interval: 300",
+    "      lazy: false",
     "      proxies:",
 )
 
@@ -136,12 +164,17 @@ def render_subscription_bundle(
             [
                 *_CDN_BACKUP_BLOCK_HEAD,
                 *(f"        - {json_scalar(name)}" for name in cdn_node_names),
+                *_CDN_AUTO_BALANCE_BLOCK_HEAD,
+                *(f"        - {json_scalar(name)}" for name in cdn_node_names),
             ]
         )
     if use_cdn_fixed:
         groups.extend(
             [
                 *_CDN_FIXED_BLOCK_HEAD,
+                *(f"        - {json_scalar(name)}" for name in fixed_cdn_names),
+                f"        - {json_scalar(_CDN_BALANCE_GROUP)}",
+                *_CDN_BALANCE_BLOCK_HEAD,
                 *(f"        - {json_scalar(name)}" for name in fixed_cdn_names),
             ]
         )
@@ -150,13 +183,14 @@ def render_subscription_bundle(
         uris = [uri for _, _, uri, _ in chosen]
         names = [name for _, name, _, _ in chosen]
         if use_cdn_auto or use_cdn_fixed:
-            # 单个动态优选节点留在 备用-CDN-AUTO、固定大厂节点留在 备用-CDN-固定，
-            # 都不平铺进 PROXY 组，避免主选择列表被边缘节点刷屏。
+            # 单个动态优选节点留在 备用-CDN-AUTO / 备用-CDN-AUTO-均衡，
+            # 固定大厂节点留在 备用-CDN-固定，都不平铺进 PROXY 组，避免主选择列表被边缘节点刷屏。
             grouped: set[str] = set()
             inserted: list[str] = []
             if use_cdn_auto:
                 grouped.update(cdn_node_names)
                 inserted.append(_CDN_BACKUP_GROUP)
+                inserted.append(_CDN_AUTO_BALANCE_GROUP)
             if use_cdn_fixed:
                 grouped.update(fixed_cdn_names)
                 inserted.append(_CDN_FIXED_GROUP)

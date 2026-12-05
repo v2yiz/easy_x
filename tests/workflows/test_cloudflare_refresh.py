@@ -76,27 +76,50 @@ def test_cloudflare_cold_start_and_regular_refresh_budget_sizes(tmp_path: Path) 
     assert "OnActiveSec=3h" in timer.read_text(encoding="utf-8")
     assert "OnUnitActiveSec=3h" in timer.read_text(encoding="utf-8")
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
-    assert "name: 备用-CDN-AUTO" in mihomo
-    # 组隐身后不再靠面板“全部测速”连带刷新：必须由内核每轮自测全部成员。
-    cdn_auto = mihomo.split("- name: 备用-CDN-AUTO", 1)[1].split("- name:", 1)[0]
-    assert "hidden: true" in cdn_auto
+    proxy_groups = mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
+    assert "name: 备用-CDN-AUTO" in proxy_groups
+    cdn_auto = proxy_groups.split("- name: 备用-CDN-AUTO", 1)[1].split("\n    - name:", 1)[0]
+    assert "hidden: true" not in cdn_auto
     assert "lazy: false" in cdn_auto
     assert "tolerance: 25" in cdn_auto
-    proxy_groups = mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
+    assert "name: 备用-CDN-AUTO-均衡" in proxy_groups
+    cdn_auto_balance = proxy_groups.split("- name: 备用-CDN-AUTO-均衡", 1)[1].split(
+        "\n    - name:", 1
+    )[0]
+    assert "type: load-balance" in cdn_auto_balance
+    assert "strategy: round-robin" in cdn_auto_balance
+    assert "hidden: true" in cdn_auto_balance
+    assert "lazy: false" in cdn_auto_balance
+    assert '"edge1"' in cdn_auto_balance
     assert "name: 备用-CDN-固定" in proxy_groups
     cdn_fixed = proxy_groups.split("- name: 备用-CDN-固定", 1)[1].split("\n    - name:", 1)[0]
     assert "type: select" in cdn_fixed
-    assert "备用-CDN-均衡" not in proxy_groups
+    assert '        - "备用-CDN-均衡"' in cdn_fixed
+    assert cdn_fixed.rstrip().endswith('"备用-CDN-均衡"')
+    assert mihomo.index('        - "edge-Shopify"') < mihomo.index('        - "备用-CDN-均衡"')
+    assert "name: 备用-CDN-均衡" in proxy_groups
+    cdn_balance = proxy_groups.split("- name: 备用-CDN-均衡", 1)[1].split("\n    - name:", 1)[0]
+    assert "type: load-balance" in cdn_balance
+    assert "strategy: round-robin" in cdn_balance
+    assert "hidden: true" in cdn_balance
+    assert "lazy: false" in cdn_balance
     for suffix, domain in CLOUDFLARE_FIXED_EDGE_ENDPOINTS:
         assert f'"edge-{suffix}"' in cdn_fixed
+        assert f'"edge-{suffix}"' in cdn_balance
         assert f'server: "{domain}"' in mihomo
-    # 固定节点只留在自己的手动组里，不平铺进 PROXY；AUTO 排在固定组之前。
+    # 固定节点与固定均衡组只留在自己的分组里，不平铺进 PROXY；AUTO 与 AUTO-均衡排在固定组之前。
     proxy_group = proxy_groups.split("- name: PROXY", 1)[1].split("\n    - name:", 1)[0]
     assert '"备用-CDN-AUTO"' in proxy_group
+    assert '"备用-CDN-AUTO-均衡"' in proxy_group
     assert '"备用-CDN-固定"' in proxy_group
+    assert '"备用-CDN-均衡"' not in proxy_group
     for suffix, _domain in CLOUDFLARE_FIXED_EDGE_ENDPOINTS:
         assert f'"edge-{suffix}"' not in proxy_group
-    assert mihomo.index('        - "备用-CDN-AUTO"') < mihomo.index('        - "备用-CDN-固定"')
+    assert (
+        mihomo.index('        - "备用-CDN-AUTO"')
+        < mihomo.index('        - "备用-CDN-AUTO-均衡"')
+        < mihomo.index('        - "备用-CDN-固定"')
+    )
 
     # 二次日常刷新：已有缓存，按 24 候选（含历史精英复检）探测。
     host.globalping.calls.clear()
@@ -208,6 +231,18 @@ def test_state_from_json_dict_rejects_mode3_external_node_colliding_with_preferr
     raw_group["subscription_config"] = json.loads(_subscription_document("备用-CDN-固定"))
     with pytest.raises(StateError, match="备用-CDN-固定"):
         State.from_json_dict(raw_group)
+
+    raw_balance = _mode2_state().to_json_dict(include_secrets=True)
+    raw_balance["subscription_config"] = json.loads(_subscription_document("备用-CDN-均衡"))
+    with pytest.raises(StateError, match="备用-CDN-均衡"):
+        State.from_json_dict(raw_balance)
+
+    raw_auto_balance = _mode2_state().to_json_dict(include_secrets=True)
+    raw_auto_balance["subscription_config"] = json.loads(
+        _subscription_document("备用-CDN-AUTO-均衡")
+    )
+    with pytest.raises(StateError, match="备用-CDN-AUTO-均衡"):
+        State.from_json_dict(raw_auto_balance)
 
 
 def test_edit_sub_can_repair_state_with_legacy_colliding_external_node(tmp_path: Path) -> None:
