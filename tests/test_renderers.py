@@ -310,21 +310,30 @@ def test_xray_cdn_uris_follow_transport() -> None:
     )
     assert "@sub.example.com:443" in build_xray_cdn_uri(cloudfront_default)
 
+    assert "extra=" not in ws_uri
+
     cloudflare = _state("reality-cloudflare")
     xhttp_uri = build_xray_cdn_uri(cloudflare)
     assert "type=xhttp" in xhttp_uri
-    assert "mode=auto" in xhttp_uri
+    assert "mode=auto" not in xhttp_uri
+    assert "mode=stream-up" in xhttp_uri
     assert "alpn=h2" in xhttp_uri
+    assert "extra=" not in xhttp_uri
 
     assert "#direct-node" in build_xray_reality_uri(cloudfront)
 
     ws_yaml = build_mihomo_xray_cdn_yaml(cloudfront)
     assert "    network: ws" in ws_yaml
     assert "    ws-opts:" in ws_yaml
+    assert "reuse-settings:" not in ws_yaml
+    assert '      mode: "stream-up"' not in ws_yaml
     xhttp_yaml = build_mihomo_xray_cdn_yaml(cloudflare)
     assert "    network: xhttp" in xhttp_yaml
     assert "    xhttp-opts:" in xhttp_yaml
     assert "      - h2" in xhttp_yaml
+    assert '      mode: "stream-up"' in xhttp_yaml
+    assert "reuse-settings:" not in xhttp_yaml
+    assert "max-connections:" not in xhttp_yaml
     assert "      support-x25519mlkem768: true" in build_mihomo_xray_reality_yaml(cloudflare)
 
 
@@ -539,6 +548,7 @@ def test_subscription_mihomo_external_nodes() -> None:
     assert '  - name: "edge"' in mihomo
     assert '        - "direct-node"' in mihomo
     assert '        - "备用-CDN-固定"' in mihomo
+    assert "name: 备用-CDN-均衡" in mihomo
     assert '        - "reality-ext"' in mihomo
     assert '  - name: "edge-Shopify"' in mihomo
     assert '    server: "shops.myshopify.com"' in mihomo

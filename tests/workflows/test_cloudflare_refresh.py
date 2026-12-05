@@ -82,16 +82,28 @@ def test_cloudflare_cold_start_and_regular_refresh_budget_sizes(tmp_path: Path) 
     assert "hidden: true" in cdn_auto
     assert "lazy: false" in cdn_auto
     assert "tolerance: 25" in cdn_auto
-    assert "name: 备用-CDN-固定" in mihomo
-    cdn_fixed = mihomo.split("- name: 备用-CDN-固定", 1)[1].split("- name:", 1)[0]
+    proxy_groups = mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
+    assert "name: 备用-CDN-固定" in proxy_groups
+    cdn_fixed = proxy_groups.split("- name: 备用-CDN-固定", 1)[1].split("\n    - name:", 1)[0]
     assert "type: select" in cdn_fixed
+    assert '        - "备用-CDN-均衡"' in cdn_fixed
+    assert cdn_fixed.rstrip().endswith('"备用-CDN-均衡"')
+    assert mihomo.index('        - "edge-Shopify"') < mihomo.index('        - "备用-CDN-均衡"')
+    assert "name: 备用-CDN-均衡" in proxy_groups
+    cdn_balance = proxy_groups.split("- name: 备用-CDN-均衡", 1)[1].split("\n    - name:", 1)[0]
+    assert "type: load-balance" in cdn_balance
+    assert "strategy: round-robin" in cdn_balance
+    assert "hidden: true" in cdn_balance
+    assert "lazy: false" in cdn_balance
     for suffix, domain in CLOUDFLARE_FIXED_EDGE_ENDPOINTS:
         assert f'"edge-{suffix}"' in cdn_fixed
+        assert f'"edge-{suffix}"' in cdn_balance
         assert f'server: "{domain}"' in mihomo
-    # 固定节点只留在自己的手动组里，不平铺进 PROXY；AUTO 排在固定组之前。
-    proxy_group = mihomo.split("- name: PROXY", 1)[1].split("- name:", 1)[0]
+    # 固定节点与均衡组只留在自己的分组里，不平铺进 PROXY；AUTO 排在固定组之前。
+    proxy_group = proxy_groups.split("- name: PROXY", 1)[1].split("\n    - name:", 1)[0]
     assert '"备用-CDN-AUTO"' in proxy_group
     assert '"备用-CDN-固定"' in proxy_group
+    assert '"备用-CDN-均衡"' not in proxy_group
     for suffix, _domain in CLOUDFLARE_FIXED_EDGE_ENDPOINTS:
         assert f'"edge-{suffix}"' not in proxy_group
     assert mihomo.index('        - "备用-CDN-AUTO"') < mihomo.index('        - "备用-CDN-固定"')
@@ -206,6 +218,11 @@ def test_state_from_json_dict_rejects_mode3_external_node_colliding_with_preferr
     raw_group["subscription_config"] = json.loads(_subscription_document("备用-CDN-固定"))
     with pytest.raises(StateError, match="备用-CDN-固定"):
         State.from_json_dict(raw_group)
+
+    raw_balance = _mode2_state().to_json_dict(include_secrets=True)
+    raw_balance["subscription_config"] = json.loads(_subscription_document("备用-CDN-均衡"))
+    with pytest.raises(StateError, match="备用-CDN-均衡"):
+        State.from_json_dict(raw_balance)
 
 
 def test_edit_sub_can_repair_state_with_legacy_colliding_external_node(tmp_path: Path) -> None:

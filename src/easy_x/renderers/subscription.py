@@ -7,7 +7,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from easy_x.domain.cdn_ip_pool import fixed_cdn_endpoints
-from easy_x.domain.constants import CDN_BACKUP_AUTO_GROUP, CDN_BACKUP_FIXED_GROUP
+from easy_x.domain.constants import (
+    CDN_BACKUP_AUTO_GROUP,
+    CDN_BACKUP_BALANCE_GROUP,
+    CDN_BACKUP_FIXED_GROUP,
+)
 from easy_x.domain.errors import ConfigError
 from easy_x.domain.models import State, VlessRealityNode, VlessXhttpNode
 from easy_x.domain.topology import get_topology
@@ -43,11 +47,24 @@ _CDN_BACKUP_BLOCK_HEAD = (
     "      proxies:",
 )
 # 固化的大厂边缘域名手动切换组：晚高峰看视频卡时可手动锁到指定大厂段，
-# 避免被 url-test 按 0 字节 204 延迟切回限速免费段。
+# 避免被 url-test 按 0 字节 204 延迟切回限速免费段；
+# 也可切到末项 备用-CDN-均衡 按连接轮询分散单 IP 限速。
 _CDN_FIXED_GROUP = CDN_BACKUP_FIXED_GROUP
 _CDN_FIXED_BLOCK_HEAD = (
     f"    - name: {_CDN_FIXED_GROUP}",
     "      type: select",
+    "      proxies:",
+)
+# 隐藏的负载均衡组：将 6 个大厂边缘域按 round-robin 打散，供 备用-CDN-固定 末项调用。
+_CDN_BALANCE_GROUP = CDN_BACKUP_BALANCE_GROUP
+_CDN_BALANCE_BLOCK_HEAD = (
+    f"    - name: {_CDN_BALANCE_GROUP}",
+    "      type: load-balance",
+    "      strategy: round-robin",
+    "      hidden: true",
+    "      url: 'https://www.gstatic.com/generate_204'",
+    "      interval: 300",
+    "      lazy: false",
     "      proxies:",
 )
 
@@ -142,6 +159,9 @@ def render_subscription_bundle(
         groups.extend(
             [
                 *_CDN_FIXED_BLOCK_HEAD,
+                *(f"        - {json_scalar(name)}" for name in fixed_cdn_names),
+                f"        - {json_scalar(_CDN_BALANCE_GROUP)}",
+                *_CDN_BALANCE_BLOCK_HEAD,
                 *(f"        - {json_scalar(name)}" for name in fixed_cdn_names),
             ]
         )

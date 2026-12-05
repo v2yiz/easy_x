@@ -26,6 +26,10 @@ _DNS_SERVER = "8.8.8.8"
 _REALITY_TAG = "vless-reality-in"
 _CDN_TAG = "vless-cdn-in"
 _BLOCKED_CIDRS: tuple[str, ...] = (*PRIVATE_IPV4_CIDRS, "::/0")
+# 客户端固定走 stream-up：mihomo 的 Config.EffectiveMode 把非 Reality 的 auto
+# 一律解释成 packet-up，而服务端的 scStreamUpServerSecs 保活只对 stream-up 生效。
+# 对 Xray 客户端仍是等价行为（TLS H2 下 auto 本来就是 stream-up）。
+_XHTTP_CLIENT_MODE = "stream-up"
 
 
 @dataclass(frozen=True)
@@ -333,8 +337,8 @@ def build_xray_cdn_uri(
         ("path", state.vless_path),
     ]
     if spec.cdn_transport != "ws":
-        # mode 是 XHTTP 专属参数（auto/stream-up/stream-one）；WebSocket 链接带上只会误导排障。
-        query.append(("mode", "auto"))
+        # mode 是 XHTTP 专属参数；WebSocket 链接带上只会误导排障。
+        query.append(("mode", _XHTTP_CLIENT_MODE))
     query.append(("packetEncoding", "xudp"))
     return render_vless_uri(
         uuid=state.vless_uuid,
@@ -385,7 +389,7 @@ def build_mihomo_xray_cdn_yaml(
             "    xhttp-opts:",
             f"      host: {json_scalar(host)}",
             f"      path: {json_scalar(state.vless_path)}",
-            '      mode: "auto"',
+            f"      mode: {json_scalar(_XHTTP_CLIENT_MODE)}",
         ]
     return render_vless_mihomo_yaml(
         name=name_override or _cdn_node_name(state),
