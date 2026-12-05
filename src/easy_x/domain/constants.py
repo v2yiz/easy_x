@@ -82,15 +82,18 @@ CDN_OPTIMIZER_PROBE_COUNTRY = "CN"
 # 固定优先级顺序：电信 CT、联通 CU、移动 CM。
 CDN_OPTIMIZER_CARRIER_ASNS: tuple[int, ...] = (4134, 4837, 9808)
 CDN_OPTIMIZER_PROBES_PER_CARRIER = 2
-CDN_OPTIMIZER_TCP_PACKETS = 5
+# Globalping 按“探针执行次数”计费，与包数无关，上限 16：一探针 16 包不额外消耗额度，
+# 但丢包分辨率从 20% 粒度降到 6.25%，p90/抖动的估计方差也降约 3 倍。
+CDN_OPTIMIZER_TCP_PACKETS = 16
 CDN_OPTIMIZER_TARGET_PORT = 443
 CDN_OPTIMIZER_MAX_LOSS_RATIO = 20.0
 CDN_OPTIMIZER_PER_CARRIER_LIMIT = 2
 CDN_OPTIMIZER_MIN_SLICED_CANDIDATES = 6
 CDN_IP_CACHE_TTL_SECONDS = 24 * 3600
 # 以下两项带宽常量为预留槽位：当前 Globalping 适配器不产出实测带宽（bandwidth_mbps=None），
-# 实际按纯 Globalping 三维权重（0.45/0.30/0.25）计分；后续在适配器层接入实测带宽采集并
-# 写入 HttpProbeSample.bandwidth_mbps 后才会切换到四维权重（0.40/0.20/0.20/0.20）。
+# 实际按纯 Globalping 三维权重（稳定性 0.50 / 延迟 0.35 / TTFB 0.15）计分；后续在适配器层
+# 接入实测带宽采集并写入 HttpProbeSample.bandwidth_mbps 后才切换到四维权重
+# （0.45/0.30/0.10/0.15）。
 CDN_OPTIMIZER_MIN_BANDWIDTH_MBPS = 5.0
 CDN_OPTIMIZER_BANDWIDTH_CAP_MBPS = 80.0
 CDN_OPTIMIZER_HTTP_PROBE_PATH = "/__easy_x_404_check__"

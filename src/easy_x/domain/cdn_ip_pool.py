@@ -241,6 +241,12 @@ def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
     return max(low, min(high, value))
 
 
+# p90 在极小样本上几乎等于最大值：RTT 少于 12 个时关掉抖动惩罚，避免单个离群包吃满 30 分。
+# 默认 2 探针 × 16 包 = 32 个（丢包硬门 20% 下最少 26 个），某运营商只分到 1 个探针时
+# 是 13–16 个；降到 12 以下只会是数据残缺的退化情形，不能反过来给少探针的节点送分。
+_MIN_JITTER_SAMPLES = 12
+
+
 def score_edge_ip(
     *,
     p50_ms: float,
@@ -250,11 +256,18 @@ def score_edge_ip(
     http_ok: bool = True,
     http_success_ratio: float = 1.0,
     bandwidth_mbps: float | None = None,
+    rtt_samples: int | None = None,
 ) -> float | None:
     """Return the 0..100 composite score (higher is better), or None when eliminated.
 
-    ``bandwidth_mbps`` is a reserved slot; when ``None`` (the current Globalping path),
-    scoring uses the 3 measured dimensions (0.45 / 0.30 / 0.25).
+    Weights follow what the probe data can reproduce: stability 0.50, latency 0.35,
+    HTTPS TTFB 0.15. ``bandwidth_mbps`` is a reserved slot: when ``None`` (the current
+    Globalping path) the three measured dimensions are used, otherwise the four
+    dimensions weigh 0.45 / 0.30 / 0.10 / 0.15.
+
+    ``rtt_samples`` is the RTT count behind ``p50_ms``/``p90_ms``; the jitter penalty is
+    skipped only when that count is known to be below :data:`_MIN_JITTER_SAMPLES`
+    (``None`` means unknown and keeps the penalty on, for legacy cache recomputation).
     """
     if not http_ok or loss_ratio > CDN_OPTIMIZER_MAX_LOSS_RATIO:
         return None
@@ -270,7 +283,9 @@ def score_edge_ip(
     else:
         loss_score = max(0.0, 35.0 - (35.0 / 15.0) * (loss_ratio - 5.0))
     jitter = max(0.0, p90_ms - p50_ms)
-    s_stab = max(0.0, loss_score - min(30.0, max(0.0, jitter - 10.0) * 0.5))
+    enough_rtts = rtt_samples is None or rtt_samples >= _MIN_JITTER_SAMPLES
+    jitter_penalty = min(30.0, max(0.0, jitter - 10.0) * 0.5) if enough_rtts else 0.0
+    s_stab = max(0.0, loss_score - jitter_penalty)
     effective_lat = 0.6 * p50_ms + 0.4 * p90_ms
     s_lat = _clamp((350.0 - effective_lat) / (350.0 - 60.0) * 100.0)
     s_bw = (
@@ -283,10 +298,11 @@ def score_edge_ip(
         s_http = 0.0
     else:
         ratio = _clamp(http_success_ratio, 0.0, 1.0)
-        s_http = _clamp((1200.0 - ttfb_ms) / (1200.0 - 150.0) * 100.0) * ratio
+        # 上界取 2500ms：同一节点 TTFB 实测在 1.0–4.4s 间波动，旧上界 1200ms 会把一半样本压成 0。
+        s_http = _clamp((2500.0 - ttfb_ms) / (2500.0 - 150.0) * 100.0) * ratio
     if s_bw is None:
-        return 0.45 * s_stab + 0.30 * s_lat + 0.25 * s_http
-    return 0.40 * s_stab + 0.20 * s_lat + 0.20 * s_http + 0.20 * s_bw
+        return 0.50 * s_stab + 0.35 * s_lat + 0.15 * s_http
+    return 0.45 * s_stab + 0.30 * s_lat + 0.10 * s_http + 0.15 * s_bw
 
 
 def _rank_key(entry: ScoredEdgeIp) -> tuple[float, float, float, float, str]:
@@ -311,7 +327,8 @@ def evaluate_probe_samples(
     :data:`CDN_OPTIMIZER_MAX_LOSS_RATIO`, failing all HTTPS probes for that
     ``(carrier, ip)`` or below :data:`CDN_OPTIMIZER_MIN_BANDWIDTH_MBPS` are eliminated;
     a candidate whose HTTPS probe was not collected receives 0 for the HTTPS dimension
-    under the fixed weights (so it never outranks verified HTTPS candidates).
+    under the fixed weights (so it never outranks verified HTTPS candidates). The HTTPS
+    dimension uses the fastest probe's TTFB and scales by the probe success ratio.
     """
     rtts: dict[tuple[int, str], list[float]] = {}
     losses: dict[tuple[int, str], list[float]] = {}
@@ -350,10 +367,8 @@ def evaluate_probe_samples(
                 http_ok = False
             else:
                 http_success_ratio = len(ok_http) / len(key_http)
-                ttfb_ms = compute_percentile(
-                    sorted(entry.ttfb_ms for entry in ok_http if entry.ttfb_ms is not None),
-                    0.5,
-                )
+                # TTFB 取探针最小值：中位数对“某一次排队”零抗性，最小值估计链路可达的最好情况。
+                ttfb_ms = min(entry.ttfb_ms for entry in ok_http if entry.ttfb_ms is not None)
                 bws = sorted(
                     entry.bandwidth_mbps for entry in ok_http if entry.bandwidth_mbps is not None
                 )
@@ -367,6 +382,7 @@ def evaluate_probe_samples(
             http_ok=http_ok,
             http_success_ratio=http_success_ratio,
             bandwidth_mbps=bandwidth_mbps,
+            rtt_samples=len(values),
         )
         if composite is None:
             continue

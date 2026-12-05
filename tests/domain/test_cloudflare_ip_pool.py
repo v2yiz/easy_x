@@ -159,10 +159,46 @@ def test_score_edge_ip_enforces_hard_gates_and_four_tier_ordering() -> None:
     )
     assert s_a is not None and s_b is not None and s_c is not None and s_d is not None
     assert s_a > s_b > s_c > s_d
-    assert s_a == pytest.approx(86.2, abs=0.2)
-    assert s_b == pytest.approx(83.8, abs=0.2)
-    assert s_c == pytest.approx(79.3, abs=0.2)
-    assert s_d == pytest.approx(63.3, abs=0.2)
+    # 四维权重（接入带宽后）：稳定性 0.45 / 延迟 0.30 / TTFB 0.10 / 带宽 0.15。
+    assert s_a == pytest.approx(86.48, abs=0.05)
+    assert s_b == pytest.approx(82.65, abs=0.05)
+    assert s_c == pytest.approx(81.30, abs=0.05)
+    assert s_d == pytest.approx(59.55, abs=0.05)
+
+
+def test_score_edge_ip_keeps_the_ttfb_scale_linear_across_the_observed_range() -> None:
+    # 同一节点内测到的 TTFB 跨轮在 1.0–4.4s 间波动：旧上界 1200ms 会把两个不同质量的
+    # 节点都压成 0 分（电信两个节点因此打成 75.00 平手）。
+    fast = score_edge_ip(p50_ms=50.0, p90_ms=55.0, loss_ratio=0.0, ttfb_ms=1022.0)
+    slow = score_edge_ip(p50_ms=50.0, p90_ms=55.0, loss_ratio=0.0, ttfb_ms=1942.0)
+    assert fast is not None and slow is not None
+    assert fast > slow
+    # 上限 2500ms：1022ms → 62.9 分，1942ms → 23.7 分，都还在区间内而不再被截断。
+    assert fast == pytest.approx(0.50 * 100 + 0.35 * 100 + 0.15 * 62.89, abs=0.05)
+    assert slow == pytest.approx(0.50 * 100 + 0.35 * 100 + 0.15 * 23.74, abs=0.05)
+
+
+def test_score_edge_ip_skips_the_jitter_penalty_on_too_few_rtts() -> None:
+    # p90 在极小样本上几乎等于最大值，一个离群包就能吃满 30 分惩罚。默认 2 探针 × 16 包
+    # 是 32 个 RTT（丢包硬门 20% 下最少 26 个），某运营商只分到 1 个探针时是 13–16 个，
+    # 两者都必须启用惩罚；只有低于 12 个的残缺样本才关掉，否则少探针的节点反而白拿 15 分。
+    enough = score_edge_ip(
+        p50_ms=100.0, p90_ms=300.0, loss_ratio=0.0, ttfb_ms=300.0, rtt_samples=32
+    )
+    at_threshold = score_edge_ip(
+        p50_ms=100.0, p90_ms=300.0, loss_ratio=0.0, ttfb_ms=300.0, rtt_samples=12
+    )
+    single_probe = score_edge_ip(
+        p50_ms=100.0, p90_ms=300.0, loss_ratio=0.0, ttfb_ms=300.0, rtt_samples=13
+    )
+    too_few = score_edge_ip(
+        p50_ms=100.0, p90_ms=300.0, loss_ratio=0.0, ttfb_ms=300.0, rtt_samples=11
+    )
+    assert enough is not None and at_threshold is not None
+    assert single_probe is not None and too_few is not None
+    assert at_threshold == pytest.approx(enough, abs=0.001)
+    assert single_probe == pytest.approx(enough, abs=0.001)
+    assert too_few == pytest.approx(enough + 0.50 * 30.0, abs=0.05)
 
 
 def test_evaluate_eliminates_failed_https_and_ranks_zero_loss_ahead_of_lossy_low_rtt() -> None:
@@ -213,3 +249,14 @@ def test_evaluate_penalises_partial_http_failures_and_keeps_unprobed_http_keys()
     by_ip = {entry.ip: entry for entry in scored[4134]}
     assert by_ip["104.16.1.10"].score > by_ip["104.16.2.10"].score > by_ip["104.16.3.10"].score
     assert by_ip["104.16.3.10"].ttfb_ms is None
+
+
+def test_evaluate_uses_the_fastest_https_probe_for_the_ttfb_dimension() -> None:
+    tcp_samples = [_sample("104.16.1.10", 4134, (100.0, 100.0), 0.0)]
+    http_samples = [
+        _http_sample("104.16.1.10", 4134, ttfb_ms=300.0),
+        _http_sample("104.16.1.10", 4134, ttfb_ms=5000.0),
+    ]
+    scored = evaluate_probe_samples(tcp_samples, pop_by_ip={}, http_samples=http_samples)
+    # 中位数会把“某一次排队”算进来；最小值估计的是链路可达的最好情况。
+    assert scored[4134][0].ttfb_ms == 300.0

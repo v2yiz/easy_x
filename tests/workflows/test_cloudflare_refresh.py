@@ -14,6 +14,7 @@ from easy_x.cli.app import main
 from easy_x.domain.cdn_ip_pool import HttpProbeSample, SelectedEdgeIp, TcpProbeSample
 from easy_x.domain.constants import (
     CDN_OPTIMIZER_CARRIER_ASNS,
+    CDN_OPTIMIZER_PROBES_PER_CARRIER,
     CLOUDFLARE_OPTIMIZER_INITIAL_CANDIDATES,
     CLOUDFLARE_OPTIMIZER_REGULAR_CANDIDATES,
 )
@@ -248,6 +249,13 @@ def test_cli_refresh_ips_supports_mode3_and_enforces_guards(tmp_path: Path) -> N
     assert payload["written_files"]
     # JSON 里要能对上订阅节点名（去重后序号顺延），否则自动化无法关联到客户端节点。
     assert any(entry["node_name"] for entry in payload["entries"])
+    # 额度账本要到得了消费端：12 个候选 × 12 额度，起终点能对上 500 的窗口。
+    quota = payload["quota"]
+    per_candidate = len(CDN_OPTIMIZER_CARRIER_ASNS) * CDN_OPTIMIZER_PROBES_PER_CARRIER * 2
+    assert quota["credits_spent"] == 12 * per_candidate
+    assert quota["started_with"] == 500
+    assert quota["remaining"] == 500 - 12 * per_candidate
+    assert quota["reset_at_utc"] is None
 
     # 文本输出要把订阅里的节点名与运营商槽位一起打出来（去重后序号会顺延）。
     text_out = StringIO()
@@ -710,6 +718,70 @@ def test_refresh_reads_legacy_v1_cache_and_excludes_failed_https_candidates(
     )
     assert "104.16.1.10" not in {entry.ip for entry in report.entries}
     assert all(entry.ttfb_ms is not None for entry in report.entries)
+
+
+def test_refresh_refuses_to_start_while_the_last_rounds_quota_is_not_back(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    old = _seed_old_cache(host)
+    host.state_store.save_globalping_token(SecretStr(_GLOBALPING_TOKEN))
+    ledger = cdn_ip_refresh.QuotaLedger(
+        started_with=300,
+        credits_spent=288,
+        remaining=3,
+        limit=500,
+        reset_at_utc="2026-05-01T12:15:00Z",
+    )
+    cdn_ip_refresh.write_preferred_ip_cache(
+        host.container, old, (), updated_at_utc="2026-04-30T10:00:00Z", quota=ledger
+    )
+
+    report = cdn_ip_refresh.refresh_preferred_cdn_ips(
+        host.container, sni="node.example.com", max_candidates=6
+    )
+
+    # 额度未恢复时不启动：一个额度都不花，直接告诉运维什么时候再来。
+    assert host.globalping.calls == []
+    assert host.globalping.http_calls == []
+    assert report.entries == old
+    assert report.quota == ledger
+    assert any(
+        "未启动" in warning and "2026-05-01T12:15:00Z" in warning for warning in report.warnings
+    )
+
+
+def test_refresh_records_the_credit_ledger_and_warns_without_an_empty_carrier_list(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _seed_old_cache(host)
+    host.state_store.save_globalping_token(SecretStr(_GLOBALPING_TOKEN))
+    # 合并段探完 2 个候选后余额跌到 100，切片为三家各补 10/10/5 个候选后正好用完：
+    # 三家都算探完（pending 为空），但仍有候选没测，属于“未完整完成”而不是“有运营商缺失”。
+    host.globalping.remaining_plan = [300, 300, 300, 100]
+
+    report = cdn_ip_refresh.refresh_preferred_cdn_ips(
+        host.container, sni="node.example.com", max_candidates=12
+    )
+
+    per_probe = CDN_OPTIMIZER_PROBES_PER_CARRIER
+    merged = len(CDN_OPTIMIZER_CARRIER_ASNS) * per_probe * 2
+    sliced = per_probe * 2
+    assert report.updated_carriers == CDN_OPTIMIZER_CARRIER_ASNS
+    assert report.pending_carriers == ()
+    assert report.quota is not None
+    assert report.quota.credits_spent == 2 * merged + 25 * sliced
+    assert report.quota.remaining == 0
+    # started_with = 最新的额度上报 + 到此为止的花费（假网关的额度跳变是人为的，与实花不对账）。
+    assert report.quota.started_with == 300 + merged
+    assert report.quota.limit == 500
+    # pending 为空时不能再拼“未完成运营商：”空列表。
+    assert report.warnings
+    assert "未完成运营商" not in report.warnings[0]
+    assert "均已探完" in report.warnings[0]
+    cache = cdn_ip_refresh.read_preferred_ip_cache(host.container)
+    assert cache is not None and cache.quota == report.quota
 
 
 def test_refresh_ignores_a_negative_retry_after_header(tmp_path: Path) -> None:

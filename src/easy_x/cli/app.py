@@ -67,7 +67,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.16.1"
+DEFAULT_VERSION = "0.16.2"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -1047,6 +1047,17 @@ def _cmd_refresh_ips(
                 ],
                 "pending_carriers": list(report.pending_carriers),
                 "updated_carriers": list(report.updated_carriers),
+                "quota": (
+                    None
+                    if report.quota is None
+                    else {
+                        "started_with": report.quota.started_with,
+                        "credits_spent": report.quota.credits_spent,
+                        "remaining": report.quota.remaining,
+                        "limit": report.quota.limit,
+                        "reset_at_utc": report.quota.reset_at_utc,
+                    }
+                ),
                 "warnings": list(report.warnings),
                 "written_files": list(written),
             },

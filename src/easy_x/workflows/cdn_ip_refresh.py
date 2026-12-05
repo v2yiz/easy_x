@@ -8,7 +8,7 @@ around it: sampling candidates, spending the Globalping credit budget, persistin
 import ipaddress
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TypeVar, cast
 
@@ -28,6 +28,7 @@ from easy_x.domain.constants import (
     CDN_IP_CACHE_TTL_SECONDS,
     CDN_OPTIMIZER_CARRIER_ASNS,
     CDN_OPTIMIZER_MIN_SLICED_CANDIDATES,
+    CDN_OPTIMIZER_PROBES_PER_CARRIER,
     CLOUDFLARE_OPTIMIZER_INITIAL_CANDIDATES,
     CLOUDFLARE_OPTIMIZER_INITIAL_PRECHECK,
     CLOUDFLARE_OPTIMIZER_REGULAR_CANDIDATES,
@@ -51,6 +52,25 @@ _CARRIER_TAGS = ("CT", "CU", "CM")
 
 
 @dataclass(frozen=True)
+class QuotaLedger:
+    """Globalping 额度账本：上一轮花了多少、还剩多少、什么时候重置。
+
+    落盘的唯一用途是下一轮开工前判断额度是否已经恢复，避免先花一个候选的额度
+    再发现不够、白跑一轮（见 :func:`refresh_preferred_cdn_ips` 的预检）。
+
+    ``credits_spent`` 是按成功返回的测量请求上限估算的（运营商 × 探针数），实际扣费
+    可能更少（某个运营商在线探针不足）或略多（POST 成功后轮询超时也计费），只用于预算
+    判断与排障，不当财务对账。
+    """
+
+    started_with: int | None
+    credits_spent: int
+    remaining: int | None
+    limit: int | None
+    reset_at_utc: str | None
+
+
+@dataclass(frozen=True)
 class PreferredIpCache:
     """One persisted preferred-IP snapshot with its diagnostics and pending carriers."""
 
@@ -59,6 +79,7 @@ class PreferredIpCache:
     pending_carriers: tuple[int, ...]
     next_retry_after_utc: str | None
     entries: tuple[SelectedEdgeIp, ...]
+    quota: QuotaLedger | None = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +91,7 @@ class IpRefreshReport:
     warnings: tuple[str, ...]
     # 本轮真正探完的运营商：空表示没有任何新样本，调用方不得把它当成“刷新成功”。
     updated_carriers: tuple[int, ...] = ()
+    quota: QuotaLedger | None = None
 
 
 def _optional_float(value: object) -> float | None:
@@ -78,6 +100,21 @@ def _optional_float(value: object) -> float | None:
     if isinstance(value, (int, float)):
         return float(value)
     return None
+
+
+def _int_or_none(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _parse_utc(text: str | None) -> datetime | None:
+    if text is None:
+        return None
+    try:
+        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 def read_preferred_ip_cache(container: ServiceContainer) -> PreferredIpCache | None:
@@ -155,12 +192,24 @@ def read_preferred_ip_cache(container: ServiceContainer) -> PreferredIpCache | N
     ttl_seconds = (
         ttl if isinstance(ttl, int) and not isinstance(ttl, bool) else CDN_IP_CACHE_TTL_SECONDS
     )
+    raw_quota = document.get("quota")
+    quota: QuotaLedger | None = None
+    if isinstance(raw_quota, Mapping):
+        reset_at = raw_quota.get("reset_at_utc")
+        quota = QuotaLedger(
+            started_with=_int_or_none(raw_quota.get("started_with")),
+            credits_spent=_int_or_none(raw_quota.get("credits_spent")) or 0,
+            remaining=_int_or_none(raw_quota.get("remaining")),
+            limit=_int_or_none(raw_quota.get("limit")),
+            reset_at_utc=reset_at if isinstance(reset_at, str) else None,
+        )
     return PreferredIpCache(
         updated_at_utc=str(document.get("updated_at_utc", "")),
         ttl_seconds=ttl_seconds,
         pending_carriers=pending,
         next_retry_after_utc=retry if isinstance(retry, str) else None,
         entries=tuple(entries),
+        quota=quota,
     )
 
 
@@ -171,6 +220,7 @@ def write_preferred_ip_cache(
     *,
     next_retry_after_utc: str | None = None,
     updated_at_utc: str | None = None,
+    quota: QuotaLedger | None = None,
 ) -> PreferredIpCache:
     """Atomically persist a preferred-IP snapshot and return the cache it represents.
 
@@ -187,6 +237,7 @@ def write_preferred_ip_cache(
         pending_carriers=tuple(pending_carriers),
         next_retry_after_utc=next_retry_after_utc,
         entries=tuple(entries),
+        quota=quota,
     )
     payload = json.dumps(
         {
@@ -195,6 +246,7 @@ def write_preferred_ip_cache(
             "ttl_seconds": cache.ttl_seconds,
             "pending_carriers": list(cache.pending_carriers),
             "next_retry_after_utc": cache.next_retry_after_utc,
+            "quota": None if cache.quota is None else asdict(cache.quota),
             "entries": [
                 {
                     "ip": entry.ip,
@@ -234,12 +286,7 @@ def load_preferred_cdn_endpoints(
     cache = read_preferred_ip_cache(container)
     if cache is None or state.cf_node_prefix is None:
         return ()
-    try:
-        updated = datetime.strptime(cache.updated_at_utc, "%Y-%m-%dT%H:%M:%SZ").replace(
-            tzinfo=timezone.utc
-        )
-    except ValueError:
-        updated = None
+    updated = _parse_utc(cache.updated_at_utc)
     now = container.clock.now_utc()
     stale = updated is None or (now - updated).total_seconds() > cache.ttl_seconds
     if stale and on_warning is not None:
@@ -329,11 +376,38 @@ def refresh_preferred_cdn_ips(
         if not candidates:
             kept = () if previous is None else previous.entries
             return IpRefreshReport(kept, (), ("Cloudflare 候选 IP 池为空，已保留现有缓存",))
+        # 预检（不花额度）之后、花额度之前先看上一轮账本：额度未恢复时直接不启动，
+        # 否则只会先花掉一个候选的额度再发现不够。只在 reset 时点已知且未到时拦住，
+        # 避免账本陈旧就把人永久挡在外面。
+        budget = len(candidates) * _MERGED_CREDITS_PER_IP
+        ledger = None if previous is None else previous.quota
+        reset_at = None if ledger is None else _parse_utc(ledger.reset_at_utc)
+        if (
+            ledger is not None
+            and ledger.remaining is not None
+            and ledger.remaining < budget
+            and reset_at is not None
+            and container.clock.now_utc() < reset_at
+        ):
+            return IpRefreshReport(
+                () if previous is None else previous.entries,
+                () if previous is None else previous.pending_carriers,
+                (
+                    "上一轮结束时 Globalping 剩余额度 "
+                    f"{ledger.remaining}，不足本轮预算 {budget}（{len(candidates)} 个候选 × "
+                    f"{_MERGED_CREDITS_PER_IP}）；本轮未启动，额度预计 {ledger.reset_at_utc} 重置；"
+                    "急用可加 --candidates <N> 缩小本轮规模（预算 = N × "
+                    f"{_MERGED_CREDITS_PER_IP}）",
+                ),
+                quota=ledger,
+            )
         pop_by_ip = {candidate.ip: candidate.pop for candidate in candidates}
         samples: list[TcpProbeSample] = []
         http_samples: list[HttpProbeSample] = []
         completed: set[int] = set()
         quota = GlobalpingQuota(remaining=None, limit=None, reset_seconds=None)
+        credits_spent = 0
+        started_with: int | None = None
         failure: str | None = None
 
         def run_measurement(
@@ -369,6 +443,8 @@ def refresh_preferred_cdn_ips(
         def measure_candidate(
             target_ip: str, *, carrier_asns: tuple[int, ...] = CDN_OPTIMIZER_CARRIER_ASNS
         ) -> bool:
+            nonlocal credits_spent, started_with
+            cost = len(carrier_asns) * CDN_OPTIMIZER_PROBES_PER_CARRIER
             tcp_ok = run_measurement(
                 lambda: container.globalping.measure_tcp(
                     TcpProbeRequest(target_ip=target_ip, carrier_asns=carrier_asns),
@@ -378,7 +454,8 @@ def refresh_preferred_cdn_ips(
             )
             if not tcp_ok:
                 return False
-            return run_measurement(
+            credits_spent += cost
+            http_ok = run_measurement(
                 lambda: container.globalping.measure_http(
                     HttpProbeRequest(
                         target_ip=target_ip, host=resolved_sni, carrier_asns=carrier_asns
@@ -387,6 +464,13 @@ def refresh_preferred_cdn_ips(
                 ),
                 http_samples,
             )
+            if http_ok:
+                credits_spent += cost
+            if started_with is None and quota.remaining is not None:
+                # 用首个带额度的上报值倒推本轮起点：首次测量缺额度头时不会算偏，
+                # 中途碰上窗口重置也不会把起点算成假的。
+                started_with = quota.remaining + credits_spent
+            return http_ok
 
         index = 0
         waits = 0
@@ -492,23 +576,36 @@ def refresh_preferred_cdn_ips(
         reason = degraded
         if reason is None and pending:
             reason = f"额度不足、候选尾部过短或无达标节点（remaining={quota.remaining}）"
+        now_utc = container.clock.now_utc()
+        reset_at_utc = (
+            None
+            if quota.reset_seconds is None
+            else (now_utc + timedelta(seconds=quota.reset_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
+        ledger = QuotaLedger(
+            started_with=started_with,
+            credits_spent=credits_spent,
+            remaining=quota.remaining,
+            limit=quota.limit,
+            reset_at_utc=reset_at_utc,
+        )
         # 冷却窗口已知时把重试时点同时落盘并写进告警：定时器回 journal、人工跑命令回终端，
         # 两种路径都能看到下一轮什么时候才真的有额度。
-        retry_after = None
-        if reason is not None and quota.reset_seconds is not None:
-            retry_after = (
-                container.clock.now_utc() + timedelta(seconds=quota.reset_seconds)
-            ).strftime("%Y-%m-%dT%H:%M:%SZ")
-        warnings = (
-            ()
-            if reason is None
-            else (
-                "Cloudflare 优选 IP 刷新未完整完成"
-                f"（{reason}），已保留现有缓存 / 仅更新已完成运营商；"
+        retry_after = None if reason is None else reset_at_utc
+        if reason is None:
+            warnings: tuple[str, ...] = ()
+        else:
+            # pending 为空时不能拼“未完成运营商：”，否则告警会带一串空列表和无效的“优先补齐”。
+            part = (
+                "已保留现有缓存 / 仅更新已完成运营商；"
                 f"未完成运营商：{'、'.join(str(asn) for asn in pending)}；将在下一轮优先补齐"
+                if pending
+                else "三家运营商均已探完，剩余候选留待下一轮；已更新全部运营商"
+            )
+            warnings = (
+                f"Cloudflare 优选 IP 刷新未完整完成（{reason}），{part}"
                 + (f"；Globalping 额度预计 {retry_after} 重置" if retry_after else ""),
             )
-        )
         if not selected:
             kept = () if previous is None else previous.entries
             return IpRefreshReport(
@@ -518,6 +615,7 @@ def refresh_preferred_cdn_ips(
                     *warnings,
                     "未选出可用节点，已保留现有缓存" if kept else "未选出可用节点",
                 ),
+                quota=ledger,
             )
         write_preferred_ip_cache(
             container,
@@ -525,10 +623,12 @@ def refresh_preferred_cdn_ips(
             pending,
             next_retry_after_utc=retry_after,
             updated_at_utc=None if completed or previous is None else previous.updated_at_utc,
+            quota=ledger,
         )
         return IpRefreshReport(
             tuple(selected),
             pending,
             warnings,
             tuple(asn for asn in CDN_OPTIMIZER_CARRIER_ASNS if asn in completed),
+            quota=ledger,
         )

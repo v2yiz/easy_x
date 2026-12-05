@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from easy_x.adapters.globalping import GlobalpingAdapter
-from easy_x.domain.constants import GLOBALPING_API_BASE_URL
+from easy_x.domain.constants import CDN_OPTIMIZER_TCP_PACKETS, GLOBALPING_API_BASE_URL
 from easy_x.domain.errors import CloudApiError, ValidationError
 from easy_x.domain.models import SecretStr
 from easy_x.ports.probe import (
@@ -159,7 +159,11 @@ def test_globalping_measurement_is_scoped_to_china_mainland_carriers() -> None:
     payload = json.loads(body or b"{}")
     assert payload["type"] == "ping"
     assert payload["target"] == _TARGET_IP
-    assert payload["measurementOptions"] == {"protocol": "TCP", "port": 443, "packets": 5}
+    assert payload["measurementOptions"] == {
+        "protocol": "TCP",
+        "port": 443,
+        "packets": CDN_OPTIMIZER_TCP_PACKETS,
+    }
     assert payload["locations"] == [
         {"country": "CN", "asn": 4134, "limit": 2},
         {"country": "CN", "asn": 4837, "limit": 2},
@@ -211,7 +215,7 @@ def test_globalping_derives_loss_when_the_stats_block_is_missing() -> None:
 
     assert [(sample.carrier_asn, sample.loss_ratio) for sample in samples] == [
         (4134, 100.0),
-        (4837, 60.0),
+        (4837, (CDN_OPTIMIZER_TCP_PACKETS - 2) / CDN_OPTIMIZER_TCP_PACKETS * 100.0),
     ]
 
 
