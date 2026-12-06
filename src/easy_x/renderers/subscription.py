@@ -7,7 +7,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from easy_x.domain.cdn_ip_pool import fixed_cdn_endpoints
-from easy_x.domain.constants import CDN_BACKUP_LOAD_BALANCE_GROUP
 from easy_x.domain.errors import ConfigError
 from easy_x.domain.models import State, VlessRealityNode, VlessXhttpNode
 from easy_x.domain.topology import get_topology
@@ -26,19 +25,6 @@ from easy_x.renderers.xray_server import (
 _NODE_MARKER = "# EASY_X_PROXY_NODE"
 _NAME_MARKER = "# EASY_X_PROXY_NAME"
 _GROUP_MARKER = "# EASY_X_PROXY_GROUP"
-
-# 隐藏均载组：将 6 个大厂边缘域按 round-robin 打散，直接作为 PROXY 备选成员，面板不展开。
-_CDN_LOAD_BALANCE_GROUP = CDN_BACKUP_LOAD_BALANCE_GROUP
-_CDN_LOAD_BALANCE_BLOCK_HEAD = (
-    f"    - name: {_CDN_LOAD_BALANCE_GROUP}",
-    "      type: load-balance",
-    "      strategy: round-robin",
-    "      hidden: true",
-    "      url: 'https://www.gstatic.com/generate_204'",
-    "      interval: 300",
-    "      lazy: false",
-    "      proxies:",
-)
 
 
 @dataclass(frozen=True)
@@ -70,9 +56,11 @@ def render_subscription_bundle(
     # 仅控制 Base64 订阅使用三网优选 IP 还是回退为单 CDN 节点；Mihomo 始终走精简均载形态。
     has_optimised_endpoints = spec.ip_optimizer != "none" and bool(cdn_endpoints)
     uses_mihomo_cdn_load_balance = spec.ip_optimizer != "none" and spec.cdn_provider != "none"
+    cdn_prefix: str | None = None
+    cdn_load_balance_group: str | None = None
     if spec.cdn_provider != "none":
-        prefix = state.cf_node_prefix
-        if prefix is None:
+        cdn_prefix = state.cf_node_prefix
+        if cdn_prefix is None:
             raise ConfigError(f"{state.protocol.value} 缺少 CDN 节点名")
         endpoints: list[tuple[str, str | None]] = (
             [(name, server) for name, server in cdn_endpoints]
@@ -80,7 +68,7 @@ def render_subscription_bundle(
             else []
         )
         if not endpoints:
-            endpoints = [(prefix, None)]
+            endpoints = [(cdn_prefix, None)]
         for name, server in endpoints:
             cdn_node_names.append(name)
             products.append(
@@ -92,7 +80,8 @@ def render_subscription_bundle(
                 )
             )
         if uses_mihomo_cdn_load_balance:
-            for name, domain in fixed_cdn_endpoints(prefix):
+            cdn_load_balance_group = state.subscription_config.cdn_group_name or cdn_prefix
+            for name, domain in fixed_cdn_endpoints(cdn_prefix):
                 fixed_cdn_names.append(name)
                 products.append(
                     (
@@ -122,10 +111,18 @@ def render_subscription_bundle(
             raise ConfigError(f"Mihomo 模板占位符必须且只能出现一次：{marker}")
     files: dict[str, bytes] = {}
     groups: list[str] = []
-    if uses_mihomo_cdn_load_balance:
+    if cdn_load_balance_group is not None:
+        # 隐藏均载组：6 个大厂边缘域按 round-robin 打散，直接作为 PROXY 备选成员，面板不展开。
         groups.extend(
             [
-                *_CDN_LOAD_BALANCE_BLOCK_HEAD,
+                f"    - name: {json_scalar(cdn_load_balance_group)}",
+                "      type: load-balance",
+                "      strategy: round-robin",
+                "      hidden: true",
+                "      url: 'https://www.gstatic.com/generate_204'",
+                "      interval: 300",
+                "      lazy: false",
+                "      proxies:",
                 *(f"        - {json_scalar(name)}" for name in fixed_cdn_names),
             ]
         )
@@ -140,15 +137,15 @@ def render_subscription_bundle(
             else chosen
         )
         names = [name for _, name, _, _ in mihomo_chosen]
-        if uses_mihomo_cdn_load_balance:
-            # 6 个大厂边缘节点收进隐藏均载组 备用-CDN-均载，不平铺进 PROXY；
-            # 模式 3 的 Mihomo PROXY 保留直连与 备用-CDN-均载（外加外部聚合节点）。
+        if cdn_load_balance_group is not None:
+            # 6 个大厂边缘节点收进隐藏均载组（默认沿用 cf_node_prefix，可由 cdnGroupName 覆盖），
+            # 不平铺进 PROXY；模式 3 的 Mihomo PROXY 保留直连与该均载组（外加外部聚合节点）。
             non_grouped = [name for name in names if name not in fixed_cdn_set]
             if direct_node_name is not None and direct_node_name in non_grouped:
                 rest = [name for name in non_grouped if name != direct_node_name]
-                names = [direct_node_name, _CDN_LOAD_BALANCE_GROUP, *rest]
+                names = [direct_node_name, cdn_load_balance_group, *rest]
             else:
-                names = [_CDN_LOAD_BALANCE_GROUP, *non_grouped]
+                names = [cdn_load_balance_group, *non_grouped]
         blocks = [block for _, _, _, block in mihomo_chosen]
         files[f"base64{suffix}.txt"] = base64.b64encode("\n".join(uris).encode()) + b"\n"
         output: list[str] = []

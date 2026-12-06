@@ -78,26 +78,35 @@ def test_cloudflare_cold_start_and_regular_refresh_budget_sizes(tmp_path: Path) 
     assert "OnActiveSec=3h" in timer.read_text(encoding="utf-8")
     assert "OnUnitActiveSec=3h" in timer.read_text(encoding="utf-8")
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
-    proxy_groups = mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
-    for removed in ("备用-CDN-AUTO", "备用-CDN-AUTO-均衡", "备用-CDN-固定", "备用-CDN-均衡"):
+    proxies_section, rest = mihomo.split("proxy-groups:", 1)
+    proxy_groups = rest.split("\nrule-providers:", 1)[0]
+    removed_groups = (
+        "备用-CDN-AUTO",
+        "备用-CDN-AUTO-均衡",
+        "备用-CDN-固定",
+        "备用-CDN-均衡",
+        "备用-CDN-均载",
+    )
+    for removed in removed_groups:
         assert f"name: {removed}" not in proxy_groups
-    assert "name: 备用-CDN-均载" in proxy_groups
-    cdn_balance = proxy_groups.split("- name: 备用-CDN-均载", 1)[1].split("\n    - name:", 1)[0]
+    assert '    - name: "edge"' in proxy_groups
+    cdn_balance = proxy_groups.split('- name: "edge"', 1)[1].split("\n    - name:", 1)[0]
     assert "type: load-balance" in cdn_balance
     assert "strategy: round-robin" in cdn_balance
     assert "hidden: true" in cdn_balance
     assert "lazy: false" in cdn_balance
     for suffix, domain in CLOUDFLARE_FIXED_EDGE_ENDPOINTS:
         assert f'"edge-{suffix}"' in cdn_balance
-        assert f'server: "{domain}"' in mihomo
-    # 模式 3 的 Mihomo PROXY 只保留直连与 备用-CDN-均载，不平铺 6 个大厂节点也不留动态优选孤儿节点。
+        assert f'server: "{domain}"' in proxies_section
+    # 模式 3 的 Mihomo PROXY 只保留直连与均载组（默认沿用 cf_node_prefix），不平铺 6 个大厂节点。
     proxy_group = proxy_groups.split("- name: PROXY", 1)[1].split("\n    - name:", 1)[0]
     assert '"direct-node"' in proxy_group
-    assert '"备用-CDN-均载"' in proxy_group
+    assert '"edge"' in proxy_group
+    assert '  - name: "edge"' not in proxies_section
     assert '"edge1"' not in mihomo
     for suffix, _domain in CLOUDFLARE_FIXED_EDGE_ENDPOINTS:
         assert f'"edge-{suffix}"' not in proxy_group
-    assert mihomo.index('        - "direct-node"') < mihomo.index('        - "备用-CDN-均载"')
+    assert proxy_group.index('        - "direct-node"') < proxy_group.index('        - "edge"')
     base64_uris = (
         base64.b64decode((host.paths.subscription_dir / "base64.txt").read_bytes())
         .decode("utf-8")
@@ -135,11 +144,12 @@ def test_cloudflare_without_globalping_token_keeps_classic_single_node(tmp_path:
     assert not host.paths.cloudflare_cdn_ips_file.exists()
     assert not (host.paths.systemd_dir / "easy_x-cloudflare-ip-refresh.timer").exists()
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
+    proxies_section, proxy_groups = mihomo.split("proxy-groups:", 1)
     assert "name: 备用-CDN-AUTO" not in mihomo
-    # 没填 Globalping Token 时不启用动态优选，Mihomo 同样只保留直连与 备用-CDN-均载。
-    assert "name: 备用-CDN-均载" in mihomo
-    assert '        - "备用-CDN-均载"' in mihomo
-    assert '  - name: "edge"' not in mihomo
+    # 没填 Globalping Token 时不启用动态优选，Mihomo 同样只保留直连与均载组（默认 cf_node_prefix）。
+    assert '    - name: "edge"' in proxy_groups
+    assert '        - "edge"' in proxy_groups
+    assert '  - name: "edge"' not in proxies_section
     for suffix, domain in CLOUDFLARE_FIXED_EDGE_ENDPOINTS:
         assert f'"edge-{suffix}"' in mihomo
         assert f'server: "{domain}"' in mihomo
@@ -213,14 +223,33 @@ def test_state_from_json_dict_rejects_mode3_external_node_colliding_with_preferr
     with pytest.raises(StateError, match="edge-Shopify"):
         State.from_json_dict(raw_fixed)
 
-    raw_balance = _mode2_state().to_json_dict(include_secrets=True)
-    raw_balance["subscription_config"] = json.loads(_subscription_document("备用-CDN-均载"))
-    with pytest.raises(StateError, match="备用-CDN-均载"):
-        State.from_json_dict(raw_balance)
+    # cdnGroupName 不能与直连节点名、大厂固定节点名冲突。
+    raw_group_direct = _mode2_state().to_json_dict(include_secrets=True)
+    sub_direct = json.loads(_subscription_document("custom-ext"))
+    sub_direct["cdnGroupName"] = "direct-edge"
+    raw_group_direct["subscription_config"] = sub_direct
+    with pytest.raises(StateError, match="cdnGroupName"):
+        State.from_json_dict(raw_group_direct)
 
-    with pytest.raises(ValidationError, match="备用-CDN-均载"):
-        validate_local_node_name("备用-CDN-均载")
-    # 已随 0.22.0 清理的旧组名不再保留，同名外部节点不应被误拦。
+    raw_group_fixed = _mode2_state().to_json_dict(include_secrets=True)
+    sub_fixed = json.loads(_subscription_document("custom-ext"))
+    sub_fixed["cdnGroupName"] = "edge-Shopify"
+    raw_group_fixed["subscription_config"] = sub_fixed
+    with pytest.raises(StateError, match="cdnGroupName"):
+        State.from_json_dict(raw_group_fixed)
+
+    # 合法自定义名（含 emoji 与中文）应可落盘再读回。
+    raw_custom = _mode2_state().to_json_dict(include_secrets=True)
+    sub_custom = json.loads(_subscription_document("custom-ext"))
+    sub_custom["cdnGroupName"] = "🇺🇸VMISS-均载"
+    raw_custom["subscription_config"] = sub_custom
+    reloaded = State.from_json_dict(raw_custom)
+    assert reloaded.subscription_config.cdn_group_name == "🇺🇸VMISS-均载"
+    stored = reloaded.to_json_dict()["subscription_config"]
+    assert isinstance(stored, dict)
+    assert stored["cdnGroupName"] == "🇺🇸VMISS-均载"
+
+    assert validate_local_node_name("备用-CDN-均载") == "备用-CDN-均载"
     assert validate_local_node_name("AUTO") == "AUTO"
     assert validate_local_node_name("CDN-FALLBACK") == "CDN-FALLBACK"
 
@@ -253,9 +282,9 @@ def test_edit_sub_can_repair_state_with_legacy_colliding_external_node(tmp_path:
     repaired = host.state_store.load_state()
     assert [node.name for node in repaired.subscription_config.nodes] == ["custom-shopify"]
 
-    # 交互式 edit-sub 同样必须能读出与保留组名（备用-CDN-均载）冲突的旧 state.json 并自愈。
+    # 交互式 edit-sub 同样必须能读出与保留组名（PROXY）冲突的旧 state.json 并自愈。
     raw_reserved = _mode2_state().to_json_dict(include_secrets=True)
-    raw_reserved["subscription_config"] = json.loads(_subscription_document("备用-CDN-均载"))
+    raw_reserved["subscription_config"] = json.loads(_subscription_document("PROXY"))
     host.paths.state_file.write_text(
         json.dumps(raw_reserved, ensure_ascii=False) + "\n", encoding="utf-8"
     )

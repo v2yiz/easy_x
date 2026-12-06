@@ -346,7 +346,8 @@ def prompt_subscription_document(
     terminal for reference, but pasted tokens never end up in the scrollback.
     """
     io.write(
-        "订阅配置 JSON（allowedTokens=用户 Token，nodes=聚合节点，可选 cdnEdgeAddress；"
+        "订阅配置 JSON（allowedTokens=用户 Token，nodes=聚合节点，"
+        "可选 cdnEdgeAddress / cdnGroupName；"
         "直接回车保留当前值，粘贴完成后单独回车结束）:\n"
         f"{json.dumps(shown, ensure_ascii=False)}\n"
     )

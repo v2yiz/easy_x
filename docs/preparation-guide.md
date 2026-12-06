@@ -161,7 +161,7 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
 
 ## 4. Globalping 凭据准备（模式 3 可选）
 
-模式 3 如需启用 Cloudflare 三网 IP 精选（仅影响 Base64 订阅输出），安装时提供下方的 Globalping API Token；不提供则 Base64 动态优选回退为单个 CDN 节点，Mihomo 订阅始终保留直连与隐藏均载组 `备用-CDN-均载`（聚合 6 个固定大厂边缘域名节点，外加已配置的外部聚合节点），其余功能不受影响。
+模式 3 如需启用 Cloudflare 三网 IP 精选（仅影响 Base64 订阅输出），安装时提供下方的 Globalping API Token；不提供则 Base64 动态优选回退为单个 CDN 节点，Mihomo 订阅始终保留直连与隐藏均载组（聚合 6 个固定大厂边缘域名节点，组名默认沿用安装时填写的 CDN 节点名并可通过 `cdnGroupName` 自定义，外加已配置的外部聚合节点），其余功能不受影响。
 
 ### 4.1 Globalping API Token
 

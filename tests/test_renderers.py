@@ -543,22 +543,23 @@ def test_subscription_base64_order_and_external_contract() -> None:
 def test_subscription_mihomo_external_nodes() -> None:
     bundle = _bundle("reality-cloudflare")
     mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
+    proxies_section, proxy_groups = mihomo.split("proxy-groups:", 1)
     assert "# EASY_X_PROXY_NODE" not in mihomo
     assert "# EASY_X_PROXY_NAME" not in mihomo
     assert "# EASY_X_PROXY_GROUP" not in mihomo
-    assert '  - name: "direct-node"' in mihomo
-    assert '  - name: "edge"' not in mihomo
-    assert '        - "direct-node"' in mihomo
-    assert '        - "备用-CDN-均载"' in mihomo
-    assert "name: 备用-CDN-均载" in mihomo
+    assert '  - name: "direct-node"' in proxies_section
+    assert '  - name: "edge"' not in proxies_section
+    assert '        - "direct-node"' in proxy_groups
+    assert '        - "edge"' in proxy_groups
+    assert '    - name: "edge"' in proxy_groups
     assert "备用-CDN-固定" not in mihomo
     assert "备用-CDN-均衡" not in mihomo
     assert "备用-CDN-AUTO" not in mihomo
-    assert '        - "reality-ext"' in mihomo
-    assert '  - name: "edge-Shopify"' in mihomo
-    assert '    server: "shops.myshopify.com"' in mihomo
-    assert "      support-x25519mlkem768: true" in mihomo
-    assert "    network: xhttp" in mihomo
+    assert '        - "reality-ext"' in proxy_groups
+    assert '  - name: "edge-Shopify"' in proxies_section
+    assert '    server: "shops.myshopify.com"' in proxies_section
+    assert "      support-x25519mlkem768: true" in proxies_section
+    assert "    network: xhttp" in proxies_section
     assert '  - name: "opt-reality-ext"' not in mihomo
     all_mihomo = bundle.files["mihomo-all.yaml"].decode("utf-8")
     assert '  - name: "opt-reality-ext"' in all_mihomo
@@ -598,12 +599,12 @@ def test_subscription_mode3_with_optimised_endpoints_keeps_base64_and_prunes_mih
     ]
     assert proxy_members == [
         "direct-node",
-        "备用-CDN-均载",
+        "edge",
         "reality-ext",
         "xhttp-ext",
         "legacy-ext",
     ]
-    lb_group = proxy_groups.split("- name: 备用-CDN-均载", 1)[1].split("\n    - name:", 1)[0]
+    lb_group = proxy_groups.split('- name: "edge"', 1)[1].split("\n    - name:", 1)[0]
     assert "type: load-balance" in lb_group
     assert "strategy: round-robin" in lb_group
     assert "hidden: true" in lb_group
@@ -614,6 +615,23 @@ def test_subscription_mode3_with_optimised_endpoints_keeps_base64_and_prunes_mih
     ]
     assert len(lb_members) == 6
     assert lb_members[0] == "edge-Shopify"
+
+    # 自定义 cdnGroupName（含 emoji 与中文）覆盖默认 cf_node_prefix。
+    base_state = _state("reality-cloudflare")
+    custom_state = replace(
+        base_state,
+        subscription_config=replace(
+            base_state.subscription_config, cdn_group_name="🇺🇸VMISS-均载"
+        ),
+    )
+    custom_mihomo = render_subscription_bundle(
+        custom_state,
+        mihomo_template=_template("mihomo.yaml"),
+    ).files["mihomo.yaml"].decode("utf-8")
+    custom_groups = custom_mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
+    assert '    - name: "🇺🇸VMISS-均载"' in custom_groups
+    assert '        - "🇺🇸VMISS-均载"' in custom_groups
+    assert '    - name: "edge"' not in custom_groups
 
 
 def test_subscription_mihomo_template_is_unified_low_memory() -> None:

@@ -396,12 +396,21 @@ def edit_subscription(
         local_names = tuple(
             name for name in (state.cf_node_prefix, state.direct_node_name) if name is not None
         )
+        forbidden_group_names = tuple(
+            name for name in (state.direct_node_name,) if name is not None
+        )
         spec = get_topology(state.protocol)
         if spec.ip_optimizer != "none" and state.cf_node_prefix is not None:
             # 优选模式另外渲染 <prefix><序号> 与固定 <prefix>-<大厂域> 节点：同名外部节点会让
             # Mihomo 报重名。
-            local_names = (*local_names, *preferred_node_names(state.cf_node_prefix))
-        config = validate_subscription_config(raw, local_node_names=local_names)
+            preferred = preferred_node_names(state.cf_node_prefix)
+            local_names = (*local_names, *preferred)
+            forbidden_group_names = (*forbidden_group_names, *preferred)
+        config = validate_subscription_config(
+            raw,
+            local_node_names=local_names,
+            cdn_group_forbidden_names=forbidden_group_names,
+        )
         updated = replace(
             state,
             subscription_config=config,

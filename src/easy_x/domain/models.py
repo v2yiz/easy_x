@@ -154,6 +154,7 @@ class SubscriptionConfig:
     allowed_tokens: Mapping[str, SecretStr]
     nodes: tuple[ExternalNode, ...]
     cdn_edge_address: str | None = None
+    cdn_group_name: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "allowed_tokens", MappingProxyType(dict(self.allowed_tokens)))
@@ -169,6 +170,8 @@ class SubscriptionConfig:
         }
         if self.cdn_edge_address is not None:
             payload["cdnEdgeAddress"] = self.cdn_edge_address
+        if self.cdn_group_name is not None:
+            payload["cdnGroupName"] = self.cdn_group_name
         return payload
 
 
@@ -255,6 +258,24 @@ class State:
                 "direct_node_name must not reuse an optimised node name of"
                 f" cf_node_prefix {self.cf_node_prefix}"
             )
+        cdn_group_name = self.subscription_config.cdn_group_name
+        if cdn_group_name is not None:
+            validators.validate_local_node_name(cdn_group_name, field_name="cdnGroupName")
+            if (
+                self.direct_node_name is not None
+                and cdn_group_name.lower() == self.direct_node_name.lower()
+            ):
+                raise StateError("cdnGroupName must differ from direct_node_name")
+            if (
+                spec.ip_optimizer != "none"
+                and self.cf_node_prefix is not None
+                and cdn_group_name.lower()
+                in {name.lower() for name in preferred_node_names(self.cf_node_prefix)}
+            ):
+                raise StateError(
+                    "cdnGroupName must not reuse an optimised node name of"
+                    f" cf_node_prefix {self.cf_node_prefix}"
+                )
         if self.cf_node_domain is not None and self.direct_domain == self.cf_node_domain:
             raise StateError("direct_domain must differ from cf_node_domain")
         if self.cdn_traffic_protection_gb is not None and self.cdn_traffic_protection_gb <= 0:
@@ -306,22 +327,27 @@ class State:
             if not isinstance(config_raw := _require(raw, "subscription_config"), Mapping):
                 raise TypeError("state key must be an object: subscription_config")
             local_names: list[str] = []
+            cdn_group_forbidden: list[str] = []
             cf_node_prefix = _as_optional_str(raw, "cf_node_prefix")
+            raw_direct_node_name = _as_optional_str(raw, "direct_node_name")
             # 仅用于 edit-sub 读取升级前留下的旧 state.json：同时放行与本机节点名、
-            # 保留组名（如 备用-CDN-均载）的历史冲突，新配置写入前仍走完整严格校验。
+            # 保留组名的历史冲突，新配置写入前仍走完整严格校验。
             if not allow_legacy_node_name_conflicts:
                 local_names = [
                     name
-                    for key in ("cf_node_prefix", "direct_node_name")
-                    if (name := _as_optional_str(raw, key)) is not None
+                    for name in (cf_node_prefix, raw_direct_node_name)
+                    if name is not None
                 ]
+                if raw_direct_node_name is not None:
+                    cdn_group_forbidden.append(raw_direct_node_name)
                 if (
                     cf_node_prefix is not None
                     and get_topology(_as_str(raw, "protocol")).ip_optimizer != "none"
                 ):
                     # 优选模式还会渲染 <prefix><序号> 与固定大厂域节点：加载时同步拦截重名。
-                    local_names.extend(preferred_node_names(cf_node_prefix))
-            raw_direct_node_name = _as_optional_str(raw, "direct_node_name")
+                    preferred = preferred_node_names(cf_node_prefix)
+                    local_names.extend(preferred)
+                    cdn_group_forbidden.extend(preferred)
             return cls(
                 schema_version=_as_schema_version(raw, STATE_SCHEMA_VERSION),
                 protocol=get_topology(_as_str(raw, "protocol")).protocol,
@@ -336,6 +362,7 @@ class State:
                 subscription_config=v.validate_subscription_config(
                     config_raw,
                     local_node_names=local_names,
+                    cdn_group_forbidden_names=cdn_group_forbidden,
                     allow_reserved_node_names=allow_legacy_node_name_conflicts,
                 ),
                 mihomo_template_snapshot=_as_str(raw, "mihomo_template_snapshot"),

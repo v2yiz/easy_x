@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.22.1 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.23.0 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`。
@@ -143,10 +143,10 @@ sudo easy_x edit-sub                            # 交互式修改并粘贴 JSON
 sudo easy_x edit-sub --config-file sub.json     # 从 JSON 文件发布
 ```
 
-- **配置结构**：顶层支持 `allowedTokens`（用户名到 Token 映射）、`nodes`（外部 VLESS 节点列表，模板见 `src/easy_x/templates/aggregation.example.json`）及模式 2 可选的 `cdnEdgeAddress`（模式 3 启用 Globalping 优选后由优选缓存接管，旧实例如需启用优选，卸载后重装并配置 Globalping Token 即可）。
+- **配置结构**：顶层支持 `allowedTokens`（用户名到 Token 映射）、`nodes`（外部 VLESS 节点列表，模板见 `src/easy_x/templates/aggregation.example.json`）、模式 2 可选的 `cdnEdgeAddress`（模式 3 启用 Globalping 优选后由优选缓存接管，旧实例如需启用优选，卸载后重装并配置 Globalping Token 即可）及模式 3 可选的 `cdnGroupName`（自定义 Mihomo 隐藏均载组显示名，缺省沿用安装时填写的 `cf_node_prefix`）。
 - **可选节点**：节点配置 `"optional": true` 时仅出现在 `&node=all` 订阅中；缺省字段默认 `port=443`、`udp=true`、`fp=chrome`。
-- **旧配置重名自愈**：升级后新增的内置节点/分组名（如 `备用-CDN-均载`、`edge-Visa-SG`）与旧 `nodes` 里的外部节点重名时，`apply`、`show`、`refresh-ips` 等命令仍会因重名直接拒绝加载 `state.json`；此时用 `edit-sub` 把该外部节点改名或删掉再发布即可，无需手改 `state.json`（新配置仍走完整严格校验）。
-- **模式 3 优选节点与大厂均载**：由 `sudo easy_x refresh-ips` 探测大陆三网（电信/联通/移动），剔除丢包 >20% 或 HTTPS 不可用的候选后，按稳定性（每运营商 2 探针 × 16 包的分段丢包曲线 + 抖动惩罚）`0.50` + 延迟 `0.35` + HTTPS TTFB（取最快探针）`0.15` 综合分（`0–100`，越高越好；另预留 `bandwidth_mbps` 槽位，当前 Globalping 无实测带宽来源）各取前 2，按 IP 去重后仅输出至 Base64 订阅；Mihomo 订阅 `PROXY` 组精简为 **1 直连 + 1 均载**（另保留已配置的外部聚合节点），将 6 个固定大厂 Cloudflare 边缘接入域（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`，零 Globalping 额度）收进隐藏均载组 `备用-CDN-均载`（`round-robin` 按连接轮询，面板不展开子组；第三方域若迁出橙云则对应节点失效，属预期）；升级后原选 `备用-CDN-AUTO` / `备用-CDN-固定` 等旧分组的客户端请在面板重选 `备用-CDN-均载`；优选只服务订阅产物，未部署订阅时既不跑安装期探测也不装 3 小时定时器。
+- **旧配置重名自愈**：升级后新增的内置节点名（如 `edge-Visa-SG`）与旧 `nodes` 里的外部节点重名时，`apply`、`show`、`refresh-ips` 等命令仍会因重名直接拒绝加载 `state.json`；此时用 `edit-sub` 把该外部节点改名或删掉再发布即可，无需手改 `state.json`（新配置仍走完整严格校验）。
+- **模式 3 优选节点与大厂均载**：由 `sudo easy_x refresh-ips` 探测大陆三网（电信/联通/移动），剔除丢包 >20% 或 HTTPS 不可用的候选后，按稳定性（每运营商 2 探针 × 16 包的分段丢包曲线 + 抖动惩罚）`0.50` + 延迟 `0.35` + HTTPS TTFB（取最快探针）`0.15` 综合分（`0–100`，越高越好；另预留 `bandwidth_mbps` 槽位，当前 Globalping 无实测带宽来源）各取前 2，按 IP 去重后仅输出至 Base64 订阅；Mihomo 订阅 `PROXY` 组精简为 **1 直连 + 1 均载**（另保留已配置的外部聚合节点），将 6 个固定大厂 Cloudflare 边缘接入域（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`，零 Globalping 额度）收进隐藏均载组（`round-robin` 按连接轮询，面板不展开子组；组名默认沿用 `cf_node_prefix`，可通过 `edit-sub` 的 `cdnGroupName` 自定义；第三方域若迁出橙云则对应节点失效，属预期）；升级后原选旧分组名的客户端请在面板重选对应的均载组；优选只服务订阅产物，未部署订阅时既不跑安装期探测也不装 3 小时定时器。
 - **路径与鉴权**：`/subscribe` 与 `/sub` 校验 Token（非法返回 `403`），其余路径返回 `404`。
 
 ## 6. CDN 流量保护（模式 2）
@@ -202,7 +202,7 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 | **CloudFront 返回 502** | 检查安全组 TCP `443` 放行，执行 `sudo easy_x renew-cert` 核对源站证书。 |
 | **CDN 回源返回 503** | 触发本机月度流量熔断，执行 `sudo easy_x status` 查看配额，日常先切换至直连节点。 |
 | **模式 3 CDN 节点连不上 / gRPC 探活报 403 或 405** | 报 `403` 时先确认 Cloudflare 控制台 **Network → gRPC** 已设为 **On**，已开启仍报 403 则为安全规则拦截（WAF / Bot Fight / 速率限制），可为 `/__easy_x_404_check__` 放行或跳过相应规则；报 `405` 时说明未收到源站头注入，执行 `sudo easy_x apply-cloud` 重建 Transform Rule 并复核。 |
-| **模式 3 `stream-up` 测速大面积超时或体验变慢** | 受 mihomo `#2772` 影响，`stream-up` 节点延迟测试可能超时：`备用-CDN-均载`（`round-robin`）会跳过超时节点轮询，全部判死时退化至首个成员。上线后切到 `备用-CDN-均载` 并通过客户端连接日志或测速确认可用（该组默认 `hidden: true`，如需在面板逐个查看 6 个大厂节点延迟，可临时去掉 `hidden: true` 观察后再加回）；若异常，优先在仓库或安装目录 `/usr/local/lib/easy_x/src/easy_x/renderers/subscription.py` 的 `_CDN_LOAD_BALANCE_BLOCK_HEAD` 增加 `timeout: 8000` 并执行 `sudo easy_x apply` 重新发布；仍不行或体感变慢时，将 `/usr/local/lib/easy_x/src/easy_x/renderers/xray_server.py`（或仓库对应文件）中的 `_XHTTP_CLIENT_MODE` 单点改回 `"auto"` 并执行 `sudo easy_x apply`（无需改动服务端）。 |
+| **模式 3 `stream-up` 测速大面积超时或体验变慢** | 受 mihomo `#2772` 影响，`stream-up` 节点延迟测试可能超时：模式 3 均载组（`round-robin`）会跳过超时节点轮询，全部判死时退化至首个成员。上线后切到该均载组并通过客户端连接日志或测速确认可用（该组默认 `hidden: true`，如需在面板逐个查看 6 个大厂节点延迟，可临时去掉 `hidden: true` 观察后再加回）；若异常，优先在仓库或安装目录 `/usr/local/lib/easy_x/src/easy_x/renderers/subscription.py` 的 `render_subscription_bundle` 里给隐藏均载组（`strategy: round-robin` 那一段）增加 `timeout: 8000` 并执行 `sudo easy_x apply` 重新发布；仍不行或体感变慢时，将 `/usr/local/lib/easy_x/src/easy_x/renderers/xray_server.py`（或仓库对应文件）中的 `_XHTTP_CLIENT_MODE` 单点改回 `"auto"` 并执行 `sudo easy_x apply`（无需改动服务端）。 |
 | **模式 3 优选额度不足** | Globalping 认证额度为 500 tests/小时，一轮完整刷新占 288（24 候选 × 12）：上一轮账本显示额度未恢复时 `refresh-ips` 会直接不启动并打印重置时点，等到点后由 3 小时定时器自动续跑或手动执行 `sudo easy_x refresh-ips`；`--json` 的 `quota` 字段给出本轮花费与剩余。 |
 | **Reality 直连回落伪装站** | 核对服务端与客户端时间同步（`timedatectl status`），保持两端时钟偏差在 2 分钟内。 |
 | **订阅返回 403 / 404** | 403 核对 Token，404 核对路径（`/subscribe` 或 `/sub`），执行 `sudo easy_x show` 获取正确链接。 |

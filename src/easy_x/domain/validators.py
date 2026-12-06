@@ -27,7 +27,9 @@ from easy_x.domain.models import (
     VlessXhttpNode,
 )
 
-_SUBSCRIPTION_KEYS: frozenset[str] = frozenset({"allowedTokens", "nodes", "cdnEdgeAddress"})
+_SUBSCRIPTION_KEYS: frozenset[str] = frozenset(
+    {"allowedTokens", "nodes", "cdnEdgeAddress", "cdnGroupName"}
+)
 
 _REALITY_NODE_KEYS: frozenset[str] = frozenset(
     {
@@ -316,6 +318,7 @@ def validate_subscription_config(
     raw: Mapping[str, object],
     local_node_names: Collection[str] = (),
     *,
+    cdn_group_forbidden_names: Collection[str] = (),
     allow_reserved_node_names: bool = False,
 ) -> SubscriptionConfig:
     """Validate an external subscription document and build its immutable model."""
@@ -337,8 +340,19 @@ def validate_subscription_config(
         if not isinstance(address, str):
             raise ValidationError("cdnEdgeAddress must be a string")
         cdn_edge_address = validate_fqdn(address, field_name="cdnEdgeAddress")
+    cdn_group_name: str | None = None
+    if raw.get("cdnGroupName") is not None:
+        group_name = raw["cdnGroupName"]
+        if not isinstance(group_name, str):
+            raise ValidationError("cdnGroupName must be a string")
+        cdn_group_name = validate_local_node_name(group_name, field_name="cdnGroupName")
+        forbidden_lower = {name.lower() for name in cdn_group_forbidden_names}
+        if cdn_group_name.lower() in forbidden_lower:
+            raise ValidationError(f"cdnGroupName collides with a local node: {cdn_group_name}")
     reserved_names = _RESERVED_NODE_NAMES_LOWER
     local_names = {name.lower() for name in local_node_names}
+    if cdn_group_name is not None:
+        local_names.add(cdn_group_name.lower())
     seen_names: set[str] = set()
     nodes: list[ExternalNode] = []
     for index, entry in enumerate(nodes_raw):
@@ -457,6 +471,7 @@ def validate_subscription_config(
         allowed_tokens=allowed_tokens,
         nodes=tuple(nodes),
         cdn_edge_address=cdn_edge_address,
+        cdn_group_name=cdn_group_name,
     )
 
 
