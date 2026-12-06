@@ -67,7 +67,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.25.1"
+DEFAULT_VERSION = "0.26.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -646,14 +646,21 @@ def _cmd_apply(
         on_step=lambda message: io.write(f"{message}\n"),
     )
     if args.json:
-        _write_json(out, {"written_files": list(result.written_files)})
+        _write_json(
+            out,
+            {
+                "written_files": list(result.written_files),
+                "warnings": list(result.warnings),
+            },
+        )
         return 0
     _write_lines(
         out,
         [
             f"已发布产物：{len(result.written_files)} 个"
             if result.written_files
-            else "本地配置已更新（未部署订阅）"
+            else "本地配置已更新（未部署订阅）",
+            *(f"警告：{warning}" for warning in result.warnings),
         ],
     )
     return 0
@@ -808,6 +815,7 @@ def _cmd_edit_sub(
                 ]
                 if isinstance(nodes, list)
                 else [],
+                "warnings": list(result.warnings),
             },
         )
         return 0
@@ -816,6 +824,7 @@ def _cmd_edit_sub(
         [
             f"订阅已更新，产物 {len(result.written_files)} 个",
             f"授权用户名：{', '.join(sorted(tokens))}",
+            *(f"警告：{warning}" for warning in result.warnings),
         ],
     )
     return 0
@@ -1195,7 +1204,9 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_json(sub.add_parser("cdn-traffic-sync", help="采样并执行 CDN 流量保护"))
     _add_json(sub.add_parser("probe-log-apply", help="恢复 GFW 探针日志规则（开机单元调用）"))
     update_parser = _add_json(
-        sub.add_parser("update-core", help="更新核心（Xray 最新版 + 固定版 Caddy）")
+        sub.add_parser(
+            "update-core", help="更新核心（Xray 最新版或锁定版 sing-box + 固定版 Caddy）"
+        )
     )
     update_parser.add_argument("--arch", choices=("amd64", "arm64"))
 

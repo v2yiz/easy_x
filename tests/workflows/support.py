@@ -67,6 +67,7 @@ _RESUME_UUID = "0f0e0d0c-0b0a-4909-8807-060504030201"
 _CAMOUFLAGE_BYTES = b"<html>custom camouflage</html>\n"
 
 _REALITY_STDOUT = f"PrivateKey: {'A' * 43}\nPassword: {'B' * 43}\nHash32: {'c' * 8}\n"
+_SINGBOX_KEYPAIR_STDOUT = f"PrivateKey: {'A' * 43}\nPublicKey: {'B' * 43}\n"
 
 _FINGERPRINT = "ab" * 32
 
@@ -121,6 +122,7 @@ class _Runner:
         self,
         unit_dir: Path,
         xray_config: Path,
+        singbox_config: Path,
         sshd_dropin: Path,
         *,
         store: _Store,
@@ -160,6 +162,7 @@ class _Runner:
         self._ufw_defaults = ufw_defaults
         self._unit_dir = unit_dir
         self._xray_config = xray_config
+        self._singbox_config = singbox_config
         self._sshd_dropin = sshd_dropin
         self._sshd_config = sshd_config
 
@@ -336,6 +339,8 @@ class _Runner:
         binary = Path(args[0]).name
         if binary == "xray" and args[1:] == ("x25519",):
             return CommandResult(0, _REALITY_STDOUT, "")
+        if binary == "sing-box" and args[1:] == ("generate", "reality-keypair"):
+            return CommandResult(0, _SINGBOX_KEYPAIR_STDOUT, "")
         if binary == "curl" and "Content-Type: application/grpc" in args:
             return CommandResult(0, str(self.grpc_probe_status), "")
         return CommandResult(0, "", "")
@@ -367,10 +372,14 @@ class _Runner:
         return ports[0] if ports else _SSHD_DEFAULT_PORT
 
     def _sync_proxy_ports(self, unit: str) -> None:
-        """Mirror a successful xray activation onto the loopback CDN listener."""
-        if unit != "easy_x-xray.service" or not self._xray_config.exists():
+        """Mirror a successful proxy activation onto the loopback CDN listener."""
+        config_path = {
+            "easy_x-xray.service": self._xray_config,
+            "easy_x-singbox.service": self._singbox_config,
+        }.get(unit)
+        if config_path is None or not config_path.exists():
             return
-        config = json.loads(self._xray_config.read_text(encoding="utf-8"))
+        config = json.loads(config_path.read_text(encoding="utf-8"))
         tags = [inbound.get("tag") for inbound in config.get("inbounds", [])]
         if "vless-cdn-in" in tags:
             self.listen_ports.add(PORT_LOCAL_CDN_BACKEND)
@@ -709,6 +718,9 @@ class _Cores:
     def install_xray(self, *, arch: str) -> CoreInstallResult:
         return self._install("xray", arch)
 
+    def install_singbox(self, *, arch: str) -> CoreInstallResult:
+        return self._install("sing-box", arch)
+
     def _install(self, core: CoreName, arch: str) -> CoreInstallResult:
         self.calls.append(core)
         if core in self.fail_on:
@@ -761,6 +773,7 @@ class _Host:
         self.runner = _Runner(
             self.paths.systemd_dir,
             self.paths.xray_config,
+            self.paths.singbox_config,
             root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf",
             store=self.store,
             sysctl_file=root / "etc" / "sysctl.d" / "99-easy_x.conf",

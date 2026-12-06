@@ -2,6 +2,7 @@
 
 import ast
 import base64
+import ipaddress
 import json
 import re
 from dataclasses import replace
@@ -23,16 +24,24 @@ from easy_x.renderers import (
     CaddyPaths,
     CamouflageArchetype,
     SubscriptionBundle,
+    build_mihomo_singbox_cdn_yaml,
+    build_mihomo_singbox_reality_yaml,
     build_mihomo_xray_cdn_yaml,
     build_mihomo_xray_reality_yaml,
+    build_singbox_cdn_uri,
+    build_singbox_reality_uri,
     build_xray_cdn_uri,
     build_xray_reality_uri,
+    parse_singbox_reality_keypair_output,
     parse_xray_x25519_output,
     render_caddyfile,
     render_camouflage_site,
+    render_singbox_server_config,
     render_subscription_bundle,
     render_xray_server_config,
     validate_caddyfile,
+    validate_singbox_client_config,
+    validate_singbox_server_config,
     validate_xray_server_config,
 )
 
@@ -951,3 +960,133 @@ def test_subscription_rejects_a_secret_hidden_in_the_base64_product() -> None:
     )
     with pytest.raises(ConfigError):
         render_subscription_bundle(polluted, mihomo_template=_template("mihomo.yaml"))
+
+
+def test_mode4_singbox_server_uris_subscription_and_caddy() -> None:
+    kp = parse_singbox_reality_keypair_output(
+        f"PrivateKey: {'a' * 43}\nPublicKey: {_PBK}\n"
+    )
+    assert kp.public_key == _PBK
+    state = _state("reality-cloudflare-singbox")
+    spec = get_topology(state.protocol)
+    assert spec.mode_number == 4
+    assert spec.proxy_core == "sing-box"
+    assert spec.cdn_transport == "httpupgrade"
+    server_cfg = render_singbox_server_config(state)
+    validate_singbox_server_config(server_cfg, spec=spec)
+    validate_singbox_server_config(
+        render_singbox_server_config(state, blocked=True), spec=spec, blocked=True
+    )
+    assert "security=reality" in build_singbox_reality_uri(state)
+    cdn_uri = build_singbox_cdn_uri(state)
+    assert "type=httpupgrade" in cdn_uri and "alpn=http%2F1.1" in cdn_uri
+    assert "support-x25519mlkem768" not in build_mihomo_singbox_reality_yaml(state)
+    cdn_yaml = build_mihomo_singbox_cdn_yaml(state)
+    assert "v2ray-http-upgrade: true" in cdn_yaml and "- http/1.1" in cdn_yaml
+    mihomo_tpl = _template("mihomo.yaml")
+    singbox_tpl = _template("singbox.json")
+    bundle = render_subscription_bundle(
+        state, mihomo_template=mihomo_tpl, singbox_template=singbox_tpl
+    )
+    assert set(bundle.files) == {
+        "base64.txt",
+        "base64-all.txt",
+        "mihomo.yaml",
+        "mihomo-all.yaml",
+        "singbox.json",
+        "singbox-all.json",
+    }
+    assert ("xhttp-ext", "xhttp 传输") in bundle.excluded_singbox_nodes
+    assert ("legacy-ext", "客户端指纹不受支持") in bundle.excluded_singbox_nodes
+    default_sb = json.loads(bundle.files["singbox.json"].decode("utf-8"))
+    all_sb = json.loads(bundle.files["singbox-all.json"].decode("utf-8"))
+    validate_singbox_client_config(default_sb)
+    validate_singbox_client_config(all_sb)
+    urltest = next(o for o in default_sb["outbounds"] if o["type"] == "urltest")
+    assert (
+        urltest["interval"] == "3m"
+        and urltest["tolerance"] == 30
+        and urltest["idle_timeout"] == "14m"
+    )
+    assert default_sb["route"]["default_domain_resolver"] == "dns-cn"
+    assert all(s["tag"] != "dns-dnspod" for s in default_sb["dns"]["servers"])
+    assert len(urltest["outbounds"]) == 6
+    assert "opt-reality-ext" not in [o["tag"] for o in default_sb["outbounds"]]
+    assert "opt-reality-ext" in [o["tag"] for o in all_sb["outbounds"]]
+    fakeip_cidr = next(
+        s["inet4_range"] for s in default_sb["dns"]["servers"] if s["type"] == "fakeip"
+    )
+    tun_cidrs = next(i["address"] for i in default_sb["inbounds"] if i["tag"] == "tun-in")
+    fakeip_net = ipaddress.ip_network(fakeip_cidr, strict=False)
+    for addr in tun_cidrs:
+        assert not fakeip_net.overlaps(ipaddress.ip_network(addr, strict=False))
+    mihomo_range = re.search(r"^\s*fake-ip-range:\s*([^\s#]+)", mihomo_tpl, re.M)
+    assert mihomo_range is not None
+    assert not fakeip_net.overlaps(ipaddress.ip_network(mihomo_range.group(1), strict=False))
+    caddy = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(caddy, state=state)
+    assert "/singbox.json" in caddy and "/singbox-all.json" in caddy
+    assert "startsWith('sfa (sing-box ')" in caddy
+    assert "h2c://" not in caddy and "reverse_proxy 127.0.0.1:10086" in caddy
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+@pytest.mark.parametrize("subscription_ok", [True, False])
+def test_mode4_caddyfile_matrix_and_without_subscription(
+    blocked: bool, subscription_ok: bool
+) -> None:
+    state = _state("reality-cloudflare-singbox")
+    content = render_caddyfile(
+        state, _caddy_paths(), blocked=blocked, subscription_ok=subscription_ok
+    )
+    validate_caddyfile(
+        content, state=state, blocked=blocked, subscription_ok=subscription_ok
+    )
+    assert ("reverse_proxy 127.0.0.1:10086" in content) is (not blocked)
+    assert "h2c://" not in content
+    if subscription_ok:
+        assert "/singbox.json" in content
+        assert "/singbox-all.json" in content
+    else:
+        assert "/singbox.json" not in content
+
+    no_sub = _no_sub_state("reality-cloudflare-singbox")
+    no_sub_caddy = render_caddyfile(no_sub, _caddy_paths(), blocked=blocked)
+    validate_caddyfile(no_sub_caddy, state=no_sub, blocked=blocked)
+    assert "@easy_x_sub" not in no_sub_caddy
+    assert "/singbox.json" not in no_sub_caddy
+    assert no_sub_caddy.count("bind 127.0.0.1") == 2
+
+
+def test_singbox_server_validation_rejects_tampering() -> None:
+    spec = get_topology("reality-cloudflare-singbox")
+    state = _state("reality-cloudflare-singbox")
+    # 服务端上游必须钉死在海外单源：客户端用阿里 DoH，两端不得统一。
+    pinned = render_singbox_server_config(state)
+    assert pinned["dns"] == {
+        "servers": [{"type": "udp", "tag": "easy_x-ipv4-primary", "server": "8.8.8.8"}],
+        "strategy": "ipv4_only",
+    }
+    pinned_route = pinned["route"]
+    assert isinstance(pinned_route, dict)
+    assert pinned_route["default_domain_resolver"] == "easy_x-ipv4-primary"
+    bad_dns = render_singbox_server_config(state)
+    bad_dns["dns"] = {"servers": [{"type": "udp", "server": "8.8.8.8"}], "strategy": "prefer_ipv4"}
+    with pytest.raises(ConfigError):
+        validate_singbox_server_config(bad_dns, spec=spec)
+    bad_route = render_singbox_server_config(state)
+    route = bad_route["route"]
+    assert isinstance(route, dict)
+    route["rules"] = [{"ip_is_private": True, "action": "reject"}]
+    with pytest.raises(ConfigError):
+        validate_singbox_server_config(bad_route, spec=spec)
+    # 服务端上游不得换成国内 DoH：客户端用 223.5.5.5，服务端必须留在海外出口（ECS 就近调度）。
+    domestic_dns = render_singbox_server_config(state)
+    dns_section = domestic_dns["dns"]
+    assert isinstance(dns_section, dict)
+    upstream_servers = dns_section["servers"]
+    assert isinstance(upstream_servers, list)
+    upstream_servers[0]["type"] = "https"
+    upstream_servers[0]["server"] = "223.5.5.5"
+    with pytest.raises(ConfigError):
+        validate_singbox_server_config(domestic_dns, spec=spec)

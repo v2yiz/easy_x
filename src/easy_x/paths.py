@@ -80,6 +80,14 @@ class PathLayout:
         return self.etc_dir / "xray" / "config.json"
 
     @property
+    def singbox_bin(self) -> Path:
+        return self.etc_dir / "sing-box" / "sing-box"
+
+    @property
+    def singbox_config(self) -> Path:
+        return self.etc_dir / "sing-box" / "config.json"
+
+    @property
     def caddy_bin(self) -> Path:
         return self.etc_dir / "caddy" / "caddy"
 

@@ -60,6 +60,13 @@ REALITY_PUBLIC_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{43}=?\Z")
 XRAY_RELEASE_BASE = "https://github.com/XTLS/Xray-core/releases/download"
 XRAY_LATEST_RELEASE_URL = "https://github.com/XTLS/Xray-core/releases/latest"
 
+SINGBOX_RELEASE_BASE = "https://github.com/SagerNet/sing-box/releases/download"
+SINGBOX_VERSION = "1.14.4"
+SINGBOX_SHA256: Mapping[str, str] = {
+    "amd64": "699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968",
+    "arm64": "436441f76ee2f7fe21b5b2d426d3cb261a480455a704865789ad533e4273ec26",
+}
+
 CADDY_RELEASE_BASE = "https://github.com/caddyserver/caddy/releases/download"
 CADDY_VERSION = "2.11.9"
 CADDY_SHA512: Mapping[str, str] = {

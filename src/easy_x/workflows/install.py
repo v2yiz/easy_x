@@ -42,6 +42,7 @@ from easy_x.ports.cloud import DnsRecord
 from easy_x.renderers import (
     CamouflageArchetype,
     RealityKeypair,
+    parse_singbox_reality_keypair_output,
     parse_xray_x25519_output,
     render_camouflage_site,
 )
@@ -566,17 +567,31 @@ def run_install(
             progress = journal.record_local_step(progress, "core_services")
             container.core_installer.install_caddy(arch=request.arch)
             notify("已完成：Caddy 安装")
-            container.core_installer.install_xray(arch=request.arch)
-            notify("已完成：Xray 安装")
+            if spec.proxy_core == "sing-box":
+                container.core_installer.install_singbox(arch=request.arch)
+                notify("已完成：sing-box 安装")
+            else:
+                container.core_installer.install_xray(arch=request.arch)
+                notify("已完成：Xray 安装")
             # --- state document ---------------------------------------------------
             private_key: SecretStr | None = None
             if spec.direct_reality:
-                key_result = container.runner.run([str(paths.xray_bin), "x25519"])
+                key_bin = paths.singbox_bin if spec.proxy_core == "sing-box" else paths.xray_bin
+                key_cmd = (
+                    [str(key_bin), "generate", "reality-keypair"]
+                    if spec.proxy_core == "sing-box"
+                    else [str(key_bin), "x25519"]
+                )
+                key_result = container.runner.run(key_cmd)
                 if key_result.returncode != 0:
                     raise ExternalCommandError(
-                        f"{paths.xray_bin} 生成 Reality 密钥失败，退出码 {key_result.returncode}"
+                        f"{key_bin} 生成 Reality 密钥失败，退出码 {key_result.returncode}"
                     )
-                keypair: RealityKeypair = parse_xray_x25519_output(key_result.stdout)
+                keypair: RealityKeypair = (
+                    parse_singbox_reality_keypair_output(key_result.stdout)
+                    if spec.proxy_core == "sing-box"
+                    else parse_xray_x25519_output(key_result.stdout)
+                )
                 private_key = keypair.private_key
                 identity = replace(
                     identity,
@@ -736,7 +751,11 @@ def run_install(
                         container.proxy_unit(state),
                         container.systemd.render_service_unit(
                             description=f"easy_x {spec.proxy_core}",
-                            exec_start=f"{paths.xray_bin} run -c {paths.xray_config}",
+                            exec_start=(
+                                f"{paths.singbox_bin} run -c {paths.singbox_config}"
+                                if spec.proxy_core == "sing-box"
+                                else f"{paths.xray_bin} run -c {paths.xray_config}"
+                            ),
                         ),
                     ),
                     (
@@ -874,5 +893,10 @@ def run_install(
         state=state,
         subscription=subscription,
         retained_cloud_inventory=progress.retained_cloud_inventory,
-        warnings=(*init_result.warnings, *cloud.warnings, *local_warnings),
+        warnings=(
+            *init_result.warnings,
+            *cloud.warnings,
+            *local_warnings,
+            *subscription.warnings,
+        ),
     )

@@ -8,7 +8,8 @@
 | :--- | :--- | :--- |
 | **模式 1 纯 Reality** | Zone Read + DNS Edit | — |
 | **模式 2 Reality + CloudFront** | Zone Read + DNS Edit | AWS IAM 访问密钥 |
-| **模式 3 Reality + CloudFlare** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | 仅 Cloudflare API Token |
+| **模式 3 Reality + CloudFlare (Xray)** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | 仅 Cloudflare API Token |
+| **模式 4 Reality + CloudFlare (sing-box)** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | 仅 Cloudflare API Token |
 
 > [!NOTE]
 > 订阅访问密码在 `easy_x install` 交互中生成或输入：回车自动生成单用户 Token；多用户可直接粘贴 `{"user1": "token1", "user2": "token2"}`（用户名 1–64 位字母/数字/`._-`，Token 8–128 位字母/数字/`._~-`）。安装后通过 `sudo easy_x edit-sub` 管理用户 Token。
@@ -53,7 +54,7 @@
 - 所有模式均使用同一 Cloudflare Zone 下的一级子域名（如 `node.example.com`、`sub.example.com`）。
 - **模式 1**：部署订阅时需 2 个子域名（直连域名 + 订阅域名）；仅输出节点时需 1 个直连域名。
 - **模式 2**：需 2 个子域名（直连域名 + 订阅/CloudFront 节点域名），回源默认复用直连域名。
-- **模式 3**：需 2 个子域名（直连域名 + 橙云节点域名）；部署订阅时订阅链接同样走该橙云节点域名。
+- **模式 3 / 模式 4**：需 2 个子域名（直连域名 + 橙云节点域名）；部署订阅时订阅链接同样走该橙云节点域名。
 - 所有相关子域名 DNS 记录均由 `easy_x` 自动创建与维护；若存在旧记录，安装时可按终端提示确认接管。
 
 ## 2. Cloudflare API Token 准备（全模式）
@@ -66,8 +67,8 @@
 | :--- | :--- | :--- |
 | `Zone / Zone / Read` | 全模式 (1–4) | 读取目标 Zone 状态与 ID |
 | `DNS / Zone / Edit` | 全模式 (1–4) | 管理 A、CNAME、NS 及证书验证记录 |
-| `Zone Settings / Zone / Read` | 模式 3 | 校验 Zone SSL/TLS 为 `Full (strict)` |
-| `Transform Rules / Zone / Edit` | 模式 3 | 配置 `X-Easy-X-Origin-Key` 请求头规则 |
+| `Zone Settings / Zone / Read` | 模式 3 / 模式 4 | 校验 Zone SSL/TLS 为 `Full (strict)` |
+| `Transform Rules / Zone / Edit` | 模式 3 / 模式 4 | 配置 `X-Easy-X-Origin-Key` 请求头规则 |
 
 Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc/easy_x/cloudflare.token`。
 
@@ -80,12 +81,12 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
 
 ![Cloudflare Token Zone policy 配置示意图](img/cloudflare/cloudflare-api-token-easy-x.svg)
 
-### 2.3 Cloudflare 控制台必选项（模式 3）
+### 2.3 Cloudflare 控制台必选项（模式 3 / 模式 4）
 
-模式 3 经 Cloudflare 橙云代理 VLESS XHTTP 流量，安装前请在目标 Zone 控制台确认以下两项设置（`easy_x` 不修改 Zone 级开关）：
+模式 3 与模式 4 均经 Cloudflare 橙云代理流量，安装前请在目标 Zone 控制台确认以下设置（`easy_x` 不修改 Zone 级开关）：
 
-1. **SSL/TLS → Overview**：将加密模式设为 **Full (strict)**（安装与 `apply-cloud` 会自动校验）。
-2. **Network → gRPC**：将开关设为 **On**（新域名默认关闭；关闭状态下 Cloudflare 会直接对 XHTTP 流式请求返回 `403`，公网验收阶段会通过 HTTP/2 gRPC 探活校验并提示，使用 `--verify-public` 时若未开启会导致本次安装验收失败并回滚；若 Zone 启用了严格 WAF / Bot Fight 规则，建议为 `/__easy_x_404_check__` 放行或跳过相应规则以免误拦探活，具体动作可用性视套餐而定）。
+1. **SSL/TLS → Overview**（模式 3 / 模式 4 必选）：将加密模式设为 **Full (strict)**（安装与 `apply-cloud` 会自动校验）。
+2. **Network → gRPC**（仅模式 3 必选；模式 4 采用 HTTPUpgrade，无需开启）：将开关设为 **On**（新域名默认关闭；关闭状态下 Cloudflare 会直接对 XHTTP 流式请求返回 `403`，公网验收阶段会通过 HTTP/2 gRPC 探活校验并提示，使用 `--verify-public` 时若未开启会导致本次安装验收失败并回滚；若 Zone 启用了严格 WAF / Bot Fight 规则，建议为 `/__easy_x_404_check__` 放行或跳过相应规则以免误拦探活，具体动作可用性视套餐而定）。
 
 ## 3. AWS 凭证准备（模式 2）
 

@@ -28,7 +28,12 @@ from easy_x.domain.validators import (
     validate_subscription_domain_conflict,
 )
 from easy_x.ports.cloud import DnsRecord
-from easy_x.renderers import build_xray_cdn_uri, build_xray_reality_uri
+from easy_x.renderers import (
+    build_singbox_cdn_uri,
+    build_singbox_reality_uri,
+    build_xray_cdn_uri,
+    build_xray_reality_uri,
+)
 from easy_x.workflows._common import (
     converge_cloudfront_distribution,
     ensure_probe_log_ready,
@@ -518,8 +523,12 @@ def update_cores(container: ServiceContainer, *, arch: str = "amd64") -> tuple[s
     """Install the pinned Caddy release and the topology's proxy core, then restart both."""
     with container.lock.acquire(container.paths.runtime_write_lock):
         state = StateStore(container.fs, container.paths).load_state()
+        spec = get_topology(state.protocol)
         versions = [container.core_installer.install_caddy(arch=arch).version]
-        versions.append(container.core_installer.install_xray(arch=arch).version)
+        if spec.proxy_core == "sing-box":
+            versions.append(container.core_installer.install_singbox(arch=arch).version)
+        else:
+            versions.append(container.core_installer.install_xray(arch=arch).version)
         # 两个单元都没有 ExecReload，所以这里真的是重启：新二进制的字节才会被进程加载。
         container.systemd.reload_or_restart(container.proxy_unit(state))
         container.systemd.reload_or_restart(CADDY_UNIT)
@@ -559,18 +568,21 @@ def get_show_info(container: ServiceContainer) -> ShowSummary:
             username: f"https://{host}/subscribe?token={secret.reveal()}"
             for username, secret in sorted(state.subscription_config.allowed_tokens.items())
         }
+    use_singbox = spec.proxy_core == "sing-box"
+    build_reality = build_singbox_reality_uri if use_singbox else build_xray_reality_uri
+    build_cdn = build_singbox_cdn_uri if use_singbox else build_xray_cdn_uri
     uris: list[str] = []
     if spec.direct_reality:
-        uris.append(build_xray_reality_uri(state))
+        uris.append(build_reality(state))
     if spec.cdn_provider != "none":
-        uris.append(build_xray_cdn_uri(state))
+        uris.append(build_cdn(state))
         if (
             spec.cdn_provider == "cloudflare"
             and state.deploy_subscription
             and state.cf_node_prefix is not None
         ):
             uris.extend(
-                build_xray_cdn_uri(state, server_override=domain, name_override=name)
+                build_cdn(state, server_override=domain, name_override=name)
                 for name, domain in fixed_cdn_endpoints(state.cf_node_prefix)
             )
     return ShowSummary(protocol=state.protocol, subscription_urls=urls, node_uris=tuple(uris))

@@ -20,6 +20,12 @@ _SUB_HEADERS = (
     'X-Content-Type-Options "nosniff"',
     'X-Robots-Tag "noindex, nofollow, noarchive"',
 )
+_SINGBOX_FLAGS = ("singbox", "sing-box")
+_SINGBOX_UA_CLIENTS = ("sfa", "sfi", "sfm", "sft", "sfw", "sfl")
+_SINGBOX_UA_EXPR = " || ".join(
+    f"{{http.request.header.User-Agent}}.lowerAscii().startsWith('{client} (sing-box ')"
+    for client in _SINGBOX_UA_CLIENTS
+)
 _YAML_FLAGS = ("clash", "mihomo", "meta", "stash", "yaml")
 _BASE64_FLAGS = ("base64", "uri", "v2ray", "shadowrocket")
 _REWRITE_TARGETS = (
@@ -28,9 +34,15 @@ _REWRITE_TARGETS = (
     "base64.txt",
     "base64-all.txt",
 )
+_SINGBOX_REWRITE_TARGETS = (
+    "singbox.json",
+    "singbox-all.json",
+)
 _SUB_MATCHERS = (
+    "@easy_x_sub_singbox_flag",
     "@easy_x_sub_yaml_flag",
     "@easy_x_sub_base64_flag",
+    "@easy_x_sub_singbox_ua",
     "@easy_x_sub_yaml_ua",
     "@easy_x_sub_all",
 )
@@ -84,10 +96,13 @@ _SUB_ROUTE_UNAVAILABLE = (
 )
 
 _SUB_ROUTE_MATCHERS = (
+    "%(indent)s\t\t@easy_x_sub_singbox_flag expression "
+    "{query.flag}.lowerAscii() in [%(singbox_flags)s]",
     "%(indent)s\t\t@easy_x_sub_yaml_flag expression "
     "{query.flag}.lowerAscii() in [%(yaml_flags)s]",
     "%(indent)s\t\t@easy_x_sub_base64_flag expression "
     "{query.flag}.lowerAscii() in [%(base64_flags)s]",
+    f'%(indent)s\t\t@easy_x_sub_singbox_ua expression "{_SINGBOX_UA_EXPR}"',
     "%(indent)s\t\t@easy_x_sub_yaml_ua expression "
     "{http.request.header.User-Agent}.lowerAscii()"
     ".matches('.*(clash|mihomo|stash|flclash|verge|bettbox).*')",
@@ -133,6 +148,7 @@ _SUB_ABSENT_SNIPPETS: tuple[tuple[str, str], ...] = (
 
 _PROXY_TARGETS: Mapping[str, str] = {
     "ws": "reverse_proxy @",
+    "httpupgrade": "reverse_proxy @",
     "xhttp": "reverse_proxy h2c://@",
 }
 
@@ -286,6 +302,7 @@ def _guarded_site(
             for _, secret in sorted(state.subscription_config.allowed_tokens.items())
         )
         + "]",
+        "singbox_flags": _cel_list(_SINGBOX_FLAGS),
         "yaml_flags": _cel_list(_YAML_FLAGS),
         "base64_flags": _cel_list(_BASE64_FLAGS),
     }
@@ -316,8 +333,11 @@ def _guarded_site(
             lines += _render_template(_SUB_ROUTE_UNAVAILABLE, values)
         else:
             lines += _render_template(_SUB_ROUTE_MATCHERS, values)
+            lines += _singbox_handler("@easy_x_sub_singbox_flag", state, spec, indent)
             lines += _mihomo_handler("@easy_x_sub_yaml_flag", state, indent)
             lines += _base64_handler("@easy_x_sub_base64_flag", indent)
+            if spec.proxy_core == "sing-box":
+                lines += _singbox_handler("@easy_x_sub_singbox_ua", state, spec, indent)
             lines += _mihomo_handler("@easy_x_sub_yaml_ua", state, indent)
             lines += _base64_handler(None, indent)
             lines += _render_template(_SUB_ROUTE_TAIL, values)
@@ -372,6 +392,31 @@ def _camouflage_routes(paths: CaddyPaths, indent: str) -> list[str]:
 
 def _cel_list(values: tuple[str, ...]) -> str:
     return ",".join(f"'{value}'" for value in values)
+
+
+def _singbox_handler(
+    matcher: str, state: State, spec: TopologySpec, indent: str
+) -> list[str]:
+    body = f"{indent}\t\t"
+    if spec.proxy_core != "sing-box":
+        return [
+            f"{body}handle {matcher} {{",
+            f"{body}\trespond 503",
+            f"{body}}}",
+        ]
+    return [
+        f"{body}handle {matcher} {{",
+        f'{body}\theader Content-Type "application/json; charset=utf-8"',
+        f'{body}\theader Content-Disposition "attachment; '
+        f'filename={state.sub_download_name}.json"',
+        f"{body}\thandle @easy_x_sub_all {{",
+        f"{body}\t\trewrite * /singbox-all.json",
+        f"{body}\t}}",
+        f"{body}\thandle {{",
+        f"{body}\t\trewrite * /singbox.json",
+        f"{body}\t}}",
+        f"{body}}}",
+    ]
 
 
 def _mihomo_handler(matcher: str, state: State, indent: str) -> list[str]:
@@ -456,6 +501,18 @@ def validate_caddyfile(
             normalized = " ".join(subscription.split())
             for snippet, message in (*_SUB_BLOCK_SNIPPETS, *_NORMALIZED_SUB_SNIPPETS):
                 _expect(snippet in subscription or snippet in normalized, message)
+            if spec.proxy_core == "sing-box":
+                for target in _SINGBOX_REWRITE_TARGETS:
+                    _expect(
+                        f"/{target}" in subscription,
+                        f"订阅处理器缺少 sing-box 重写目标：/{target}",
+                    )
+            else:
+                for target in _SINGBOX_REWRITE_TARGETS:
+                    _expect(
+                        f"/{target}" not in subscription,
+                        f"非 sing-box 模式不得暴露：/{target}",
+                    )
             _expect(
                 "@easy_x_sub_ios" not in subscription and "mihomo-ios" not in subscription,
                 "Caddyfile 不得保留已移除的 iOS 订阅分支",

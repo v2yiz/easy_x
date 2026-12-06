@@ -22,6 +22,8 @@ from easy_x.domain.models import (
     InstallIdentity,
     SecretStr,
     State,
+    SubscriptionConfig,
+    VlessXhttpNode,
 )
 from easy_x.domain.topology import ProtocolId, get_topology, required_listen_ports
 from easy_x.workflows import (
@@ -61,7 +63,7 @@ def test_install_every_topology_end_to_end(tmp_path: Path, protocol: ProtocolId)
 
     assert host.paths.caddy_config.exists()
     assert host.container.proxy_config_path(result.state).exists()
-    expected_products = 4
+    expected_products = 6 if get_topology(protocol).proxy_core == "sing-box" else 4
     assert len(_subscription_products(host)) == expected_products
     assert (host.paths.systemd_dir / "easy_x-caddy.service").exists()
     assert (host.paths.systemd_dir / host.container.proxy_unit(result.state)).exists()
@@ -657,3 +659,63 @@ def test_install_rejects_conflicting_init_options_on_initialized_host(tmp_path: 
 
     assert "--force" not in str(excinfo.value)
     assert not host.paths.state_file.exists()
+
+
+def test_install_mode4_singbox_wires_unit_caddy_check_and_warnings(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    sub_cfg = SubscriptionConfig(
+        allowed_tokens={"alice": SecretStr("alice-token-1234")},
+        nodes=(
+            VlessXhttpNode(
+                name="ext-xhttp",
+                host="x.example.com",
+                uuid=_RESUME_UUID,
+                sni="x.example.com",
+                path="/xhttp",
+            ),
+        ),
+    )
+    result = _install(
+        host,
+        ProtocolId.REALITY_CLOUDFLARE_SINGBOX,
+        subscription_config=sub_cfg,
+    )
+
+    unit_file = host.paths.systemd_dir / "easy_x-singbox.service"
+    assert unit_file.exists()
+    unit_text = unit_file.read_text(encoding="utf-8")
+    assert f"{host.paths.singbox_bin} run -c {host.paths.singbox_config}" in unit_text
+    assert not (host.paths.systemd_dir / "easy_x-xray.service").exists()
+    assert _subscription_products(host) == [
+        "base64-all.txt",
+        "base64.txt",
+        "mihomo-all.yaml",
+        "mihomo.yaml",
+        "singbox-all.json",
+        "singbox.json",
+    ]
+    caddyfile = host.paths.caddy_config.read_text(encoding="utf-8")
+    assert "/singbox.json" in caddyfile
+    assert "/singbox-all.json" in caddyfile
+    assert "reverse_proxy 127.0.0.1:10086" in caddyfile
+    assert "h2c://" not in caddyfile
+    check_calls = [
+        call
+        for call in host.runner.calls
+        if Path(call[0]).name == "sing-box" and call[1:3] == ("check", "-c")
+    ]
+    # 服务端配置 1 次 + singbox.json / singbox-all.json 各 1 次。
+    assert len(check_calls) == 3
+    assert any("ext-xhttp" in warning and "xhttp" in warning for warning in result.warnings)
+
+
+def test_install_mode4_singbox_check_failure_aborts_and_rolls_back(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.runner.fail_matches.append("sing-box check -c")
+
+    with pytest.raises(ConfigError, match="sing-box check"):
+        _install(host, ProtocolId.REALITY_CLOUDFLARE_SINGBOX)
+
+    assert not host.paths.state_file.exists()
+    assert not host.paths.singbox_config.exists()
+    assert not host.paths.singbox_bin.exists()

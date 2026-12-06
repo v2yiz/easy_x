@@ -35,6 +35,7 @@ _SITE_PORTS: Mapping[ProtocolId, int] = {
     ProtocolId.REALITY: PORT_LOCAL_REALITY_CAMOUFLAGE,
     ProtocolId.REALITY_CLOUDFRONT: PORT_LOCAL_REALITY_CAMOUFLAGE,
     ProtocolId.REALITY_CLOUDFLARE: PORT_LOCAL_REALITY_CAMOUFLAGE,
+    ProtocolId.REALITY_CLOUDFLARE_SINGBOX: PORT_LOCAL_REALITY_CAMOUFLAGE,
 }
 
 # 端口就绪与 systemd 的 active 不同步：Type=simple 的单元一 fork 就报 active，监听是随后才绑上的。

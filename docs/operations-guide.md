@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.25.1 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.26.0 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`。
@@ -21,7 +21,7 @@ sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/m
 
 ### 1.2 `apply`：重建本机配置
 
-根据 `/etc/easy_x/state.json` 重新渲染并原子生效 Xray、Caddy、防火墙探测规则与订阅产物：
+根据 `/etc/easy_x/state.json` 重新渲染并原子生效代理核心（Xray 或 sing-box）、Caddy、防火墙探测规则与订阅产物：
 
 ```bash
 sudo easy_x apply
@@ -44,9 +44,9 @@ sudo easy_x apply-cloud
 
 - **模式 1**：同步直连与订阅域名的灰云 `A` 记录。
 - **模式 2**：同步回源 `A` 记录，以云端现状收敛 ACM 证书与 CloudFront 分发（等待 `Deployed`，上限 900 秒）并更新订阅 `CNAME`。
-- **模式 3**：校验 Zone SSL/TLS 为 `Full (strict)`，同步橙云 `A` 记录与 `X-Easy-X-Origin-Key` Transform Rule。
+- **模式 3 / 模式 4**：校验 Zone SSL/TLS 为 `Full (strict)`，同步橙云 `A` 记录与 `X-Easy-X-Origin-Key` Transform Rule。
 
-收敛完成后自动执行公网探活验收（订阅模式校验无效 Token 返回 `403`，单节点模式校验未知路径返回 `404`；模式 3 另经 HTTP/2 探活验证 Cloudflare **Network → gRPC** 已开启）。
+收敛完成后自动执行公网探活验收（订阅模式校验无效 Token 返回 `403`，单节点模式校验未知路径返回 `404`；模式 3 另经 HTTP/2 探活验证 Cloudflare **Network → gRPC** 已开启，模式 4 免开 gRPC）。
 
 ## 2. 常用命令速查表
 
@@ -64,7 +64,7 @@ sudo easy_x apply-cloud
 | `sudo easy_x hellogfw` | 分析 TCP `443` 主动探测日志（`--log-file` 与 `-h` 免 root） |
 | `sudo easy_x cdn-traffic-sync` | （模式 2）采样流量计数器并同步熔断状态 |
 | `sudo easy_x upgrade [--ref <ref>]` | 更新 `easy_x` 代码与启动器 |
-| `sudo easy_x update-core` | 更新最新版 Xray 与锁定版 Caddy `2.11.9` 并重启 |
+| `sudo easy_x update-core` | 更新当前拓扑代理核心（最新版 Xray 或锁定版 sing-box `1.14.4`）与锁定版 Caddy `2.11.9` 并重启 |
 | `sudo easy_x tcp-resume` | 重启进入 6.12+ 内核后完成 Skyline Speeder 安装 |
 | `sudo easy_x cleanup-partial` | 清理未完成安装的本机残留并列出云端资源清单 |
 | `sudo easy_x purge-cloud [--zone <fqdn> \| --all]` | 无本地状态时清理 `easy_x` 归属的云端资源 |
@@ -105,7 +105,8 @@ sudo easy_x apply-cloud
 
 | 单元 | 作用 |
 | :--- | :--- |
-| `easy_x-xray.service` | Xray Core 代理核心（`/etc/easy_x/xray/config.json`） |
+| `easy_x-xray.service` | （模式 1–3）Xray Core 代理核心（`/etc/easy_x/xray/config.json`） |
+| `easy_x-singbox.service` | （模式 4）sing-box `1.14.4` 代理核心（`/etc/easy_x/sing-box/config.json`） |
 | `easy_x-caddy.service` | Caddy 订阅、回源与伪装站（`/etc/easy_x/caddy/Caddyfile`） |
 | `easy_x-certbot-renew.timer` | 每周自动执行 `easy_x renew-cert` 续期证书 |
 | `easy_x-cdn-traffic-guard.timer` | （模式 2）每 15 秒采样 CDN 流量并同步熔断状态 |
@@ -114,7 +115,7 @@ sudo easy_x apply-cloud
 实时查看日志：
 
 ```bash
-sudo journalctl -u easy_x-xray -u easy_x-caddy -u easy_x-cdn-traffic-guard -f
+sudo journalctl -u easy_x-xray -u easy_x-singbox -u easy_x-caddy -u easy_x-cdn-traffic-guard -f
 ```
 
 ### 4.2 证书续期
@@ -123,7 +124,7 @@ sudo journalctl -u easy_x-xray -u easy_x-caddy -u easy_x-cdn-traffic-guard -f
 sudo easy_x renew-cert
 ```
 
-- **模式 1 / 模式 3**：通过 Certbot DNS-01 分别续期 `easy_x`（直连域名）与 `easy_x-cdn`（订阅/橙云域名）两张隔离证书。
+- **模式 1 / 模式 3 / 模式 4**：通过 Certbot DNS-01 分别续期 `easy_x`（直连域名）与 `easy_x-cdn`（订阅/橙云域名）两张隔离证书。
 - **模式 2**：续期源站 `easy_x` 证书并重载 Caddy；边缘证书由 AWS ACM 自动续期。
 
 ## 5. 订阅与多用户管理
@@ -141,10 +142,10 @@ sudo easy_x edit-sub                            # 交互式修改订阅/节点�
 sudo easy_x edit-sub --config-file sub.json     # 仅从 JSON 文件更新订阅配置（保留当前订阅名与节点名）
 ```
 
-- **配置结构**：顶层支持 `allowedTokens`（用户名到 Token 映射）、`nodes`（外部 VLESS 节点列表，模板见 `src/easy_x/templates/aggregation.example.json`）、模式 2 可选的 `cdnEdgeAddress` 及模式 3 可选的 `cdnGroupName`（自定义 Mihomo 隐藏均载组显示名，缺省沿用安装时填写的 `cf_node_prefix`）。
+- **配置结构**：顶层支持 `allowedTokens`（用户名到 Token 映射）、`nodes`（外部 VLESS 节点列表，模板见 `src/easy_x/templates/aggregation.example.json`）、模式 2 可选的 `cdnEdgeAddress` 及模式 3/4 可选的 `cdnGroupName`（自定义 Mihomo 隐藏均载组 / sing-box `urltest` 组显示名，缺省沿用安装时填写的 `cf_node_prefix`）。
 - **可选节点**：节点配置 `"optional": true` 时仅出现在 `&node=all` 订阅中；缺省字段默认 `port=443`、`udp=true`、`fp=chrome`。
 - **旧配置重名自愈**：升级后新增的内置节点名（如 `edge-Visa-SG`）与旧 `nodes` 里的外部节点重名时，`apply`、`show` 等命令仍会因重名直接拒绝加载 `state.json`；此时用 `edit-sub` 把该外部节点改名或删掉再发布即可，无需手改 `state.json`（新配置仍走完整严格校验）。交互式 `edit-sub` 问完节点名称后会先打印检测到的重名项（外部聚合节点与 `cdnGroupName`），按提示在下方 JSON 里一并改名或删除；这里只提示不拦截，因为“同名外部节点改名或删除”本来就要在同一轮 JSON 里完成。
-- **模式 3 节点构成**：客户端拿到的是 1 个直连节点、1 个单 CDN 节点（`cf_node_prefix`）与 6 个固定大厂 Cloudflare 边缘接入域（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`）。Mihomo 订阅 `PROXY` 组精简为 **1 直连 + 1 隐藏均载组**（那 6 个大厂域按连接 `round-robin` 轮询，面板不展开子组；组名默认沿用 `cf_node_prefix`，可通过 `edit-sub` 的 `cdnGroupName` 自定义；未自定义 `cdnGroupName` 时，修改 CDN 节点名会同步变更该均载组名，客户端需重新选择对应分组；另保留已配置的外部聚合节点），单 CDN 节点不进 Mihomo `PROXY`；Base64 订阅没有分组与均载语义，把这 8 个节点平铺成链接列表。第三方域若迁出橙云则对应节点失效，属预期；升级后原选旧分组名的客户端请在面板重选对应的均载组。
+- **模式 3 / 模式 4 节点构成**：客户端拿到的是 1 个直连节点、1 个单 CDN 节点（`cf_node_prefix`）与 6 个固定大厂 Cloudflare 边缘接入域（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`）。Mihomo 订阅 `PROXY` 组精简为 **1 直连 + 1 隐藏均载组**（那 6 个大厂域按连接 `round-robin` 轮询，面板不展开子组；组名默认沿用 `cf_node_prefix`，可通过 `edit-sub` 的 `cdnGroupName` 自定义；未自定义 `cdnGroupName` 时，修改 CDN 节点名会同步变更该均载组名，客户端需重新选择对应分组；另保留已配置的外部聚合节点），单 CDN 节点不进 Mihomo `PROXY`；Base64 订阅没有分组与均载语义，把这 8 个节点平铺成链接列表。模式 4 额外生成 `singbox.json` / `singbox-all.json`，将 6 个固定大厂域放进 `urltest` 组（`3m` / `30ms` 容差 / `14m` 空闲超时）；若外部聚合节点使用 `xhttp` 或 sing-box 不支持的 uTLS 指纹，发布时会自动从 sing-box 订阅中排除并在终端告警提示。第三方域若迁出橙云则对应节点失效，属预期；升级后原选旧分组名的客户端请在面板重选对应的均载组。
 - **路径与鉴权**：`/subscribe` 与 `/sub` 校验 Token（非法返回 `403`），其余路径返回 `404`。
 
 ## 6. CDN 流量保护（模式 2）
@@ -201,6 +202,7 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 | **CloudFront 返回 502** | 检查安全组 TCP `443` 放行，执行 `sudo easy_x renew-cert` 核对源站证书。 |
 | **CDN 回源返回 503** | 触发本机月度流量熔断，执行 `sudo easy_x status` 查看配额，日常先切换至直连节点。 |
 | **模式 3 CDN 节点连不上 / gRPC 探活报 403 或 405** | 报 `403` 时先确认 Cloudflare 控制台 **Network → gRPC** 已设为 **On**，已开启仍报 403 则为安全规则拦截（WAF / Bot Fight / 速率限制），可为 `/__easy_x_404_check__` 放行或跳过相应规则；报 `405` 时说明未收到源站头注入，执行 `sudo easy_x apply-cloud` 重建 Transform Rule 并复核。 |
+| **模式 4 CDN 节点连不上或 sing-box 订阅返回 503** | 模式 4 走 VLESS HTTPUpgrade（无需开启 gRPC），核对 Cloudflare SSL/TLS 为 `Full (strict)`，执行 `sudo easy_x apply-cloud` 确认 Transform Rule 已生效；查看 `sudo journalctl -u easy_x-singbox -n 50` 确认 10086 监听正常；非模式 4 节点请求 `&flag=singbox` 返回 `503` 属预期。 |
 | **模式 3 `stream-up` 测速大面积超时或体验变慢** | 受 mihomo `#2772` 影响，`stream-up` 节点延迟测试可能超时：模式 3 均载组（`round-robin`）会跳过超时节点轮询，全部判死时退化至首个成员。上线后切到该均载组并通过客户端连接日志或测速确认可用（该组默认 `hidden: true`，如需在面板逐个查看 6 个大厂节点延迟，可临时去掉 `hidden: true` 观察后再加回）；若异常，优先在仓库或安装目录 `/usr/local/lib/easy_x/src/easy_x/renderers/subscription.py` 的 `render_subscription_bundle` 里给隐藏均载组（`strategy: round-robin` 那一段）增加 `timeout: 8000` 并执行 `sudo easy_x apply` 重新发布；仍不行或体感变慢时，将 `/usr/local/lib/easy_x/src/easy_x/renderers/xray_server.py`（或仓库对应文件）中的 `_XHTTP_CLIENT_MODE` 单点改回 `"auto"` 并执行 `sudo easy_x apply`（无需改动服务端）。 |
 | **Reality 直连回落伪装站** | 核对服务端与客户端时间同步（`timedatectl status`），保持两端时钟偏差在 2 分钟内。 |
 | **订阅返回 403 / 404** | 403 核对 Token，404 核对路径（`/subscribe` 或 `/sub`），执行 `sudo easy_x show` 获取正确链接。 |

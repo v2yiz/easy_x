@@ -15,6 +15,9 @@ from easy_x.domain.constants import (
     CADDY_RELEASE_BASE,
     CADDY_SHA512,
     CADDY_VERSION,
+    SINGBOX_RELEASE_BASE,
+    SINGBOX_SHA256,
+    SINGBOX_VERSION,
     XRAY_LATEST_RELEASE_URL,
     XRAY_RELEASE_BASE,
 )
@@ -22,7 +25,7 @@ from easy_x.domain.errors import ConfigError, ExternalCommandError, ValidationEr
 from easy_x.paths import PathLayout
 from easy_x.ports.system import CommandRunner, FileStore, HttpClient
 
-CoreName = Literal["xray", "caddy"]
+CoreName = Literal["xray", "sing-box", "caddy"]
 ArchName = Literal["amd64", "arm64"]
 
 _SHA512_DIGEST_RE = re.compile(r"[0-9a-f]{128}")
@@ -152,6 +155,27 @@ class CoreInstaller:
         self._fs.write_atomic(self._paths.xray_bin, binary, mode=0o755)
         return CoreInstallResult("xray", version, self._paths.xray_bin, resolved_arch)
 
+    def install_singbox(self, *, arch: str) -> CoreInstallResult:
+        """Install the pinned sing-box release after checking its pinned sha256 digest."""
+        resolved_arch = normalize_arch(arch)
+        version = SINGBOX_VERSION
+        archive_name = f"sing-box-{version}-linux-{resolved_arch}.tar.gz"
+        url = f"{SINGBOX_RELEASE_BASE}/v{version}/{archive_name}"
+        pinned = SINGBOX_SHA256[resolved_arch]
+        archive = download_bytes(self._http, url, error=ConfigError)
+        if hashlib.sha256(archive).hexdigest() != pinned:
+            raise ConfigError("sing-box archive does not match the pinned sha256")
+        binary = _archive_member(archive, "sing-box", zipped=False)
+        del archive
+        self._verify_version(
+            binary,
+            command="sing-box",
+            expected_token=version,
+            parent_dir=self._paths.singbox_bin.parent,
+        )
+        self._fs.write_atomic(self._paths.singbox_bin, binary, mode=0o755)
+        return CoreInstallResult("sing-box", version, self._paths.singbox_bin, resolved_arch)
+
     def install_caddy(self, *, arch: str) -> CoreInstallResult:
         """Install the pinned Caddy release after checking its pinned sha512 digest."""
         resolved_arch = normalize_arch(arch)
@@ -180,9 +204,17 @@ class CoreInstaller:
         self._fs.write_atomic(self._paths.caddy_bin, binary, mode=0o755)
         return CoreInstallResult("caddy", version, self._paths.caddy_bin, resolved_arch)
 
-    def _verify_version(self, binary: bytes, *, command: str, expected_token: str) -> None:
+    def _verify_version(
+        self,
+        binary: bytes,
+        *,
+        command: str,
+        expected_token: str,
+        parent_dir: Path | None = None,
+    ) -> None:
         """Run the candidate binary from the install directory, never from noexec /tmp."""
-        candidate = self._paths.xray_bin.parent / f".{command}-self-check"
+        directory = self._paths.xray_bin.parent if parent_dir is None else parent_dir
+        candidate = directory / f".{command}-self-check"
         try:
             self._fs.write_atomic(candidate, binary, mode=0o755)
             result = self._runner.run([str(candidate), "version"])

@@ -165,6 +165,8 @@ def _revert_core_services(
     for path in (
         paths.xray_bin,
         paths.xray_config,
+        paths.singbox_bin,
+        paths.singbox_config,
         paths.caddy_bin,
         paths.caddy_config,
         container.userinfo_file(),

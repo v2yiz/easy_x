@@ -1,4 +1,4 @@
-"""Subscription products: Base64 links and Mihomo YAML."""
+"""Subscription products: Base64 links, Mihomo YAML and (for sing-box modes) sing-box JSON."""
 
 import base64
 import binascii
@@ -14,6 +14,17 @@ from easy_x.renderers._shared import (
     json_scalar,
     render_vless_mihomo_yaml,
     render_vless_uri,
+)
+from easy_x.renderers.singbox_server import (
+    build_mihomo_singbox_cdn_yaml,
+    build_mihomo_singbox_reality_yaml,
+    build_singbox_cdn_uri,
+    build_singbox_client_cdn_outbound,
+    build_singbox_client_reality_outbound,
+    build_singbox_external_reality_outbound,
+    build_singbox_reality_uri,
+    partition_singbox_external_nodes,
+    validate_singbox_client_config,
 )
 from easy_x.renderers.xray_server import (
     build_mihomo_xray_cdn_yaml,
@@ -32,15 +43,27 @@ class SubscriptionBundle:
     """Rendered subscription files keyed by published file name."""
 
     files: Mapping[str, bytes]
+    excluded_singbox_nodes: tuple[tuple[str, str], ...] = ()
 
 
-def render_subscription_bundle(state: State, *, mihomo_template: str) -> SubscriptionBundle:
+def render_subscription_bundle(
+    state: State, *, mihomo_template: str, singbox_template: str | None = None
+) -> SubscriptionBundle:
     """Render every subscription product once per node for both default and -all variants.
 
-    模式 3 的 Mihomo ``PROXY`` 只保留直连与隐藏均载组（6 个固定大厂域），Base64 则平铺
-    直连、单 CDN 节点与那些固定节点：Base64 是纯链接列表，表达不了分组与均载。
+    模式 3/4 的 Mihomo ``PROXY`` 只保留直连与隐藏均载组（6 个固定大厂域），Base64 则平铺
+    直连、单 CDN 节点与那些固定节点；模式 4（sing-box）额外产出 ``singbox.json`` 与
+    ``singbox-all.json``，用 ``urltest`` 组（3m / 30ms 容差 / 14m 空闲超时）聚合 6 个固定大厂域。
     """
     spec = get_topology(state.protocol)
+    use_singbox = spec.proxy_core == "sing-box"
+    build_reality_uri = build_singbox_reality_uri if use_singbox else build_xray_reality_uri
+    build_reality_yaml = (
+        build_mihomo_singbox_reality_yaml if use_singbox else build_mihomo_xray_reality_yaml
+    )
+    build_cdn_uri = build_singbox_cdn_uri if use_singbox else build_xray_cdn_uri
+    build_cdn_yaml = build_mihomo_singbox_cdn_yaml if use_singbox else build_mihomo_xray_cdn_yaml
+
     products: list[tuple[bool, str, str, str]] = []
     cdn_node_names: list[str] = []
     fixed_cdn_names: list[str] = []
@@ -49,9 +72,9 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
         direct_node_name = state.direct_node_name
         if direct_node_name is None:
             raise ConfigError(f"{state.protocol.value} 缺少直连节点名")
-        direct = (build_xray_reality_uri(state), build_mihomo_xray_reality_yaml(state))
+        direct = (build_reality_uri(state), build_reality_yaml(state))
         products.append((False, direct_node_name, *direct))
-    # 模式 3 的固定大厂域节点进 Mihomo 隐藏均载组，单 CDN 节点只服务 Base64。
+    # 模式 3/4 的固定大厂域节点进 Mihomo 隐藏均载组，单 CDN 节点只服务 Base64。
     uses_fixed_edge_pool = spec.cdn_provider == "cloudflare"
     cdn_prefix: str | None = None
     cdn_load_balance_group: str | None = None
@@ -64,8 +87,8 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
             (
                 False,
                 cdn_prefix,
-                build_xray_cdn_uri(state),
-                build_mihomo_xray_cdn_yaml(state),
+                build_cdn_uri(state),
+                build_cdn_yaml(state),
             )
         )
         if uses_fixed_edge_pool:
@@ -76,10 +99,8 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
                     (
                         False,
                         name,
-                        build_xray_cdn_uri(state, server_override=domain, name_override=name),
-                        build_mihomo_xray_cdn_yaml(
-                            state, server_override=domain, name_override=name
-                        ),
+                        build_cdn_uri(state, server_override=domain, name_override=name),
+                        build_cdn_yaml(state, server_override=domain, name_override=name),
                     )
                 )
     for node in state.subscription_config.nodes:
@@ -128,7 +149,7 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
         names = [name for _, name, _, _ in mihomo_chosen]
         if cdn_load_balance_group is not None:
             # 6 个大厂边缘节点收进隐藏均载组（默认沿用 cf_node_prefix，可由 cdnGroupName 覆盖），
-            # 不平铺进 PROXY；模式 3 的 Mihomo PROXY 保留直连与该均载组（外加外部聚合节点）。
+            # 不平铺进 PROXY；Mihomo PROXY 保留直连与该均载组（外加外部聚合节点）。
             non_grouped = [name for name in names if name not in fixed_cdn_set]
             if direct_node_name is not None and direct_node_name in non_grouped:
                 rest = [name for name in non_grouped if name != direct_node_name]
@@ -150,6 +171,74 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
                 continue
             output.append(line)
         files[f"mihomo{suffix}.yaml"] = ("\n".join(output) + "\n").encode()
+
+    excluded_singbox_nodes: tuple[tuple[str, str], ...] = ()
+    if use_singbox:
+        if singbox_template is None:
+            raise ConfigError(f"{state.protocol.value} 需要 singbox.json 客户端模板")
+        try:
+            template_doc: object = json.loads(singbox_template)
+        except json.JSONDecodeError as exc:
+            raise ConfigError(f"singbox.json 模板不是合法 JSON：{exc}") from exc
+        if not isinstance(template_doc, dict):
+            raise ConfigError("singbox.json 模板顶层必须是 JSON 对象")
+        _, excluded_singbox_nodes = partition_singbox_external_nodes(
+            state.subscription_config.nodes
+        )
+        local_outbounds: list[dict[str, object]] = []
+        if spec.direct_reality:
+            local_outbounds.append(build_singbox_client_reality_outbound(state))
+        if uses_fixed_edge_pool and cdn_prefix is not None:
+            for name, domain in fixed_cdn_endpoints(cdn_prefix):
+                local_outbounds.append(
+                    build_singbox_client_cdn_outbound(
+                        state, server_override=domain, name_override=name
+                    )
+                )
+        for suffix, include_optional in (("", False), ("-all", True)):
+            selected_nodes = [
+                n for n in state.subscription_config.nodes if include_optional or not n.optional
+            ]
+            supported_nodes, _ = partition_singbox_external_nodes(selected_nodes)
+            extra_outbounds = [
+                build_singbox_external_reality_outbound(node) for node in supported_nodes
+            ]
+            cdn_group_outbounds: list[dict[str, object]] = []
+            proxy_members: list[str] = []
+            if direct_node_name is not None:
+                proxy_members.append(direct_node_name)
+            if cdn_load_balance_group is not None and fixed_cdn_names:
+                cdn_group_outbounds.append(
+                    {
+                        "type": "urltest",
+                        "tag": cdn_load_balance_group,
+                        "outbounds": list(fixed_cdn_names),
+                        "url": "https://www.gstatic.com/generate_204",
+                        "interval": "3m",
+                        "tolerance": 30,
+                        "idle_timeout": "14m",
+                    }
+                )
+                proxy_members.append(cdn_load_balance_group)
+            proxy_members.extend(node.name for node in supported_nodes)
+            outbounds: list[dict[str, object]] = [
+                {
+                    "type": "selector",
+                    "tag": "PROXY",
+                    "outbounds": proxy_members,
+                    "default": proxy_members[0],
+                },
+                *cdn_group_outbounds,
+                {"type": "direct", "tag": "DIRECT", "domain_resolver": "dns-local"},
+                *local_outbounds,
+                *extra_outbounds,
+            ]
+            rendered = {**template_doc, "outbounds": outbounds}
+            validate_singbox_client_config(rendered)
+            files[f"singbox{suffix}.json"] = (
+                json.dumps(rendered, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8")
+
     for label, secret in (
         ("源站头密钥", state.origin_header_secret),
         ("Reality 私钥", state.reality_private_key),
@@ -166,7 +255,7 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
                     scanned = content
             if plaintext in scanned or plaintext in content:
                 raise ConfigError(f"订阅产物 {name} 泄露{label}")
-    return SubscriptionBundle(files=files)
+    return SubscriptionBundle(files=files, excluded_singbox_nodes=excluded_singbox_nodes)
 
 
 def _reality_product(node: VlessRealityNode, *, yaml_block: bool) -> str:

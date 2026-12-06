@@ -503,6 +503,10 @@ _MODE_DESCRIPTIONS: Mapping[ProtocolId, str] = {
         "VLESS Reality 直连 + CloudFlare (XHTTP)，需 Cloudflare Token；"
         "订阅内置 6 个固定大厂边缘节点"
     ),
+    ProtocolId.REALITY_CLOUDFLARE_SINGBOX: (
+        "VLESS Reality 直连 + CloudFlare (sing-box HTTPUpgrade)，需 Cloudflare Token；"
+        "单 443、无需 gRPC 开关，同时支持 sing-box / Mihomo / Base64 订阅"
+    ),
 }
 
 _DEFAULT_SUB_DOWNLOAD_NAME = "EASY-X"

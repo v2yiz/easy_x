@@ -22,14 +22,17 @@ _SUBSCRIPTION_FILES: tuple[str, ...] = (
     "base64-all.txt",
     "mihomo.yaml",
     "mihomo-all.yaml",
+    "singbox.json",
+    "singbox-all.json",
 )
 
 
 @dataclass(frozen=True)
 class SubscriptionPublishResult:
-    """Published subscription products."""
+    """Published subscription products and non-fatal rendering warnings."""
 
     written_files: tuple[str, ...]
+    warnings: tuple[str, ...] = ()
 
 
 def publish_subscription_transaction(
@@ -58,7 +61,16 @@ def publish_subscription_transaction(
     if state.deploy_subscription:
         store = StateStore(container.fs, container.paths)
         mihomo_template = store.load_template_text(container.templates_dir, "mihomo.yaml")
-        bundle = render_subscription_bundle(state, mihomo_template=mihomo_template)
+        singbox_template: str | None = None
+        if container.fs.exists(container.templates_dir / "singbox.json"):
+            singbox_template = store.load_template_text(container.templates_dir, "singbox.json")
+        bundle = render_subscription_bundle(
+            state, mihomo_template=mihomo_template, singbox_template=singbox_template
+        )
+        for name in ("singbox.json", "singbox-all.json"):
+            payload = bundle.files.get(name)
+            if payload is not None:
+                container.check_singbox_config(payload, label=f"sing-box 客户端订阅 {name}")
     caddyfile = render_caddyfile(
         state, container.caddy_paths(state), blocked=blocked, subscription_ok=subscription_ok
     )
@@ -83,7 +95,15 @@ def publish_subscription_transaction(
         with contextlib.suppress(EasyXError):
             reload_caddy(container)
         raise
-    return SubscriptionPublishResult(written_files=tuple(sorted(bundle.files)))
+    excluded = bundle.excluded_singbox_nodes
+    warnings: tuple[str, ...] = ()
+    if excluded:
+        summary = "、".join(f"{name}（{reason}）" for name, reason in excluded)
+        warnings = (f"sing-box 订阅已排除 {len(excluded)} 个不兼容外部聚合节点：{summary}",)
+    return SubscriptionPublishResult(
+        written_files=tuple(sorted(bundle.files)),
+        warnings=warnings,
+    )
 
 
 def _restore(container: ServiceContainer, path: Path, snapshot: bytes | None) -> None:

@@ -155,8 +155,8 @@ def test_python_310_compatibility() -> None:
 
 def test_topologies_cover_all_protocols() -> None:
     assert set(TOPOLOGIES) == set(ProtocolId)
-    assert len(TOPOLOGIES) == 3
-    assert sorted(spec.mode_number for spec in TOPOLOGIES.values()) == [1, 2, 3]
+    assert len(TOPOLOGIES) == 4
+    assert sorted(spec.mode_number for spec in TOPOLOGIES.values()) == [1, 2, 3, 4]
     for protocol, spec in TOPOLOGIES.items():
         assert spec.protocol is protocol
 
@@ -166,6 +166,7 @@ def test_required_listen_ports_per_topology() -> None:
         ProtocolId.REALITY: (443, 9443),
         ProtocolId.REALITY_CLOUDFRONT: (443, 9443, 10086),
         ProtocolId.REALITY_CLOUDFLARE: (443, 9443, 10086),
+        ProtocolId.REALITY_CLOUDFLARE_SINGBOX: (443, 9443, 10086),
     }
     assert {protocol: required_listen_ports(protocol) for protocol in ProtocolId} == expected
 
