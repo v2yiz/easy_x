@@ -21,12 +21,13 @@ from easy_x.domain.constants import (
 )
 from easy_x.domain.errors import EasyXError, UserInputError, ValidationError
 from easy_x.domain.models import SecretStr, TcpAcceleration
-from easy_x.domain.topology import TOPOLOGIES, ProtocolId, get_topology
+from easy_x.domain.topology import TOPOLOGIES, CdnProvider, ProtocolId, get_topology
 from easy_x.domain.validators import (
     is_ssrf_private_ipv4,
     validate_allowed_tokens,
     validate_fqdn,
     validate_ipv4,
+    validate_local_node_conflict,
     validate_local_node_name,
     validate_sub_download_name,
     validate_token_value,
@@ -336,6 +337,49 @@ def prompt_sub_download_name(io: PromptIO, default: str) -> str:
     )
 
 
+def prompt_direct_node_name(io: PromptIO, default: str) -> str:
+    """Ask the direct node display name, keeping ``default`` on Enter."""
+    return prompt_text(
+        io,
+        "直连节点名称（客户端显示名，如 reality）",
+        default=default,
+        validator=lambda value: validate_local_node_name(value, field_name="直连节点名称"),
+    )
+
+
+def _validate_cdn_node_name(
+    value: str,
+    *,
+    direct_node_name: str | None,
+    cdn_provider: CdnProvider,
+) -> str:
+    normalized = validate_local_node_name(value, field_name="CDN 节点名称")
+    validate_local_node_conflict(
+        direct_node_name=direct_node_name,
+        cf_node_prefix=normalized,
+        cdn_provider=cdn_provider,
+    )
+    return normalized
+
+
+def prompt_cf_node_prefix(
+    io: PromptIO,
+    default: str,
+    *,
+    direct_node_name: str | None,
+    cdn_provider: CdnProvider,
+) -> str:
+    """Ask the CDN node display name, keeping ``default`` on Enter."""
+    return prompt_text(
+        io,
+        "CDN 节点名称（客户端显示名，如 cdn）",
+        default=default,
+        validator=lambda value: _validate_cdn_node_name(
+            value, direct_node_name=direct_node_name, cdn_provider=cdn_provider
+        ),
+    )
+
+
 def prompt_subscription_document(
     io: PromptIO, default: Mapping[str, object], *, shown: Mapping[str, object]
 ) -> Mapping[str, object]:
@@ -559,17 +603,6 @@ def _validate_fqdn_choice(
     return normalized
 
 
-def _validate_node_choice(
-    field_name: str, value: str, collected: Mapping[str, str], other: str | None = None
-) -> str:
-    display = _FIELD_LABELS.get(field_name, field_name)
-    normalized = validate_local_node_name(value, field_name=display)
-    if other is not None and normalized == collected.get(other):
-        other_display = _FIELD_LABELS.get(other, other)
-        raise ValidationError(f"{display}不能与{other_display}（{normalized}）相同")
-    return normalized
-
-
 _OWNER_TOKEN_PROMPT = (
     "订阅访问密码（Owner Token，用于订阅链接 ?token=... 鉴权；输入单个 "
     '8-128 位 Token，或多用户 JSON {"user1": "token1", ...}，可粘贴多行；'
@@ -638,9 +671,9 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         "cf_origin_domain": lambda v: _validate_fqdn_choice(
             "cf_origin_domain", v, fields, ("cf_zone", "subscription_domain")
         ),
-        "direct_node_name": lambda v: _validate_node_choice("direct_node_name", v, fields),
-        "cf_node_prefix": lambda v: _validate_node_choice(
-            "cf_node_prefix", v, fields, "direct_node_name"
+        "direct_node_name": lambda v: validate_local_node_name(v, field_name="直连节点名称"),
+        "cf_node_prefix": lambda v: _validate_cdn_node_name(
+            v, direct_node_name=fields.get("direct_node_name"), cdn_provider=spec.cdn_provider
         ),
         "sub_download_name": lambda v: _zh_validate(
             lambda: validate_sub_download_name(v),

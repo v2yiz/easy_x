@@ -5,6 +5,7 @@ import re
 from collections.abc import Collection, Mapping, Sequence
 from typing import Literal
 
+from easy_x.domain.cdn_edges import fixed_cdn_endpoints
 from easy_x.domain.constants import (
     PRIVATE_IPV4_CIDRS,
     REALITY_PUBLIC_KEY_RE,
@@ -25,6 +26,7 @@ from easy_x.domain.models import (
     VlessRealityNode,
     VlessXhttpNode,
 )
+from easy_x.domain.topology import CdnProvider
 
 _SUBSCRIPTION_KEYS: frozenset[str] = frozenset(
     {"allowedTokens", "nodes", "cdnEdgeAddress", "cdnGroupName"}
@@ -227,6 +229,26 @@ def validate_local_node_name(value: str, *, field_name: str = "node_name") -> st
     if trimmed.upper() in RESERVED_NODE_NAMES:
         raise ValidationError(f"{field_name} 不能使用保留名称 {trimmed}")
     return trimmed
+
+
+def validate_local_node_conflict(
+    *,
+    direct_node_name: str | None,
+    cf_node_prefix: str | None,
+    cdn_provider: CdnProvider,
+) -> None:
+    """Reject a CDN node name that collides with the direct node or its fixed edge pool."""
+    if direct_node_name is None or cf_node_prefix is None:
+        return
+    if direct_node_name == cf_node_prefix:
+        raise ValidationError(f"CDN 节点名称不能与直连节点名称（{cf_node_prefix}）相同")
+    if cdn_provider == "cloudflare" and direct_node_name in {
+        name for name, _domain in fixed_cdn_endpoints(cf_node_prefix)
+    }:
+        raise ValidationError(
+            f"直连节点名称（{direct_node_name}）不能占用 CDN 节点名称（{cf_node_prefix}）"
+            "下的固定大厂域节点名，请修改直连节点名称或换一个 CDN 节点名称"
+        )
 
 
 def validate_ipv4(value: str, *, field_name: str = "ipv4") -> str:

@@ -23,7 +23,9 @@ from easy_x.cli.prompts import (
     StdioPromptIO,
     collect_install_answers,
     env_credential,
+    prompt_cf_node_prefix,
     prompt_confirm,
+    prompt_direct_node_name,
     prompt_grub_pc,
     prompt_purge_scope,
     prompt_residue_action,
@@ -36,6 +38,7 @@ from easy_x.cli.prompts import (
     prompt_text,
     prompt_zone_setting_retry,
 )
+from easy_x.domain.cdn_edges import fixed_cdn_endpoints
 from easy_x.domain.errors import (
     CloudApiError,
     ConfigError,
@@ -64,7 +67,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.24.0"
+DEFAULT_VERSION = "0.25.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -717,6 +720,8 @@ def _cmd_apply_cloud(
 def _cmd_edit_sub(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
+    direct_node_name: str | None = None
+    cf_node_prefix: str | None = None
     if args.config_file is None:
         if not io.is_tty():
             raise UserInputError("edit-sub 需要 --config-file，或在交互终端中直接运行")
@@ -726,7 +731,47 @@ def _cmd_edit_sub(
         if not state.deploy_subscription:
             # 未部署订阅时没有可编辑的订阅面：先拒绝，不要先问一遍再报错。
             raise ConfigError("本机未部署订阅：需重新安装并选择部署订阅后才能编辑订阅")
+        spec = get_topology(state.protocol)
         name: str | None = prompt_sub_download_name(io, state.sub_download_name)
+        if spec.direct_reality and state.direct_node_name is not None:
+            direct_node_name = prompt_direct_node_name(io, state.direct_node_name)
+        if spec.cdn_provider != "none" and state.cf_node_prefix is not None:
+            cf_node_prefix = prompt_cf_node_prefix(
+                io,
+                state.cf_node_prefix,
+                direct_node_name=direct_node_name,
+                cdn_provider=spec.cdn_provider,
+            )
+        # 本机节点名与外部聚合节点/cdnGroupName 重名只有在后面的 JSON 里才能改：
+        # 先提示一句，不在这里硬拦（旧配置自愈与“同一轮改名+删同名节点”都是合法路径）。
+        fixed_names = (
+            tuple(name for name, _domain in fixed_cdn_endpoints(cf_node_prefix))
+            if spec.cdn_provider == "cloudflare" and cf_node_prefix is not None
+            else ()
+        )
+        local_lower = {
+            name.lower()
+            for name in (direct_node_name, cf_node_prefix, *fixed_names)
+            if name is not None
+        }
+        collisions = [
+            node.name
+            for node in state.subscription_config.nodes
+            if node.name.lower() in local_lower
+        ]
+        if collisions:
+            io.write(
+                f"提示：当前外部聚合节点与本机节点重名（{', '.join(collisions)}），"
+                "请在下方订阅配置 JSON 中一并改名或删除\n"
+            )
+        group_name = state.subscription_config.cdn_group_name
+        if group_name is not None and group_name.lower() in {
+            name.lower() for name in (direct_node_name, *fixed_names) if name is not None
+        }:
+            io.write(
+                f"提示：当前 cdnGroupName（{group_name}）与本机节点重名（代理组与节点同名会被 "
+                "Mihomo 拒绝），请在下方订阅配置 JSON 中改用其他组名\n"
+            )
         document = prompt_subscription_document(
             io,
             state.subscription_config.to_json_dict(include_secrets=True),
@@ -745,7 +790,13 @@ def _cmd_edit_sub(
     if not isinstance(tokens, Mapping):
         raise UserInputError("订阅配置必须包含 allowedTokens 对象")
     nodes = document.get("nodes")
-    result = lifecycle.edit_subscription(container, document, sub_download_name=name)
+    result = lifecycle.edit_subscription(
+        container,
+        document,
+        sub_download_name=name,
+        direct_node_name=direct_node_name,
+        cf_node_prefix=cf_node_prefix,
+    )
     if args.json:
         _write_json(
             out,

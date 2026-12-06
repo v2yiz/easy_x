@@ -21,6 +21,8 @@ from easy_x.domain.errors import (
 from easy_x.domain.models import SecretStr, State
 from easy_x.domain.topology import ProtocolId, get_topology
 from easy_x.domain.validators import (
+    validate_local_node_conflict,
+    validate_local_node_name,
     validate_sub_download_name,
     validate_subscription_config,
     validate_subscription_domain_conflict,
@@ -391,6 +393,8 @@ def edit_subscription(
     raw: Mapping[str, object],
     *,
     sub_download_name: str | None = None,
+    direct_node_name: str | None = None,
+    cf_node_prefix: str | None = None,
 ) -> SubscriptionPublishResult:
     """Validate a new subscription document and publish it under the write lock."""
     with container.lock.acquire(container.paths.runtime_write_lock):
@@ -400,18 +404,39 @@ def edit_subscription(
         state = store.load_state(allow_legacy_node_name_conflicts=True)
         if not state.deploy_subscription:
             raise ConfigError("本机未部署订阅：需重新安装并选择部署订阅后才能编辑订阅")
+        spec = get_topology(state.protocol)
+        if direct_node_name is not None:
+            if not spec.direct_reality:
+                raise ValidationError(f"{state.protocol.value} 不支持直连节点名称")
+            effective_direct_node_name: str | None = validate_local_node_name(
+                direct_node_name, field_name="direct_node_name"
+            )
+        else:
+            effective_direct_node_name = state.direct_node_name
+        if cf_node_prefix is not None:
+            if spec.cdn_provider == "none":
+                raise ValidationError(f"{state.protocol.value} 不使用 CDN 节点名称")
+            effective_cf_node_prefix: str | None = validate_local_node_name(
+                cf_node_prefix, field_name="cf_node_prefix"
+            )
+        else:
+            effective_cf_node_prefix = state.cf_node_prefix
+        validate_local_node_conflict(
+            direct_node_name=effective_direct_node_name,
+            cf_node_prefix=effective_cf_node_prefix,
+            cdn_provider=spec.cdn_provider,
+        )
         local_names = tuple(
-            name for name in (state.cf_node_prefix, state.direct_node_name) if name is not None
+            name
+            for name in (effective_cf_node_prefix, effective_direct_node_name)
+            if name is not None
         )
         forbidden_group_names = tuple(
-            name for name in (state.direct_node_name,) if name is not None
+            name for name in (effective_direct_node_name,) if name is not None
         )
-        spec = get_topology(state.protocol)
-        if spec.cdn_provider == "cloudflare" and state.cf_node_prefix is not None:
+        if spec.cdn_provider == "cloudflare" and effective_cf_node_prefix is not None:
             # 模式 3 另外渲染 <prefix>-<大厂域> 节点：同名外部节点会让 Mihomo 报重名。
-            fixed = tuple(
-                name for name, _domain in fixed_cdn_endpoints(state.cf_node_prefix)
-            )
+            fixed = tuple(name for name, _domain in fixed_cdn_endpoints(effective_cf_node_prefix))
             local_names = (*local_names, *fixed)
             forbidden_group_names = (*forbidden_group_names, *fixed)
         config = validate_subscription_config(
@@ -427,6 +452,8 @@ def edit_subscription(
                 if sub_download_name is None
                 else validate_sub_download_name(sub_download_name)
             ),
+            direct_node_name=effective_direct_node_name,
+            cf_node_prefix=effective_cf_node_prefix,
         )
         usage = read_traffic_usage(container) if spec.traffic_guard else None
         if usage is not None and not usage.enforced:

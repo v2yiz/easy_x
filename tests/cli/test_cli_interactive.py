@@ -1385,7 +1385,16 @@ def test_edit_sub_prompts_for_the_name_and_a_pasted_document(tmp_path: Path) -> 
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_mode2_state())
     _seed_camouflage(host)
-    io = _FakeIO(tty=True, lines=["rotated", _subscription_document("extra")])
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "rotated",
+            "direct-new",
+            "direct-new",  # 与直连节点名重复 -> 报错重问
+            "cdn-new",
+            _subscription_document("extra"),
+        ],
+    )
     out = StringIO()
     err = StringIO()
 
@@ -1401,15 +1410,110 @@ def test_edit_sub_prompts_for_the_name_and_a_pasted_document(tmp_path: Path) -> 
     assert code == 0, err.getvalue() or out.getvalue()
     rendered = "".join(io.written)
     assert "订阅名称" in rendered
+    assert "直连节点名称" in rendered
+    assert "CDN 节点名称" in rendered
+    assert "CDN 节点名称不能与直连节点名称（direct-new）相同" in rendered
     assert "订阅配置 JSON" in rendered
     # 当前值只做参考：终端里不能回显任何用户 Token。
     assert _OWNER_TOKEN not in rendered
     assert _ALICE_TOKEN not in rendered
     state = host.state_store.load_state()
     assert state.sub_download_name == "rotated"
+    assert state.direct_node_name == "direct-new"
+    assert state.cf_node_prefix == "cdn-new"
     assert set(state.subscription_config.allowed_tokens) == {"alice"}
     assert [node.name for node in state.subscription_config.nodes] == ["extra"]
     assert json.loads(out.getvalue())["external_nodes"] == ["extra"]
+    mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
+    assert "direct-new" in mihomo
+    assert "cdn-new" in mihomo
+    io.assert_all_lines_consumed()
+
+
+def test_edit_sub_pure_reality_skips_cdn_node_name_prompt(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    install_io = _FakeIO(
+        tty=True,
+        lines=["1", "1", "example.com", "", "", "", "", "", "203.0.113.10", "1", ""],
+        secrets=[_CF_TOKEN],
+    )
+    assert (
+        main(
+            ["install", "--json"],
+            container=host.container,
+            is_root=lambda: True,
+            io=install_io,
+            stdout=StringIO(),
+            stderr=StringIO(),
+        )
+        == 0
+    )
+    io = _FakeIO(tty=True, lines=["", "my-direct", ""])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["edit-sub", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "直连节点名称" in rendered
+    assert "CDN 节点名称" not in rendered
+    state = host.state_store.load_state()
+    assert state.direct_node_name == "my-direct"
+    assert state.cf_node_prefix is None
+    io.assert_all_lines_consumed()
+
+
+def test_edit_sub_warns_about_node_name_collisions_before_the_json_prompt(
+    tmp_path: Path,
+) -> None:
+    """重名只提示不硬拦：旧配置的 nodes/cdnGroupName 得在同一轮 edit-sub 里改掉。"""
+    host = _Host(tmp_path / "root")
+    state = _mode2_state()
+    # 旧 nodes 里带着升级前就存在的内置节点名（读取时放行，发布前必须收敛）；
+    # cdnGroupName 则在把直连节点名改成同名之后才变成重名，所以两处提示都得盖到。
+    stale_node = replace(state.subscription_config.nodes[0], name="edge-Visa-SG")
+    host.state_store.save_state(
+        replace(
+            state,
+            subscription_config=replace(
+                state.subscription_config,
+                nodes=(stale_node,),
+                cdn_group_name="direct-renamed",
+            ),
+        )
+    )
+    _seed_camouflage(host)
+    io = _FakeIO(tty=True, lines=["", "direct-renamed", "", _subscription_document("extra")])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["edit-sub", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "当前外部聚合节点与本机节点重名（edge-Visa-SG）" in rendered
+    assert "当前 cdnGroupName（direct-renamed）与本机节点重名" in rendered
+    # 提示必须出现在 JSON 问题之前，否则用户看不到就该决定怎么粘贴了。
+    assert rendered.index("cdnGroupName（direct-renamed）") < rendered.index("订阅配置 JSON（")
+    config = host.state_store.load_state().subscription_config
+    assert [node.name for node in config.nodes] == ["extra"]
+    assert config.cdn_group_name is None
     io.assert_all_lines_consumed()
 
 
@@ -1576,6 +1680,50 @@ def test_install_rejects_a_malformed_cdn_edge_prefix_and_keeps_the_typed_one(
     assert "CDN 优选前缀无效" in "".join(io.written)
     address = host.state_store.load_state().subscription_config.cdn_edge_address
     assert address == "kz9z8y7x6w.cloudfront.182682.xyz"
+    io.assert_all_lines_consumed()
+
+
+def test_install_reprompts_a_cdn_node_name_colliding_with_a_fixed_edge_name(
+    tmp_path: Path,
+) -> None:
+    """直连名占用了 <prefix>-<大厂域>：安装交互层就报错重问，不必等到工作流。"""
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "3",  # reality-cloudflare
+            "1",  # 订阅部署：部署
+            "example.com",
+            "direct.example.com",
+            "node.example.com",
+            "edge-Visa-SG",  # 直连名占用了 edge-Visa-SG
+            "edge",  # 与上面的直连名冲突 -> 报错重问
+            "edge2",
+            "main",
+            _OWNER_TOKEN,
+            "203.0.113.10",
+            "",
+            "",
+        ],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "直连节点名称（edge-Visa-SG）不能占用 CDN 节点名称（edge）" in rendered
+    assert host.state_store.load_state().cf_node_prefix == "edge2"
     io.assert_all_lines_consumed()
 
 

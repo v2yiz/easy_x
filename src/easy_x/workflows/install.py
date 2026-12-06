@@ -6,7 +6,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
 from easy_x.adapters.cloudflare import validate_cf_token
-from easy_x.domain.cdn_edges import fixed_cdn_endpoints
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
     CERTBOT_LINEAGE_DIRECT,
@@ -33,6 +32,7 @@ from easy_x.domain.topology import ProtocolId, get_topology
 from easy_x.domain.validators import (
     validate_fqdn,
     validate_ipv4,
+    validate_local_node_conflict,
     validate_local_node_name,
     validate_sub_download_name,
     validate_subscription_domain_conflict,
@@ -258,17 +258,11 @@ def run_install(
         )
         if direct_domain == cf_node_domain:
             raise ValidationError("直连域名与 CDN 节点域名不能相同")
-        if direct_node_name == cf_node_prefix:
-            raise ValidationError("直连节点名与 CDN 节点名不能相同")
-        if (
-            spec.cdn_provider == "cloudflare"
-            and direct_node_name is not None
-            and direct_node_name
-            in {name for name, _domain in fixed_cdn_endpoints(cf_node_prefix)}
-        ):
-            # 模式 3 会渲染 <prefix>-<大厂域> 节点：直连节点占用同名会让 Mihomo 报重名，
-            # 并把直连 Reality 节点从 PROXY 分组里静默过滤掉。
-            raise ValidationError(f"直连节点名不能占用固定大厂域节点名：{direct_node_name}")
+        validate_local_node_conflict(
+            direct_node_name=direct_node_name,
+            cf_node_prefix=cf_node_prefix,
+            cdn_provider=spec.cdn_provider,
+        )
     elif request.cf_node_domain is not None or request.cf_node_prefix is not None:
         raise ValidationError(f"{request.protocol.value} 不使用 CDN 节点域名与 CDN 节点名")
     if spec.cdn_provider == "cloudfront":

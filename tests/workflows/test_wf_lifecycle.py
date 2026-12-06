@@ -13,6 +13,7 @@ from easy_x.domain.errors import (
     CloudApiError,
     ConfigError,
     ExternalCommandError,
+    ValidationError,
     VerificationError,
 )
 from easy_x.domain.models import SecretStr
@@ -76,12 +77,39 @@ def test_edit_subscription_publishes_then_persists(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFLARE)
     lifecycle.edit_subscription(
-        host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
+        host.container,
+        {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []},
+        direct_node_name="direct-renamed",
+        cf_node_prefix="cdn-renamed",
     )
     state = host.state_store.load_state()
     assert set(state.subscription_config.allowed_tokens) == {"bob"}
+    assert state.direct_node_name == "direct-renamed"
+    assert state.cf_node_prefix == "cdn-renamed"
     caddyfile = host.paths.caddy_config.read_text(encoding="utf-8")
     assert f"'{_BOB_TOKEN}'" in caddyfile
+    mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
+    assert "direct-renamed" in mihomo
+    assert "cdn-renamed" in mihomo
+
+
+def test_edit_subscription_rejects_local_node_name_collisions(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFLARE)
+    with pytest.raises(ValidationError, match="不能与直连节点名称"):
+        lifecycle.edit_subscription(
+            host.container,
+            {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []},
+            direct_node_name="same",
+            cf_node_prefix="same",
+        )
+    with pytest.raises(ValidationError, match="固定大厂域节点名"):
+        lifecycle.edit_subscription(
+            host.container,
+            {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []},
+            direct_node_name="cdn-Visa-SG",
+            cf_node_prefix="cdn",
+        )
 
 
 def test_edit_subscription_rolls_back_when_caddy_reload_fails(tmp_path: Path) -> None:

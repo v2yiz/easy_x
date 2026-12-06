@@ -3,7 +3,7 @@
 安装完成后直接输出订阅链接与节点 URI，复制订阅链接导入客户端即可；随时执行 `sudo easy_x show` 重新查看。订阅接口自动识别客户端类型并下发对应格式，也可在链接末尾追加 `&flag=clash|base64` 强制指定，追加 `&node=all` 合并可选节点。
 
 - **4 份固定订阅产物**：`base64.txt`、`base64-all.txt`、`mihomo.yaml`、`mihomo-all.yaml`。
-- **订阅名称**：默认 `EASY-X`，可在安装或 `sudo easy_x edit-sub` 中自定义（字母/数字/`._-`）。
+- **订阅与节点名称**：订阅名默认 `EASY-X`（字母/数字/`._-`），直连节点名与 CDN 节点名可在安装或 `sudo easy_x edit-sub` 中随时自定义。
 - **单节点模式**：安装时选择仅输出节点 URI 时，直接将节点链接导入客户端即可。
 
 ## 1. 客户端推荐与下载
@@ -28,7 +28,7 @@
 
 - **模式 1（纯 Reality）**：下发单个 VLESS Reality 直连节点。
 - **模式 2（Reality + CloudFront）**：下发 Reality 直连与 CloudFront VLESS WebSocket 节点；`cdnEdgeAddress` 替换连接地址，SNI 与 `Host` 保持节点域名。
-- **模式 3（Reality + CloudFlare）**：下发 Reality 直连与橙云 VLESS XHTTP 节点（`mode: stream-up`，ALPN `h2`；mihomo 的 `auto` 在非 Reality 场景会被解释为 `packet-up`，服务端 `scStreamUpServerSecs` 保活因此不生效，改为 `stream-up` 后该保活才真正工作）；Mihomo 订阅 `PROXY` 分组精简为 **1 直连 + 1 均载**（另保留已配置的外部聚合节点），将 6 个固定大厂边缘域名节点（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`）收进隐藏均载组（`round-robin` 按连接轮询，面板不展开子组卡片；组名默认沿用安装时填写的 CDN 节点名 `cf_node_prefix`，已部署主机可随时在 `sudo easy_x edit-sub` 中通过 `cdnGroupName` 自定义）；Base64 订阅则把直连、单个 CDN 节点与那 6 个大厂边缘节点平铺成链接列表（Base64 是纯链接列表，没有分组与均载语义；各节点的 SNI 与 `Host` 保持节点域名）。升级后原选旧分组名（如 `备用-CDN-均载`、`备用-CDN-AUTO`、`备用-CDN-固定`）的客户端选定项会失效，如需走 CDN 请在面板重选对应的均载组。
+- **模式 3（Reality + CloudFlare）**：下发 Reality 直连与橙云 VLESS XHTTP 节点（`mode: stream-up`，ALPN `h2`；mihomo 的 `auto` 在非 Reality 场景会被解释为 `packet-up`，服务端 `scStreamUpServerSecs` 保活因此不生效，改为 `stream-up` 后该保活才真正工作）；Mihomo 订阅 `PROXY` 分组精简为 **1 直连 + 1 均载**（另保留已配置的外部聚合节点），将 6 个固定大厂边缘域名节点（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`）收进隐藏均载组（`round-robin` 按连接轮询，面板不展开子组卡片；组名默认沿用安装时填写的 CDN 节点名 `cf_node_prefix`，已部署主机可随时在 `sudo easy_x edit-sub` 中通过 `cdnGroupName` 自定义；未自定义 `cdnGroupName` 时，修改 CDN 节点名会同步改变该均载组名，客户端需在面板重选对应分组）；Base64 订阅则把直连、单个 CDN 节点与那 6 个大厂边缘节点平铺成链接列表（Base64 是纯链接列表，没有分组与均载语义；各节点的 SNI 与 `Host` 保持节点域名）。升级后原选旧分组名（如 `备用-CDN-均载`、`备用-CDN-AUTO`、`备用-CDN-固定`）的客户端选定项会失效，如需走 CDN 请在面板重选对应的均载组。
 - **时钟同步**：Reality 启用 2 分钟时间窗校验，客户端设备需开启系统自动网络校时。
 - **iOS**：`Clash Mi` 直接使用全平台统一的 50 MiB 低内存 Mihomo 模板；`Shadowrocket` 获取节点列表后使用内置分流规则即可。
 - **Android Google FCM 推送**：在系统与客户端中确保 Google Play 服务走代理并允许后台无限制运行，调整后重启设备生效。
