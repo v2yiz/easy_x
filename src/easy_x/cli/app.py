@@ -36,7 +36,6 @@ from easy_x.cli.prompts import (
     prompt_text,
     prompt_zone_setting_retry,
 )
-from easy_x.domain.cdn_ip_pool import CARRIER_LABELS
 from easy_x.domain.errors import (
     CloudApiError,
     ConfigError,
@@ -54,12 +53,10 @@ from easy_x.domain.validators import (
 )
 from easy_x.ports.cloud import DnsRecord
 from easy_x.workflows import (
-    cdn_ip_refresh,
     cloud_purge,
     host_init,
     install,
     lifecycle,
-    subscription_txn,
     traffic_guard,
     uninstall,
 )
@@ -67,7 +64,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.23.0"
+DEFAULT_VERSION = "0.24.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -515,7 +512,6 @@ def _cmd_install(
             cdn_edge_address=answers.cdn_edge_address,
             aws_access_key_id=answers.aws_access_key_id,
             aws_secret_access_key=answers.aws_secret_access_key,
-            globalping_token=answers.globalping_token,
             arch=_resolve_arch(args.arch),
             tcp_acceleration=tcp_acceleration,
             ssh_port=ssh_port,
@@ -956,145 +952,6 @@ def _cmd_probe_log_apply(
     return 0
 
 
-def _cmd_refresh_ips(
-    args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
-) -> int:
-    state = StateStore(container.fs, container.paths).load_state()
-    spec = get_topology(state.protocol)
-    if spec.ip_optimizer == "none":
-        raise ConfigError(
-            f"refresh-ips 只适用于 reality-cloudflare 模式，本机当前是 {state.protocol.value}"
-        )
-    if not state.deploy_subscription:
-        raise ConfigError("本机未部署订阅，模式 3 的优选仅服务订阅产物，无需刷新优选 IP")
-    candidates = getattr(args, "candidates", None)
-    if candidates is not None and candidates < 1:
-        raise UserInputError("--candidates 必须 >= 1")
-    report = cdn_ip_refresh.refresh_preferred_cdn_ips(
-        container,
-        on_step=lambda message: io.write(f"{message}\n"),
-        sni=state.cf_node_domain,
-        max_candidates=candidates,
-    )
-    if not report.updated_carriers:
-        # 一个运营商都没探完（额度耗尽、Token 失效、Globalping 不可达）：定时器必须显示失败，
-        # 不能让 24h TTL 告警永远不触发。
-        raise CloudApiError(
-            "；".join(report.warnings) or "本轮未更新任何运营商，已保留现有 Cloudflare 优选缓存"
-        )
-    # 缓存变了就重发一次订阅：Base64 订阅跟着新优选节点走，不必再手工 apply。
-    # 探测不持锁，但发布要进去：探测期间 edit-sub 改过的 Token 或 uninstall 删掉的
-    # state.json 不能被这次后台刷新用旧 state 盖回去。
-    store = StateStore(container.fs, container.paths)
-    with container.lock.acquire(container.paths.runtime_write_lock):
-        if not store.state_exists():
-            # 探测期间刚跑过 uninstall：连本轮写下的缓存一起收掉，不留孤儿文件。
-            container.fs.remove(container.paths.cloudflare_cdn_ips_file)
-            raise StateError(
-                "state.json 已在探测期间被删除（可能刚执行过 uninstall），本轮不发布订阅"
-            )
-        locked_state = store.load_state()
-        locked_spec = get_topology(locked_state.protocol)
-        if locked_spec.ip_optimizer == "none" or not locked_state.deploy_subscription:
-            # 探测期间重装成了模式 1/2 或改成不部署订阅：本轮缓存已无人消费，
-            # 一并收掉，不拿新缓存去重发一个按旧 spec 算出来的订阅。
-            container.fs.remove(container.paths.cloudflare_cdn_ips_file)
-            raise StateError(
-                "探测期间本机拓扑已切换为 "
-                f"{locked_state.protocol.value} 模式"
-                f"（deploy_subscription={locked_state.deploy_subscription}），本轮不发布订阅"
-            )
-        usage = (
-            traffic_guard.read_traffic_usage(container) if locked_spec.traffic_guard else None
-        )
-        if usage is not None and not usage.enforced:
-            # 熔断目标尚未落实：先按检查点收敛，不能把 Caddy 改回放行。
-            _, settled = traffic_guard.apply_cdn_traffic_state(
-                container, locked_state, usage, blocked=usage.blocked, verify=True
-            )
-            written = settled.written_files
-        else:
-            written = subscription_txn.republish_subscription(
-                container,
-                locked_state,
-                has_entries=bool(report.entries),
-                blocked=bool(usage is not None and usage.blocked),
-            )
-    # 订阅里的节点名按 IP 去重后顺延，与缓存里的运营商槽位不再逐一对齐：两个都回报，
-    # 排障时才能把“电信1”对应到客户端看到的 edge3。
-    node_by_ip = {
-        ip: name
-        for name, ip in cdn_ip_refresh.load_preferred_cdn_endpoints(container, locked_state)
-    }
-    if args.json:
-        _write_json(
-            out,
-            {
-                "entries": [
-                    {
-                        "node_name": node_by_ip.get(entry.ip),
-                        "carrier_tag": entry.carrier_tag,
-                        "slot": entry.slot,
-                        "ip": entry.ip,
-                        "pop": entry.pop,
-                        "carrier_asn": entry.carrier_asn,
-                        "p50_ms": entry.p50_ms,
-                        "p90_ms": entry.p90_ms,
-                        "loss_ratio": entry.loss_ratio,
-                        "ttfb_ms": entry.ttfb_ms,
-                        "bandwidth_mbps": entry.bandwidth_mbps,
-                        "score": entry.score,
-                    }
-                    for entry in report.entries
-                ],
-                "pending_carriers": list(report.pending_carriers),
-                "updated_carriers": list(report.updated_carriers),
-                "quota": (
-                    None
-                    if report.quota is None
-                    else {
-                        "started_with": report.quota.started_with,
-                        "credits_spent": report.quota.credits_spent,
-                        "remaining": report.quota.remaining,
-                        "limit": report.quota.limit,
-                        "reset_at_utc": report.quota.reset_at_utc,
-                    }
-                ),
-                "warnings": list(report.warnings),
-                "written_files": list(written),
-            },
-        )
-        return 0
-    detail: list[str] = []
-    for entry in report.entries:
-        slot = f"{CARRIER_LABELS[entry.carrier_tag]}{entry.slot}"
-        node = node_by_ip.get(entry.ip)
-        head = f"{node}（{slot}）" if node is not None else slot
-        ttfb = f" ttfb={entry.ttfb_ms:.0f}ms" if entry.ttfb_ms is not None else ""
-        bw = f" bw={entry.bandwidth_mbps:.1f}Mbps" if entry.bandwidth_mbps is not None else ""
-        detail.append(
-            f"  {head} {entry.ip} pop={entry.pop} p50={entry.p50_ms:.2f}ms "
-            f"p90={entry.p90_ms:.2f}ms loss={entry.loss_ratio:.1f}%{ttfb}{bw} "
-            f"score={entry.score:.2f}"
-        )
-    _write_lines(
-        out,
-        [
-            f"Cloudflare 优选节点：{len(report.entries)} 个"
-            "（丢包 >20% 或 HTTPS 不可用已剔除；按稳定性/延迟/TTFB 0–100 综合分降序）",
-            *detail,
-            *(
-                f"待补探测运营商：{'、'.join(str(asn) for asn in report.pending_carriers)}"
-                if report.pending_carriers
-                else []
-            ),
-            *(f"警告：{warning}" for warning in report.warnings),
-            f"已重发订阅产物：{len(written)} 个",
-        ],
-    )
-    return 0
-
-
 def _cmd_purge_cloud(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
@@ -1286,11 +1143,6 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_json(sub.add_parser("tcp-resume", help="内核重启后续装 Skyline Speeder"))
     _add_json(sub.add_parser("cdn-traffic-sync", help="采样并执行 CDN 流量保护"))
     _add_json(sub.add_parser("probe-log-apply", help="恢复 GFW 探针日志规则（开机单元调用）"))
-    refresh_parser = _add_json(
-        sub.add_parser("refresh-ips", help="刷新 CDN 优选边缘 IP 并重发订阅（仅影响 Base64 订阅）")
-    )
-    refresh_parser.add_argument("--candidates", type=int, help="覆盖本轮候选 IP 上限")
-
     update_parser = _add_json(
         sub.add_parser("update-core", help="更新核心（Xray 最新版 + 固定版 Caddy）")
     )
@@ -1334,7 +1186,6 @@ _HANDLERS: dict[str, _Handler] = {
     "tcp-resume": _cmd_tcp_resume,
     "cdn-traffic-sync": _cmd_cdn_traffic_sync,
     "probe-log-apply": _cmd_probe_log_apply,
-    "refresh-ips": _cmd_refresh_ips,
     "update-core": _cmd_update_core,
     "upgrade": _cmd_upgrade,
     "cleanup-partial": _cmd_cleanup_partial,

@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
 from easy_x.adapters.cloudflare import validate_cf_token
-from easy_x.domain.cdn_ip_pool import preferred_node_names
+from easy_x.domain.cdn_edges import fixed_cdn_endpoints
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
     CERTBOT_LINEAGE_DIRECT,
@@ -32,7 +32,6 @@ from easy_x.domain.models import (
 from easy_x.domain.topology import ProtocolId, get_topology
 from easy_x.domain.validators import (
     validate_fqdn,
-    validate_globalping_token,
     validate_ipv4,
     validate_local_node_name,
     validate_sub_download_name,
@@ -52,21 +51,22 @@ from easy_x.workflows._common import (
     read_camouflage_manifest,
     require_ssl_strict,
 )
-from easy_x.workflows.cdn_ip_refresh import refresh_preferred_cdn_ips
-from easy_x.workflows.container import (
-    CADDY_UNIT,
-    CLOUDFLARE_IP_REFRESH_UNITS,
-    ServiceContainer,
-)
+from easy_x.workflows.container import CADDY_UNIT, ServiceContainer
 from easy_x.workflows.host_init import run_init
 from easy_x.workflows.journal import InstallJournal
 from easy_x.workflows.state_store import StateStore
 from easy_x.workflows.subscription_txn import (
     SubscriptionPublishResult,
     publish_subscription_transaction,
-    republish_subscription,
 )
-from easy_x.workflows.traffic_guard import ensure_sampling_units, seed_userinfo
+from easy_x.workflows.traffic_guard import (
+    TrafficUsage,
+    ensure_sampling_units,
+    limit_bytes_for,
+    read_traffic_usage,
+    seed_userinfo,
+    write_userinfo,
+)
 from easy_x.workflows.verification import verify_local_deployment, verify_public_deployment
 
 REBOOT_SERVICE = "easy_x-reboot.service"
@@ -95,7 +95,6 @@ class InstallRequest:
     cf_origin_domain: str | None = None
     aws_access_key_id: str | None = None
     aws_secret_access_key: SecretStr | None = None
-    globalping_token: SecretStr | None = None
     tcp_acceleration: TcpAcceleration | None = None
     ssh_port: int | None = None
     scheduled_reboot_enabled: bool = False
@@ -116,7 +115,6 @@ class InstallRequest:
         cdn_edge_address: str | None,
         aws_access_key_id: str | None,
         aws_secret_access_key: SecretStr | None,
-        globalping_token: SecretStr | None = None,
         arch: str,
         scheduled_reboot_hour: int | None,
         camouflage: CamouflageArchetype,
@@ -149,7 +147,6 @@ class InstallRequest:
             cf_origin_domain=answers.get("cf_origin_domain"),
             aws_access_key_id=aws_access_key_id,
             aws_secret_access_key=aws_secret_access_key,
-            globalping_token=globalping_token,
             tcp_acceleration=tcp_acceleration,
             ssh_port=ssh_port,
             scheduled_reboot_enabled=scheduled_reboot_hour is not None,
@@ -263,14 +260,15 @@ def run_install(
             raise ValidationError("直连域名与 CDN 节点域名不能相同")
         if direct_node_name == cf_node_prefix:
             raise ValidationError("直连节点名与 CDN 节点名不能相同")
-        if spec.ip_optimizer != "none" and direct_node_name is not None:
-            preferred = preferred_node_names(cf_node_prefix)
-            if direct_node_name in preferred:
-                # 优选模式会渲染 <prefix><序号> 与 <prefix>-<大厂域> 节点：直连节点占用同名会让
-                # Mihomo 报重名，并把直连 Reality 节点从 PROXY 分组里静默过滤掉。
-                raise ValidationError(
-                    f"直连节点名不能占用优选或固定节点名：{direct_node_name}"
-                )
+        if (
+            spec.cdn_provider == "cloudflare"
+            and direct_node_name is not None
+            and direct_node_name
+            in {name for name, _domain in fixed_cdn_endpoints(cf_node_prefix)}
+        ):
+            # 模式 3 会渲染 <prefix>-<大厂域> 节点：直连节点占用同名会让 Mihomo 报重名，
+            # 并把直连 Reality 节点从 PROXY 分组里静默过滤掉。
+            raise ValidationError(f"直连节点名不能占用固定大厂域节点名：{direct_node_name}")
     elif request.cf_node_domain is not None or request.cf_node_prefix is not None:
         raise ValidationError(f"{request.protocol.value} 不使用 CDN 节点域名与 CDN 节点名")
     if spec.cdn_provider == "cloudfront":
@@ -299,8 +297,6 @@ def run_install(
                 cf_origin_domain=None,
                 direct_domain=direct_domain,
             )
-    if spec.cdn_provider == "cloudflare" and request.globalping_token is not None:
-        validate_globalping_token(request.globalping_token)
     request = replace(
         request,
         vps_public_ipv4=validate_ipv4(request.vps_public_ipv4),
@@ -709,7 +705,37 @@ def run_install(
                     )
                 notify("已完成：伪装站点部署")
             # --- runtime units, subscription products and host access --------------
-            container.write_proxy_config(state)
+            # 卸载会保留 cdn-traffic.json（同月重装继续计量），所以新装必须继承检查点：
+            # 否则运行时会放行、订阅头却写着额度耗尽，形成 fail-open 的不一致态。
+            traffic_usage: TrafficUsage | None = None
+            if spec.traffic_guard:
+                try:
+                    traffic_usage = read_traffic_usage(container)
+                except StateError:
+                    # 损坏的检查点不拦住安装：cdn-traffic-sync 会备份并按熔断处理。
+                    local_warnings.append(
+                        "现有流量检查点不可读，本次安装不继承计量；"
+                        "cdn-traffic-sync 会备份该文件并按熔断处理"
+                    )
+                if (
+                    traffic_usage is not None
+                    and traffic_usage.period != container.clock.now_utc().strftime("%Y-%m")
+                ):
+                    # 跨月的旧计量没有约束力：归零与解封由 cdn-traffic-sync 负责。
+                    traffic_usage = None
+            limit_bytes = limit_bytes_for(state)
+            # 检查点可能停在"已超额但 blocked 还没翻转"的中间态（手工编辑或半途中断）：
+            # 安装直接按超额挡住，不留给 15 秒后的 cdn-traffic-sync 去补那一次放行。
+            blocked = traffic_usage is not None and (
+                traffic_usage.blocked or traffic_usage.used_bytes >= limit_bytes
+            )
+            if traffic_usage is not None and blocked:
+                local_warnings.append(
+                    f"本机保留了本月流量计量（已用 {traffic_usage.used_bytes / 1024**3:.1f} GiB，"
+                    f"上限 {limit_bytes / 1024**3:.0f} GiB）："
+                    "本次安装按熔断态发布，次月 1 日 UTC 自动恢复"
+                )
+            container.write_proxy_config(state, blocked=blocked)
             container.systemd.install_units(
                 (
                     (
@@ -734,10 +760,13 @@ def run_install(
             )
             container.systemd.enable_and_start(container.proxy_unit(state))
             notify("已完成：代理服务启动")
-            if spec.traffic_guard:
+            if traffic_usage is not None:
+                # 已用量立刻写进订阅头：先写 0 再等 15 秒采样会让客户端先看到空额度。
+                write_userinfo(container, state, traffic_usage)
+            elif spec.traffic_guard:
                 seed_userinfo(container, state)
             subscription = publish_subscription_transaction(
-                container, state, verify=False, reload_caddyfile=False
+                container, state, blocked=blocked, verify=False, reload_caddyfile=False
             )
             notify(
                 "已完成：订阅产物发布"
@@ -792,34 +821,6 @@ def run_install(
                     ),
                 ]
                 timer_names.append(REBOOT_TIMER)
-            if (
-                spec.cdn_provider == "cloudflare"
-                and request.globalping_token is not None
-                and request.deploy_subscription
-            ):
-                ip_timer, ip_service = CLOUDFLARE_IP_REFRESH_UNITS
-                maintenance += [
-                    (
-                        ip_service,
-                        container.systemd.render_service_unit(
-                            description="easy_x Cloudflare preferred IP refresh",
-                            exec_start=f"{paths.command_path} refresh-ips",
-                            unit_type="oneshot",
-                            restart="no",
-                        ),
-                    ),
-                    (
-                        ip_timer,
-                        container.systemd.render_timer_unit(
-                            description="easy_x Cloudflare preferred IP refresh timer",
-                            unit=ip_service,
-                            on_unit_active_sec="3h",
-                            on_active_sec="3h",
-                            randomized_delay_sec="20m",
-                        ),
-                    ),
-                ]
-                timer_names.append(ip_timer)
             container.systemd.install_units(maintenance)
             for timer in timer_names:
                 container.systemd.enable_and_start(timer)
@@ -837,13 +838,8 @@ def run_install(
                 progress = journal.record_local_step(progress, "probe_log")
                 ensure_probe_log_ready(container)
                 notify("已完成：GFW 探针日志规则启用")
-            if (
-                spec.cdn_provider == "cloudflare"
-                and request.globalping_token is not None
-                and request.deploy_subscription
-            ):
-                progress = journal.record_local_step(progress, "preferred_cdn_ip_state")
-            verify_local_deployment(container, state)
+            # 熔断态下 10086 入站按设计不再监听：验收要按同一口径跳过它。
+            verify_local_deployment(container, state, blocked=blocked)
             notify("已完成：本地部署校验")
             if request.verify_public:
                 verify_public_deployment(
@@ -851,9 +847,6 @@ def run_install(
                 )
                 notify("已完成：公网部署校验")
             store.save_cf_token(request.cf_token)
-            # 只有真正会用上优选的模式才落盘 Globalping Token：模式 3 不部署订阅时全流程用不到它。
-            if request.globalping_token is not None and request.deploy_subscription:
-                store.save_globalping_token(request.globalping_token)
             store.save_state(state)
             notify("已完成：安装状态保存")
         except BaseException as exc:
@@ -880,38 +873,6 @@ def run_install(
         # 收尾删除在事务区外：删失败不能回滚一次已成功的安装。
         store.remove_progress()
         store.remove_identity()
-
-        # 优选刷新要花约 1-4 分钟，且在 state.json 落盘之后：放在回滚事务区外，
-        # 这样 Ctrl-C 或与安装成败无关的探测失败都不会把已完成的部署回滚成脑裂态。
-        # 模式 3 的优选只服务订阅产物：不部署订阅时连这一次冷启动探测也不跑，免得白花额度。
-        if (
-            spec.cdn_provider == "cloudflare"
-            and request.globalping_token is not None
-            and request.deploy_subscription
-        ):
-            notify("开始：Cloudflare 优选 IP 刷新")
-            try:
-                ip_report = refresh_preferred_cdn_ips(
-                    container,
-                    on_step=notify,
-                    token=request.globalping_token,
-                    sni=state.cf_node_domain,
-                )
-                local_warnings.extend(ip_report.warnings)
-                # 首次发布发生在优选缓存生成之前；重发失败也只告警，不回滚已成功的安装。
-                republish_subscription(
-                    container,
-                    state,
-                    has_entries=bool(ip_report.entries),
-                    verify=False,
-                    reload_caddyfile=False,
-                )
-            except (EasyXError, OSError) as exc:
-                local_warnings.append(
-                    f"Cloudflare 优选 IP 刷新或订阅重发失败（{exc}），"
-                    "已保留现有缓存与订阅"
-                )
-            notify("已完成：Cloudflare 优选 IP 刷新")
     return InstallResult(
         state=state,
         subscription=subscription,

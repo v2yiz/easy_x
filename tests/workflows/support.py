@@ -14,7 +14,6 @@ from easy_x.adapters.core_installer import ArchName, CoreInstallResult, CoreName
 from easy_x.adapters.fs import AtomicFileStore
 from easy_x.adapters.host_init import _PORT_LINE_RE
 from easy_x.adapters.lock import FlockLockProvider
-from easy_x.domain.cdn_ip_pool import HttpProbeSample, TcpProbeSample
 from easy_x.domain.constants import (
     INSTALL_PROGRESS_SCHEMA_VERSION,
     PORT_LOCAL_CDN_BACKEND,
@@ -38,7 +37,6 @@ from easy_x.ports.cloud import (
     DnsRecord,
     ZoneSettingsSnapshot,
 )
-from easy_x.ports.probe import GlobalpingQuota, HttpProbeRequest, TcpProbeRequest
 from easy_x.ports.system import CommandResult, HttpResponse
 from easy_x.workflows import (
     host_init,
@@ -62,7 +60,6 @@ _AWS_KEY = "AKIAVAPNELVJJ9335XY"
 _AWS_SECRET = "aws-secret-value-do-not-persist"
 
 
-_GLOBALPING_TOKEN = "globalping-token-2026"
 
 
 _RESUME_UUID = "0f0e0d0c-0b0a-4909-8807-060504030201"
@@ -433,14 +430,6 @@ class _Cloudflare:
         self.ns_delegations: list[tuple[str, tuple[str, ...]]] = []
         self.ssl_mode = "strict"
         self.zones: tuple[tuple[str, str], ...] = (("zone-1", "example.com"),)
-        self.official_ipv4_cidrs: tuple[str, ...] = (
-            "103.21.244.0/22",
-            "104.16.0.0/13",
-            "172.64.0.0/13",
-            "188.114.96.0/20",
-        )
-        self.h2_rejected_ips: set[str] = set()
-        self.h2_checked_sni: list[str] = []
 
     def verify_token_and_zone(self, token: SecretStr, zone_name: str) -> str:
         self.calls.append(f"verify:{zone_name}")
@@ -535,23 +524,6 @@ class _Cloudflare:
     ) -> tuple[str, str]:
         self.calls.append(f"transform_rule:{hostname}")
         return ("ruleset-transform", "rule-transform")
-
-    def fetch_official_ipv4_cidrs(self) -> tuple[str, ...]:
-        self.calls.append("fetch_official_ipv4_cidrs")
-        return self.official_ipv4_cidrs
-
-    def filter_tls_h2_candidates(
-        self,
-        ips: Sequence[str],
-        *,
-        sni: str,
-        limit: int,
-        timeout: float = 1.5,
-    ) -> tuple[str, ...]:
-        self.calls.append(f"filter_tls_h2:{sni}:{limit}")
-        self.h2_checked_sni.append(sni)
-        accepted = [ip for ip in ips if ip not in self.h2_rejected_ips]
-        return tuple(accepted[:limit])
 
 class _CloudFront:
     """AwsCloudFrontGateway double with one canned distribution per alias."""
@@ -766,89 +738,6 @@ class _AdvancingClock(_Clock):
         self.monotonic_value += seconds
 
 
-class _Globalping:
-    """GlobalpingGateway double that spends credits and returns one sample per carrier."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, tuple[int, ...]]] = []
-        self.http_calls: list[tuple[str, str, tuple[int, ...]]] = []
-        self.http_failed_ips: set[str] = set()
-        self.remaining: int | None = 500
-        self.reset_seconds: int | None = None
-        # 按调用顺序覆盖“本次提交后剩余额度”，模拟共享额度被动下降的真实跳变。
-        self.remaining_plan: list[int] | None = None
-        # 第 N 次总测量调用（1 起）抛这个异常，模拟 429 或网络故障。
-        self.fail_on_call: int | None = None
-        self.error: Exception = CloudApiError(
-            "globalping POST /measurements returned http 429"
-        )
-        self._total_calls = 0
-
-    def _consume_quota(self, cost: int) -> GlobalpingQuota:
-        self._total_calls += 1
-        if self.fail_on_call is not None and self._total_calls == self.fail_on_call:
-            raise self.error
-        plan = self.remaining_plan
-        if plan is not None and self._total_calls <= len(plan):
-            self.remaining = plan[self._total_calls - 1]
-        elif self.remaining is not None:
-            self.remaining = max(0, self.remaining - cost)
-        return GlobalpingQuota(
-            remaining=self.remaining, limit=500, reset_seconds=self.reset_seconds
-        )
-
-    def measure_tcp(
-        self,
-        request: TcpProbeRequest,
-        *,
-        token: SecretStr,
-        timeout_seconds: float = 30.0,
-    ) -> tuple[tuple[TcpProbeSample, ...], GlobalpingQuota]:
-        self.calls.append((request.target_ip, tuple(request.carrier_asns)))
-        quota = self._consume_quota(
-            len(request.carrier_asns) * request.probe_limit_per_carrier
-        )
-        octet = int(request.target_ip.rsplit(".", 1)[-1])
-        samples = tuple(
-            TcpProbeSample(
-                target_ip=request.target_ip,
-                carrier_asn=asn,
-                probe_city="",
-                probe_country="CN",
-                rtts_ms=(float(octet), float(octet) + 2.0),
-                loss_ratio=0.0,
-            )
-            for asn in request.carrier_asns
-        )
-        return samples, quota
-
-    def measure_http(
-        self,
-        request: HttpProbeRequest,
-        *,
-        token: SecretStr,
-        timeout_seconds: float = 30.0,
-    ) -> tuple[tuple[HttpProbeSample, ...], GlobalpingQuota]:
-        self.http_calls.append((request.target_ip, request.host, tuple(request.carrier_asns)))
-        quota = self._consume_quota(
-            len(request.carrier_asns) * request.probe_limit_per_carrier
-        )
-        octet = int(request.target_ip.rsplit(".", 1)[-1])
-        ok = request.target_ip not in self.http_failed_ips
-        samples = tuple(
-            HttpProbeSample(
-                target_ip=request.target_ip,
-                carrier_asn=asn,
-                probe_city="",
-                probe_country="CN",
-                http_ok=ok,
-                ttfb_ms=float(octet) * 3.0 + 150.0 if ok else None,
-            )
-            for asn in request.carrier_asns
-        )
-        return samples, quota
-
-
 class _Host:
     """Everything one isolated end-to-end run needs."""
 
@@ -875,7 +764,6 @@ class _Host:
         self.certbot = _Certbot()
         self.clock = _Clock()
         self.cores = _Cores(self.paths.etc_dir)
-        self.globalping = _Globalping()
         base = ServiceContainer.from_ports(
             paths=self.paths,
             templates_dir=_TEMPLATES,
@@ -887,7 +775,6 @@ class _Host:
             cloudflare=self.cloudflare,
             cloudfront=self.cloudfront,
             certbot=self.certbot,
-            globalping=self.globalping,
             host_root=root,
         )
         self.container: ServiceContainer = replace(

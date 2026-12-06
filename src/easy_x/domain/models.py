@@ -6,7 +6,7 @@ from dataclasses import dataclass, fields
 from types import MappingProxyType
 from typing import Literal, cast
 
-from easy_x.domain.cdn_ip_pool import preferred_node_names
+from easy_x.domain.cdn_edges import fixed_cdn_endpoints
 from easy_x.domain.constants import (
     HOST_INIT_SCHEMA_VERSION,
     INSTALL_PROGRESS_SCHEMA_VERSION,
@@ -249,13 +249,14 @@ class State:
                 self.direct_node_name, field_name="direct_node_name"
             )
         if (
-            spec.ip_optimizer != "none"
+            spec.cdn_provider == "cloudflare"
             and self.cf_node_prefix is not None
             and self.direct_node_name is not None
-            and self.direct_node_name in preferred_node_names(self.cf_node_prefix)
+            and self.direct_node_name
+            in {name for name, _domain in fixed_cdn_endpoints(self.cf_node_prefix)}
         ):
             raise StateError(
-                "direct_node_name must not reuse an optimised node name of"
+                "direct_node_name must not reuse a fixed edge node name of"
                 f" cf_node_prefix {self.cf_node_prefix}"
             )
         cdn_group_name = self.subscription_config.cdn_group_name
@@ -267,13 +268,16 @@ class State:
             ):
                 raise StateError("cdnGroupName must differ from direct_node_name")
             if (
-                spec.ip_optimizer != "none"
+                spec.cdn_provider == "cloudflare"
                 and self.cf_node_prefix is not None
                 and cdn_group_name.lower()
-                in {name.lower() for name in preferred_node_names(self.cf_node_prefix)}
+                in {
+                    name.lower()
+                    for name, _domain in fixed_cdn_endpoints(self.cf_node_prefix)
+                }
             ):
                 raise StateError(
-                    "cdnGroupName must not reuse an optimised node name of"
+                    "cdnGroupName must not reuse a fixed edge node name of"
                     f" cf_node_prefix {self.cf_node_prefix}"
                 )
         if self.cf_node_domain is not None and self.direct_domain == self.cf_node_domain:
@@ -342,12 +346,14 @@ class State:
                     cdn_group_forbidden.append(raw_direct_node_name)
                 if (
                     cf_node_prefix is not None
-                    and get_topology(_as_str(raw, "protocol")).ip_optimizer != "none"
+                    and get_topology(_as_str(raw, "protocol")).cdn_provider == "cloudflare"
                 ):
-                    # 优选模式还会渲染 <prefix><序号> 与固定大厂域节点：加载时同步拦截重名。
-                    preferred = preferred_node_names(cf_node_prefix)
-                    local_names.extend(preferred)
-                    cdn_group_forbidden.extend(preferred)
+                    # 模式 3 还会渲染固定大厂域节点：加载时同步拦截重名。
+                    fixed = [
+                        name for name, _domain in fixed_cdn_endpoints(cf_node_prefix)
+                    ]
+                    local_names.extend(fixed)
+                    cdn_group_forbidden.extend(fixed)
             return cls(
                 schema_version=_as_schema_version(raw, STATE_SCHEMA_VERSION),
                 protocol=get_topology(_as_str(raw, "protocol")).protocol,

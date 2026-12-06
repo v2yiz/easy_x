@@ -330,6 +330,23 @@ def test_update_cores_reinstalls_and_restarts_services(tmp_path: Path) -> None:
     assert host.runner.count("systemctl", "reload-or-restart", "easy_x-caddy.service") == 1
 
 
+def test_apply_local_blocks_an_over_limit_checkpoint_without_the_flag(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.paths.traffic_state_file.write_text(
+        '{"schema_version":1,"period":"2026-05","used_bytes":1060000000000,'
+        '"last_uplink":0,"last_downlink":0,"blocked":false,"enforced":true}\n',
+        encoding="utf-8",
+    )
+
+    lifecycle.apply_local(host.container)
+
+    assert _caddy_is_blocked(host)
+    # 检查点必须当场跟运行态对齐：apply 之后立刻 status 就该看到 blocked=true。
+    usage = traffic_guard.read_traffic_usage(host.container)
+    assert usage is not None and usage.blocked and usage.enforced
+
+
 def test_apply_local_backfills_the_probe_log_unit(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFRONT)
@@ -337,6 +354,34 @@ def test_apply_local_backfills_the_probe_log_unit(tmp_path: Path) -> None:
     unit.unlink()
     lifecycle.apply_local(host.container)
     assert unit.exists()
+
+
+def test_apply_local_drops_the_removed_preferred_ip_state(tmp_path: Path) -> None:
+    """0.23 升上来时留下的优选定时器、Globalping 凭据与缓存由第一次 apply 收敛掉。"""
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFLARE)
+    legacy_units = (
+        host.paths.systemd_dir / "easy_x-cloudflare-ip-refresh.timer",
+        host.paths.systemd_dir / "easy_x-cloudflare-ip-refresh.service",
+    )
+    for unit in legacy_units:
+        unit.write_text("[Unit]\n", encoding="utf-8")
+    legacy_token = host.paths.etc_dir / "globalping.token"
+    legacy_cache = host.paths.var_lib_dir / "cloudflare-cdn-ips.json"
+    legacy_lock = host.paths.var_lib_dir / "preferred-ip-refresh.lock"
+    for path, payload in (
+        (legacy_token, "legacy-token"),
+        (legacy_cache, "{}"),
+        (legacy_lock, ""),
+    ):
+        path.write_text(payload, encoding="utf-8")
+
+    lifecycle.apply_local(host.container)
+
+    assert not any(unit.exists() for unit in legacy_units)
+    assert not legacy_token.exists()
+    assert not legacy_cache.exists()
+    assert not legacy_lock.exists()
 
 
 def test_apply_local_calls_skyline_ensure_applied_and_drops_the_setup_unit(

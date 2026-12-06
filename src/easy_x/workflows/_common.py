@@ -2,11 +2,18 @@
 
 import json
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 
 from easy_x.adapters._common import failure_message
 from easy_x.adapters.host_init import sshd_owned_ports
-from easy_x.domain.errors import CloudApiError, ConfigError, ExternalCommandError, StateError
+from easy_x.domain.errors import (
+    CloudApiError,
+    ConfigError,
+    EasyXError,
+    ExternalCommandError,
+    StateError,
+)
 from easy_x.domain.models import SecretStr
 from easy_x.domain.validators import matches_domain_scope
 from easy_x.ports.cloud import CloudFrontDistribution, DnsRecord
@@ -17,6 +24,23 @@ from easy_x.workflows.container import (
     ServiceContainer,
     install_probe_log_unit,
 )
+
+# 0.23 及更早版本的 CDN 优选链路：定时器、凭据与缓存在 0.24 一并删除。升级上来的主机
+# 靠 apply / uninstall 收敛一次，免得留下永远失败的单元和一份没人再用的 Globalping 凭据。
+_LEGACY_PREFERRED_IP_UNITS: tuple[str, ...] = (
+    "easy_x-cloudflare-ip-refresh.timer",
+    "easy_x-cloudflare-ip-refresh.service",
+)
+
+
+def remove_legacy_preferred_ip_state(container: ServiceContainer) -> None:
+    """Drop the removed preferred-IP units, the Globalping token, cache and refresh lock."""
+    for unit in _LEGACY_PREFERRED_IP_UNITS:
+        with suppress(EasyXError, OSError):
+            container.systemd.remove_unit(unit)
+    container.fs.remove(container.paths.etc_dir / "globalping.token")
+    container.fs.remove(container.paths.var_lib_dir / "cloudflare-cdn-ips.json")
+    container.fs.remove(container.paths.var_lib_dir / "preferred-ip-refresh.lock")
 
 
 def delete_scoped_dns_records(

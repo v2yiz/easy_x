@@ -38,22 +38,19 @@ def test_command_runner_hides_easy_x_credentials_from_children(
     assert result.stdout.splitlines() == ["absent", "absent", "/usr/local/lib/easy_x"]
 
 
-def test_command_runner_strips_the_globalping_token_from_children(
+def test_command_runner_passes_unprefixed_environment_through(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # GLOBALPING_TOKEN 没有 EASY_X_ 前缀，得靠精确名字剔除，否则会进每个子进程环境。
-    monkeypatch.setenv("GLOBALPING_TOKEN", "gp-token-must-not-leak")
     monkeypatch.setenv("EASY_X_CF_TOKEN", "cf-token-must-not-leak")
     monkeypatch.setenv("UNRELATED_VISIBLE", "visible")
     script = (
-        "import os; print(os.environ.get('GLOBALPING_TOKEN', 'absent')); "
-        "print(os.environ.get('EASY_X_CF_TOKEN', 'absent')); "
+        "import os; print(os.environ.get('EASY_X_CF_TOKEN', 'absent')); "
         "print(os.environ.get('UNRELATED_VISIBLE', 'absent'))"
     )
 
     result = SubprocessCommandRunner().run([sys.executable, "-c", script])
 
-    assert result.stdout.splitlines() == ["absent", "absent", "visible"]
+    assert result.stdout.splitlines() == ["absent", "visible"]
 
 
 def test_command_runner_times_out_and_rejects_empty_argv() -> None:

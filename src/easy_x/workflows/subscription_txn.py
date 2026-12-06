@@ -6,7 +6,6 @@ from pathlib import Path
 
 from easy_x.domain.errors import EasyXError
 from easy_x.domain.models import State
-from easy_x.domain.topology import get_topology
 from easy_x.renderers import (
     SubscriptionBundle,
     render_caddyfile,
@@ -14,7 +13,6 @@ from easy_x.renderers import (
     validate_caddyfile,
 )
 from easy_x.workflows._common import reload_caddy
-from easy_x.workflows.cdn_ip_refresh import load_preferred_cdn_endpoints
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 from easy_x.workflows.verification import verify_local_deployment
@@ -60,12 +58,7 @@ def publish_subscription_transaction(
     if state.deploy_subscription:
         store = StateStore(container.fs, container.paths)
         mihomo_template = store.load_template_text(container.templates_dir, "mihomo.yaml")
-        cdn_endpoints: tuple[tuple[str, str], ...] = ()
-        if get_topology(state.protocol).ip_optimizer != "none":
-            cdn_endpoints = load_preferred_cdn_endpoints(container, state)
-        bundle = render_subscription_bundle(
-            state, mihomo_template=mihomo_template, cdn_endpoints=cdn_endpoints
-        )
+        bundle = render_subscription_bundle(state, mihomo_template=mihomo_template)
     caddyfile = render_caddyfile(
         state, container.caddy_paths(state), blocked=blocked, subscription_ok=subscription_ok
     )
@@ -91,26 +84,6 @@ def publish_subscription_transaction(
             reload_caddy(container)
         raise
     return SubscriptionPublishResult(written_files=tuple(sorted(bundle.files)))
-
-
-def republish_subscription(
-    container: ServiceContainer,
-    state: State,
-    *,
-    has_entries: bool,
-    blocked: bool = False,
-    verify: bool = True,
-    reload_caddyfile: bool = True,
-) -> tuple[str, ...]:
-    """Re-render subscription products after the preferred-IP cache changed.
-
-    ``blocked`` 必须由调用方按流量检查点传入：熔断期间重发订阅不能把 Caddy 改回放行。
-    """
-    if not state.deploy_subscription or not has_entries:
-        return ()
-    return publish_subscription_transaction(
-        container, state, blocked=blocked, verify=verify, reload_caddyfile=reload_caddyfile
-    ).written_files
 
 
 def _restore(container: ServiceContainer, path: Path, snapshot: bytes | None) -> None:

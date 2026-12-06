@@ -568,28 +568,41 @@ def test_subscription_mihomo_external_nodes() -> None:
     assert "#edge-Shopify" in decoded
 
 
-def test_subscription_mode3_with_optimised_endpoints_keeps_base64_and_prunes_mihomo() -> None:
+def test_subscription_mode3_flattens_the_fixed_edge_pool_for_base64() -> None:
     bundle = render_subscription_bundle(
-        _state("reality-cloudflare"),
-        mihomo_template=_template("mihomo.yaml"),
-        cdn_endpoints=(("edge1", "104.16.1.10"), ("edge2", "104.16.2.10")),
+        _state("reality-cloudflare"), mihomo_template=_template("mihomo.yaml")
     )
     uris = base64.b64decode(bundle.files["base64.txt"]).decode("utf-8").splitlines()
     uri_names = [uri.split("#", 1)[1] for uri in uris]
-    assert uri_names[:3] == ["direct-node", "edge1", "edge2"]
-    assert "@104.16.1.10:443?" in uris[1]
-    assert "@104.16.2.10:443?" in uris[2]
-    assert "edge" not in uri_names
-    assert "edge-Shopify" in uri_names
-    assert "reality-ext" in uri_names
-    all_uris = base64.b64decode(bundle.files["base64-all.txt"]).decode("utf-8").splitlines()
-    all_uri_names = [uri.split("#", 1)[1] for uri in all_uris]
-    assert "edge1" in all_uri_names
+    # Base64 是纯链接列表，只能平铺：直连 + 单 CDN 节点 + 6 个固定大厂域。
+    assert uri_names[:8] == [
+        "direct-node",
+        "edge",
+        "edge-Shopify",
+        "edge-Notion",
+        "edge-Visa-SG",
+        "edge-Canva",
+        "edge-DigitalOcean",
+        "edge-TimeIS",
+    ]
+    assert "@edge.example.com:443?" in uris[1]
+    assert "@shops.myshopify.com:443?" in uris[2]
+    all_uri_names = [
+        uri.split("#", 1)[1]
+        for uri in base64.b64decode(bundle.files["base64-all.txt"]).decode("utf-8").splitlines()
+    ]
     assert "opt-reality-ext" in all_uri_names
 
     mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
-    assert '"edge1"' not in mihomo
-    assert '"edge2"' not in mihomo
+    proxies = mihomo.split("proxies:", 1)[1].split("\nproxy-groups:", 1)[0]
+    proxy_blocks = [
+        line.strip().removeprefix("- name: ").strip('"')
+        for line in proxies.splitlines()
+        if line.strip().startswith("- name:")
+    ]
+    # 单 CDN 节点在 Mihomo 里是均载组的组名，不再是一份可直连的 proxy 块。
+    assert "edge" not in proxy_blocks
+    assert "edge-Shopify" in proxy_blocks
     proxy_groups = mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
     proxy_group = proxy_groups.split("- name: PROXY", 1)[1].split("\n    - name:", 1)[0]
     proxy_members = [
@@ -613,8 +626,14 @@ def test_subscription_mode3_with_optimised_endpoints_keeps_base64_and_prunes_mih
         for line in lb_group.splitlines()
         if line.strip().startswith("- ")
     ]
-    assert len(lb_members) == 6
-    assert lb_members[0] == "edge-Shopify"
+    assert lb_members == [
+        "edge-Shopify",
+        "edge-Notion",
+        "edge-Visa-SG",
+        "edge-Canva",
+        "edge-DigitalOcean",
+        "edge-TimeIS",
+    ]
 
     # 自定义 cdnGroupName（含 emoji 与中文）覆盖默认 cf_node_prefix。
     base_state = _state("reality-cloudflare")

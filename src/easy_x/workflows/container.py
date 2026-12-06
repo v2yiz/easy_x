@@ -10,7 +10,6 @@ from easy_x.adapters.cloudflare import CloudflareAdapter
 from easy_x.adapters.core_installer import CoreInstaller
 from easy_x.adapters.firewall import UfwFirewallManager
 from easy_x.adapters.fs import AtomicFileStore
-from easy_x.adapters.globalping import GlobalpingAdapter
 from easy_x.adapters.host_init import HostInitializer
 from easy_x.adapters.http import UrllibHttpClient
 from easy_x.adapters.lock import FlockLockProvider, SystemClock
@@ -28,7 +27,6 @@ from easy_x.ports.cloud import (
     CertbotGateway,
     CloudflareGateway,
 )
-from easy_x.ports.probe import GlobalpingGateway
 from easy_x.ports.system import (
     Clock,
     CommandRunner,
@@ -54,10 +52,6 @@ CERT_RENEW_UNITS: tuple[str, ...] = (
     "easy_x-certbot-renew.service",
 )
 PROBE_LOG_UNIT = "easy_x-probe-log.service"
-CLOUDFLARE_IP_REFRESH_UNITS: tuple[str, ...] = (
-    "easy_x-cloudflare-ip-refresh.timer",
-    "easy_x-cloudflare-ip-refresh.service",
-)
 CADDY_ADMIN_SOCKET = "/run/easy_x-caddy/admin.sock"
 
 
@@ -82,7 +76,6 @@ class ServiceContainer:
     host_init: HostInitializer
     core_installer: CoreInstaller
     skyline: SkylineManager
-    globalping: GlobalpingGateway
 
     @classmethod
     def from_ports(
@@ -98,7 +91,6 @@ class ServiceContainer:
         cloudflare: CloudflareGateway,
         cloudfront: AwsCloudFrontGateway,
         certbot: CertbotGateway,
-        globalping: GlobalpingGateway | None = None,
         host_root: Path | None = None,
     ) -> "ServiceContainer":
         """Assemble a container from injected ports, optionally anchoring host paths."""
@@ -145,7 +137,6 @@ class ServiceContainer:
             host_init=host_init,
             core_installer=CoreInstaller(runner, http, fs, paths),
             skyline=SkylineManager(runner, http, fs, paths, host_root=host_prefix),
-            globalping=GlobalpingAdapter(http, clock) if globalping is None else globalping,
         )
 
     @classmethod

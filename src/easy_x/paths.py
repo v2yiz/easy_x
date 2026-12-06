@@ -110,15 +110,3 @@ class PathLayout:
     @property
     def camouflage_manifest(self) -> Path:
         return self.var_lib_dir / "camouflage-managed.json"
-
-    @property
-    def globalping_token_file(self) -> Path:
-        return self.etc_dir / "globalping.token"
-
-    @property
-    def cloudflare_cdn_ips_file(self) -> Path:
-        return self.var_lib_dir / "cloudflare-cdn-ips.json"
-
-    @property
-    def preferred_ip_refresh_lock(self) -> Path:
-        return self.var_lib_dir / "preferred-ip-refresh.lock"

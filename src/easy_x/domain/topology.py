@@ -27,7 +27,6 @@ CdnTransport = Literal["ws", "xhttp", "none"]
 EdgeGuard = Literal["origin_secret", "none"]
 CfRuleKind = Literal["none", "transform_rule_header"]
 CertTopology = Literal["single_le", "split_le"]
-IpOptimizer = Literal["none", "cloudflare"]
 
 
 @dataclass(frozen=True)
@@ -45,7 +44,6 @@ class TopologySpec:
     cert_topology: CertTopology
     traffic_guard: bool
     probe_log: bool
-    ip_optimizer: IpOptimizer = "none"
 
 
 TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
@@ -61,7 +59,6 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
         cert_topology="split_le",
         traffic_guard=False,
         probe_log=True,
-        ip_optimizer="none",
     ),
     ProtocolId.REALITY_CLOUDFRONT: TopologySpec(
         protocol=ProtocolId.REALITY_CLOUDFRONT,
@@ -75,7 +72,6 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
         cert_topology="single_le",
         traffic_guard=True,
         probe_log=True,
-        ip_optimizer="none",
     ),
     ProtocolId.REALITY_CLOUDFLARE: TopologySpec(
         protocol=ProtocolId.REALITY_CLOUDFLARE,
@@ -89,7 +85,6 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
         cert_topology="split_le",
         traffic_guard=False,
         probe_log=True,
-        ip_optimizer="cloudflare",
     ),
 }
 

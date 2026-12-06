@@ -8,7 +8,7 @@
 | :--- | :--- | :--- |
 | **模式 1 纯 Reality** | Zone Read + DNS Edit | — |
 | **模式 2 Reality + CloudFront** | Zone Read + DNS Edit | AWS IAM 访问密钥 |
-| **模式 3 Reality + CloudFlare** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | Globalping API Token（可选，部署订阅时用于三网 IP 精选） |
+| **模式 3 Reality + CloudFlare** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | 仅 Cloudflare API Token |
 
 > [!NOTE]
 > 订阅访问密码在 `easy_x install` 交互中生成或输入：回车自动生成单用户 Token；多用户可直接粘贴 `{"user1": "token1", "user2": "token2"}`（用户名 1–64 位字母/数字/`._-`，Token 8–128 位字母/数字/`._~-`）。安装后通过 `sudo easy_x edit-sub` 管理用户 Token。
@@ -158,14 +158,3 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
 进入该用户的 **Security credentials → Access keys → Create access key**，使用案例选择 **在 AWS 之外运行的应用程序**，创建后妥善保存 **Access Key ID** 与 **Secret Access Key**。
 
 ![AWS IAM 创建访问密钥：选择在 AWS 之外运行的应用程序](img/aws/aws-iam-create-access-key.svg)
-
-## 4. Globalping 凭据准备（模式 3 可选）
-
-模式 3 如需启用 Cloudflare 三网 IP 精选（仅影响 Base64 订阅输出），安装时提供下方的 Globalping API Token；不提供则 Base64 动态优选回退为单个 CDN 节点，Mihomo 订阅始终保留直连与隐藏均载组（聚合 6 个固定大厂边缘域名节点，组名默认沿用安装时填写的 CDN 节点名并可通过 `cdnGroupName` 自定义，外加已配置的外部聚合节点），其余功能不受影响。
-
-### 4.1 Globalping API Token
-
-1. 使用 GitHub 账号登录 [Globalping Dashboard](https://dash.globalping.io/)。
-2. 进入左侧 **Tokens → Generate a new token**，创建后立即保存（认证免费额度 500 tests/小时）。
-
-该 Token 在安装时以 `0600` 权限保存至 `/etc/easy_x/globalping.token`，供后台每 3 小时自动刷新三网优选 IP。

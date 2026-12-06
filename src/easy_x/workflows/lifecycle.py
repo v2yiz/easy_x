@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
 from easy_x.adapters.core_installer import resolve_local_arch
-from easy_x.domain.cdn_ip_pool import fixed_cdn_endpoints, preferred_node_names
+from easy_x.domain.cdn_edges import fixed_cdn_endpoints
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
     CERTBOT_LINEAGE_DIRECT,
@@ -31,9 +31,9 @@ from easy_x.workflows._common import (
     converge_cloudfront_distribution,
     ensure_probe_log_ready,
     reload_caddy,
+    remove_legacy_preferred_ip_state,
     require_ssl_strict,
 )
-from easy_x.workflows.cdn_ip_refresh import load_preferred_cdn_endpoints
 from easy_x.workflows.container import (
     CADDY_UNIT,
     ServiceContainer,
@@ -95,6 +95,8 @@ def apply_local(
     if blocked and unblock:
         raise UserInputError("--blocked 与 --unblock 不能同时指定")
     with container.lock.acquire(container.paths.runtime_write_lock):
+        # 0.23 → 0.24：优选链路已删，首次 apply 顺手清掉旧单元与凭据。
+        remove_legacy_preferred_ip_state(container)
         state = StateStore(container.fs, container.paths).load_state()
         spec = get_topology(state.protocol)
         if (blocked or unblock) and not spec.traffic_guard:
@@ -153,9 +155,14 @@ def apply_local(
                 )
                 effective_blocked = True
             if not blocked and not unblock and usage is not None:
-                effective_blocked = usage.blocked
-                if not usage.enforced:
-                    checkpoint = replace(usage, blocked=usage.blocked, enforced=False)
+                # 检查点可能停在"已超额但 blocked 还没翻转"的中间态：这里按超额挡住，
+                # 不先放行一次等 cdn-traffic-sync 来补。
+                exhausted_now = usage.blocked or exhausted
+                effective_blocked = exhausted_now
+                if not usage.enforced or exhausted_now != usage.blocked:
+                    # 目标态与检查点不一致也要重写一次：apply 返回后 status 的 blocked
+                    # 必须已经是 true，不能留 15 秒由 cdn-traffic-sync 去翻。
+                    checkpoint = replace(usage, blocked=exhausted_now, enforced=False)
             notify("已完成：读取流量检查点")
         if state.tcp_acceleration == "skyline":
             notify("开始：Skyline Speeder 调优")
@@ -400,12 +407,13 @@ def edit_subscription(
             name for name in (state.direct_node_name,) if name is not None
         )
         spec = get_topology(state.protocol)
-        if spec.ip_optimizer != "none" and state.cf_node_prefix is not None:
-            # 优选模式另外渲染 <prefix><序号> 与固定 <prefix>-<大厂域> 节点：同名外部节点会让
-            # Mihomo 报重名。
-            preferred = preferred_node_names(state.cf_node_prefix)
-            local_names = (*local_names, *preferred)
-            forbidden_group_names = (*forbidden_group_names, *preferred)
+        if spec.cdn_provider == "cloudflare" and state.cf_node_prefix is not None:
+            # 模式 3 另外渲染 <prefix>-<大厂域> 节点：同名外部节点会让 Mihomo 报重名。
+            fixed = tuple(
+                name for name, _domain in fixed_cdn_endpoints(state.cf_node_prefix)
+            )
+            local_names = (*local_names, *fixed)
+            forbidden_group_names = (*forbidden_group_names, *fixed)
         config = validate_subscription_config(
             raw,
             local_node_names=local_names,
@@ -527,20 +535,15 @@ def get_show_info(container: ServiceContainer) -> ShowSummary:
     uris: list[str] = []
     if spec.direct_reality:
         uris.append(build_xray_reality_uri(state))
-    if spec.ip_optimizer != "none":
-        endpoints = load_preferred_cdn_endpoints(container, state)
-        if endpoints:
-            uris.extend(
-                build_xray_cdn_uri(state, server_override=ip, name_override=name)
-                for name, ip in endpoints
-            )
-        else:
-            uris.append(build_xray_cdn_uri(state))
-        if state.deploy_subscription and state.cf_node_prefix is not None:
+    if spec.cdn_provider != "none":
+        uris.append(build_xray_cdn_uri(state))
+        if (
+            spec.cdn_provider == "cloudflare"
+            and state.deploy_subscription
+            and state.cf_node_prefix is not None
+        ):
             uris.extend(
                 build_xray_cdn_uri(state, server_override=domain, name_override=name)
                 for name, domain in fixed_cdn_endpoints(state.cf_node_prefix)
             )
-    elif spec.cdn_provider != "none":
-        uris.append(build_xray_cdn_uri(state))
     return ShowSummary(protocol=state.protocol, subscription_urls=urls, node_uris=tuple(uris))

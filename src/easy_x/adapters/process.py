@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 
 from easy_x.domain.errors import ExternalCommandError, ValidationError
 from easy_x.domain.models import SecretStr
-from easy_x.ports.system import CLEARED_ENV_NAMES, CommandResult
+from easy_x.ports.system import CommandResult
 
 # 子进程默认不继承 easy_x 自己的凭据环境变量，只透传启动器自己的两个。
 _ENV_PASSTHROUGH: frozenset[str] = frozenset({"EASY_X_INSTALL_DIR", "EASY_X_BIN_PATH"})
@@ -42,8 +42,7 @@ class SubprocessCommandRunner:
         merged_env = {
             str(key): value
             for key, value in os.environ.items()
-            if str(key) in _ENV_PASSTHROUGH
-            or (not str(key).startswith(clear_env_prefixes) and str(key) not in CLEARED_ENV_NAMES)
+            if str(key) in _ENV_PASSTHROUGH or not str(key).startswith(clear_env_prefixes)
         }
         if env is not None:
             merged_env.update({str(key): str(value) for key, value in env.items()})

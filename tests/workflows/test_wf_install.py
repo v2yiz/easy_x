@@ -36,6 +36,7 @@ from tests.workflows.support import (
     _AWS_SECRET,
     _CAMOUFLAGE_BYTES,
     _RESUME_UUID,
+    _caddy_is_blocked,
     _Host,
     _init,
     _install,
@@ -99,6 +100,61 @@ def test_install_every_topology_end_to_end(tmp_path: Path, protocol: ProtocolId)
         assert probes
         for headers in probes:
             assert headers is not None and ORIGIN_KEY_HEADER in headers
+
+
+def test_install_inherits_the_current_period_traffic_checkpoint(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.paths.traffic_state_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.traffic_state_file.write_text(
+        '{"schema_version":1,"period":"2026-05","used_bytes":1050000000000,'
+        '"last_uplink":0,"last_downlink":0,"blocked":true,"enforced":true}\n',
+        encoding="utf-8",
+    )
+
+    result = _install(host, ProtocolId.REALITY_CLOUDFRONT)
+
+    # 卸载保留计量，同月重装必须直接落在熔断态，不能运行放行、订阅头却写满额。
+    assert _caddy_is_blocked(host)
+    assert any("熔断态发布" in warning for warning in result.warnings)
+    fields = dict(
+        part.split("=", 1)
+        for part in host.container.userinfo_file().read_text(encoding="utf-8").strip().split("; ")
+    )
+    assert int(fields["download"]) / int(fields["total"]) > 0.9
+
+
+def test_install_blocks_an_over_limit_checkpoint_without_the_flag(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.paths.traffic_state_file.parent.mkdir(parents=True, exist_ok=True)
+    # 半途中断或手工编辑会留下"已超额但 blocked 还没翻转"的检查点。
+    host.paths.traffic_state_file.write_text(
+        '{"schema_version":1,"period":"2026-05","used_bytes":1060000000000,'
+        '"last_uplink":0,"last_downlink":0,"blocked":false,"enforced":true}\n',
+        encoding="utf-8",
+    )
+
+    result = _install(host, ProtocolId.REALITY_CLOUDFRONT)
+
+    assert _caddy_is_blocked(host)
+    assert any("熔断态发布" in warning for warning in result.warnings)
+
+
+def test_install_ignores_a_traffic_checkpoint_from_another_month(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.paths.traffic_state_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.traffic_state_file.write_text(
+        '{"schema_version":1,"period":"2026-04","used_bytes":1050000000000,'
+        '"last_uplink":0,"last_downlink":0,"blocked":true,"enforced":true}\n',
+        encoding="utf-8",
+    )
+
+    result = _install(host, ProtocolId.REALITY_CLOUDFRONT)
+
+    # 跨月的计量已失效：新装按未熔断发布，归零由 cdn-traffic-sync 负责。
+    assert not _caddy_is_blocked(host)
+    assert not any("熔断态发布" in warning for warning in result.warnings)
+    userinfo = host.container.userinfo_file().read_text(encoding="utf-8")
+    assert "download=0;" in userinfo
 
 
 def test_install_pure_reality_writes_only_its_own_surfaces(tmp_path: Path) -> None:

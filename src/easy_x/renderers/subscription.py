@@ -3,10 +3,10 @@
 import base64
 import binascii
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 
-from easy_x.domain.cdn_ip_pool import fixed_cdn_endpoints
+from easy_x.domain.cdn_edges import fixed_cdn_endpoints
 from easy_x.domain.errors import ConfigError
 from easy_x.domain.models import State, VlessRealityNode, VlessXhttpNode
 from easy_x.domain.topology import get_topology
@@ -34,13 +34,11 @@ class SubscriptionBundle:
     files: Mapping[str, bytes]
 
 
-def render_subscription_bundle(
-    state: State, *, mihomo_template: str, cdn_endpoints: Sequence[tuple[str, str]] = ()
-) -> SubscriptionBundle:
+def render_subscription_bundle(state: State, *, mihomo_template: str) -> SubscriptionBundle:
     """Render every subscription product once per node for both default and -all variants.
 
-    ``cdn_endpoints`` holds ``(node_name, server_ip)`` pairs of the optimised CDN edges.
-    An empty sequence (cold start, no cache) degrades to the single ``cf_node_domain`` node.
+    模式 3 的 Mihomo ``PROXY`` 只保留直连与隐藏均载组（6 个固定大厂域），Base64 则平铺
+    直连、单 CDN 节点与那些固定节点：Base64 是纯链接列表，表达不了分组与均载。
     """
     spec = get_topology(state.protocol)
     products: list[tuple[bool, str, str, str]] = []
@@ -53,33 +51,24 @@ def render_subscription_bundle(
             raise ConfigError(f"{state.protocol.value} 缺少直连节点名")
         direct = (build_xray_reality_uri(state), build_mihomo_xray_reality_yaml(state))
         products.append((False, direct_node_name, *direct))
-    # 仅控制 Base64 订阅使用三网优选 IP 还是回退为单 CDN 节点；Mihomo 始终走精简均载形态。
-    has_optimised_endpoints = spec.ip_optimizer != "none" and bool(cdn_endpoints)
-    uses_mihomo_cdn_load_balance = spec.ip_optimizer != "none" and spec.cdn_provider != "none"
+    # 模式 3 的固定大厂域节点进 Mihomo 隐藏均载组，单 CDN 节点只服务 Base64。
+    uses_fixed_edge_pool = spec.cdn_provider == "cloudflare"
     cdn_prefix: str | None = None
     cdn_load_balance_group: str | None = None
     if spec.cdn_provider != "none":
         cdn_prefix = state.cf_node_prefix
         if cdn_prefix is None:
             raise ConfigError(f"{state.protocol.value} 缺少 CDN 节点名")
-        endpoints: list[tuple[str, str | None]] = (
-            [(name, server) for name, server in cdn_endpoints]
-            if has_optimised_endpoints
-            else []
-        )
-        if not endpoints:
-            endpoints = [(cdn_prefix, None)]
-        for name, server in endpoints:
-            cdn_node_names.append(name)
-            products.append(
-                (
-                    False,
-                    name,
-                    build_xray_cdn_uri(state, server_override=server, name_override=name),
-                    build_mihomo_xray_cdn_yaml(state, server_override=server, name_override=name),
-                )
+        cdn_node_names.append(cdn_prefix)
+        products.append(
+            (
+                False,
+                cdn_prefix,
+                build_xray_cdn_uri(state),
+                build_mihomo_xray_cdn_yaml(state),
             )
-        if uses_mihomo_cdn_load_balance:
+        )
+        if uses_fixed_edge_pool:
             cdn_load_balance_group = state.subscription_config.cdn_group_name or cdn_prefix
             for name, domain in fixed_cdn_endpoints(cdn_prefix):
                 fixed_cdn_names.append(name)
@@ -133,7 +122,7 @@ def render_subscription_bundle(
         uris = [uri for _, _, uri, _ in chosen]
         mihomo_chosen = (
             [entry for entry in chosen if entry[1] not in cdn_node_set]
-            if uses_mihomo_cdn_load_balance
+            if uses_fixed_edge_pool
             else chosen
         )
         names = [name for _, name, _, _ in mihomo_chosen]

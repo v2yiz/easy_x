@@ -26,7 +26,6 @@ from easy_x.domain.validators import (
     is_ssrf_private_ipv4,
     validate_allowed_tokens,
     validate_fqdn,
-    validate_globalping_token,
     validate_ipv4,
     validate_local_node_name,
     validate_sub_download_name,
@@ -450,7 +449,6 @@ def prompt_ssh_port(
 CF_TOKEN_ENV = "EASY_X_CF_TOKEN"
 AWS_KEY_ID_ENV = "EASY_X_AWS_ACCESS_KEY_ID"
 AWS_SECRET_ENV = "EASY_X_AWS_SECRET_ACCESS_KEY"
-GLOBALPING_TOKEN_ENV = "GLOBALPING_TOKEN"
 
 _MODE_DESCRIPTIONS: Mapping[ProtocolId, str] = {
     ProtocolId.REALITY: "VLESS Reality 直连（单 443，无 CDN、无 AWS），仅需 Cloudflare Token",
@@ -458,8 +456,8 @@ _MODE_DESCRIPTIONS: Mapping[ProtocolId, str] = {
         "VLESS Reality 直连 + CloudFront (WebSocket)，需 Cloudflare Token + AWS 密钥"
     ),
     ProtocolId.REALITY_CLOUDFLARE: (
-        "VLESS Reality 直连 + CloudFlare (XHTTP)，需 Cloudflare Token，"
-        "部署订阅时可配 Globalping Token 启用 IP 精选"
+        "VLESS Reality 直连 + CloudFlare (XHTTP)，需 Cloudflare Token；"
+        "订阅内置 6 个固定大厂边缘节点"
     ),
 }
 
@@ -521,7 +519,6 @@ class InstallAnswers:
     allowed_tokens: Mapping[str, SecretStr]
     aws_access_key_id: str | None
     aws_secret_access_key: SecretStr | None
-    globalping_token: SecretStr | None = None
 
 
 def env_credential(io: PromptIO, name: str) -> str | None:
@@ -730,7 +727,7 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
             io.write(f"输入无效：{exc}\n")
             buffered = _read_token_answer(io)
     # CDN 优选地址：仅模式 2（CloudFront）按固定泛域名后缀拼 10 位前缀；
-    # 模式 3（Cloudflare）改走 Globalping IP 精选，不再询问优选前缀。
+    # 模式 3（Cloudflare）的节点域名来自固定大厂域，不再询问优选前缀。
     cdn_edge_address: str | None = None
     if spec.cdn_provider in _CDN_EDGE_SUFFIXES:
         default_prefix = secrets.choice(string.ascii_lowercase) + "".join(
@@ -761,7 +758,6 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         raise UserInputError("安装需要 Cloudflare API Token")
     aws_key_id: str | None = None
     aws_secret: SecretStr | None = None
-    globalping_token: SecretStr | None = None
     if spec.cdn_provider == "cloudfront":
         aws_key_id = prompt_text(
             io,
@@ -773,15 +769,6 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         # 模式 2 只有一个订阅域名与一个回源域名：节点名与回源 SNI 都复用它们。
         fields["cf_node_domain"] = fields["subscription_domain"]
         fields["cf_origin_domain"] = fields["direct_domain"]
-    # 模式 3 的 Globalping Token 只服务订阅优选：不部署订阅就不问，免得选了一个用不上的凭据。
-    if spec.cdn_provider == "cloudflare" and deploy_subscription:
-        globalping_token = prompt_secret(
-            io,
-            "Globalping API Token（输入不回显，留空跳过 Cloudflare IP 精选）",
-            env_var=GLOBALPING_TOKEN_ENV,
-            required=False,
-            validator=validate_globalping_token,
-        )
     return InstallAnswers(
         protocol=protocol,
         deploy_subscription=deploy_subscription,
@@ -791,5 +778,4 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         allowed_tokens=owner_tokens,
         aws_access_key_id=aws_key_id,
         aws_secret_access_key=aws_secret,
-        globalping_token=globalping_token,
     )

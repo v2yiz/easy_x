@@ -128,21 +128,6 @@ class CloudflareGateway(Protocol):
         self, token: SecretStr, zone_id: str, scope: Sequence[str]
     ) -> tuple[str, ...]: ...
 
-    def fetch_official_ipv4_cidrs(self) -> tuple[str, ...]:
-        """Fetch Cloudflare's unauthenticated official IPv4 CIDR ranges."""
-        ...
-
-    def filter_tls_h2_candidates(
-        self,
-        ips: Sequence[str],
-        *,
-        sni: str,
-        limit: int,
-        timeout: float = 1.5,
-    ) -> tuple[str, ...]:
-        """Keep up to ``limit`` candidate IPs that complete TLS with ALPN ``h2`` for ``sni``."""
-        ...
-
 
 class AwsCloudFrontGateway(Protocol):
     """AWS CLI surface for ACM certificates and CloudFront distributions."""

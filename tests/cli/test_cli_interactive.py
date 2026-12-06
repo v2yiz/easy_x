@@ -1609,7 +1609,7 @@ _NO_SUBSCRIPTION_ANSWERS: list[tuple[ProtocolId, list[str], list[str]]] = [
         ["2", "2", "example.com", "", "", "", "", "", "203.0.113.10", _AWS_KEY, "1", ""],
         [_CF_TOKEN, _AWS_SECRET],
     ),
-    # 模式 3：订阅域名/名称/密码、优选前缀与 Globalping Token 全部不问。
+    # 模式 3：订阅域名/名称/密码与 CDN 优选前缀都不问（模式 3 没有该前缀）。
     (
         ProtocolId.REALITY_CLOUDFLARE,
         ["3", "2", "example.com", "", "", "", "", "203.0.113.10", "1", ""],
@@ -1642,8 +1642,8 @@ def test_install_without_subscription_prints_only_node_links(
     rendered = "".join(io.written)
     assert "订阅名称" not in rendered
     assert "订阅访问密码" not in rendered
-    # 不部署订阅时连 Globalping 凭据都不该问：优选只服务订阅产物。
-    assert "Globalping API Token（输入不回显" not in rendered
+    # 不部署订阅时不问 CDN 优选前缀（只有模式 2 的 CloudFront 泛域名需要它）。
+    assert "CDN 优选前缀" not in rendered or protocol is ProtocolId.REALITY_CLOUDFRONT
     # 模式 2 的订阅域名兼作 CloudFront 节点域名，只有模式 1 能整个省掉。
     assert ("订阅域名" in rendered) is (protocol is ProtocolId.REALITY_CLOUDFRONT)
     state = host.state_store.load_state()

@@ -4,7 +4,7 @@
 
 ## 详细文档
 
-- [前置准备手册](docs/preparation-guide.md)：域名规划、Cloudflare Token、AWS 密钥与 Globalping 凭据
+- [前置准备手册](docs/preparation-guide.md)：域名规划、Cloudflare Token 与 AWS 密钥
 - [客户端使用指南](docs/client-guide.md)：客户端推荐、订阅导入与常见排查
 - [运维与排障指南](docs/operations-guide.md)：日常维护、证书续期、流量保护、卸载与排查
 - [系统架构与技术参考](docs/technical-reference.md)：架构设计、三模式拓扑与安全边界
@@ -13,7 +13,7 @@
 
 - **主机环境**：全新 Debian 12/13 或 Ubuntu 22.04/24.04/26.04 LTS，具备公网 IPv4 与 `root` 权限；云安全组放行 SSH 与 TCP `443`。
 - **域名**：1 个托管于 Cloudflare 的根域名，部署时使用其一级子域名。
-- **云端凭据**：Cloudflare API Token（全模式）；AWS IAM 密钥（模式 2）；Globalping Token（模式 3 可选，用于三网 IP 精选）。权限明细见 [前置准备手册](docs/preparation-guide.md)。
+- **云端凭据**：Cloudflare API Token（全模式）；AWS IAM 密钥（模式 2）。权限明细见 [前置准备手册](docs/preparation-guide.md)。
 
 ## SSH 连接保活（建议）
 
@@ -34,11 +34,11 @@ Host *
 | :--- | :--- | :--- | :--- |
 | **1. 纯 Reality** | `1` | VLESS Reality | Cloudflare Token |
 | **2. Reality + CloudFront** | `2` | VLESS Reality + WebSocket | Cloudflare Token + AWS 密钥 |
-| **3. Reality + CloudFlare** | `3` | VLESS Reality + XHTTP | Cloudflare Token（可选 Globalping Token） |
+| **3. Reality + CloudFlare** | `3` | VLESS Reality + XHTTP | Cloudflare Token |
 
 > [!NOTE]
 > - **模式 2**：使用 AWS CloudFront（`PriceClass_100`），内置 985 GiB 月度下行流量熔断保护，对齐免费额度。
-> - **模式 3**：通过 Cloudflare 橙云转发备选链路，Zone 需设为 `Full (strict)` 并开启 `Network → gRPC`；部署订阅且配置 Globalping Token 后自动启用官方段交集抽样 + 本地 H2 预检 + 三网 IP 精选（优选只服务 Base64 订阅产物，未部署订阅时不探测、不装定时器）；Mihomo 订阅 `PROXY` 组仅保留直连与隐藏均载组（聚合 6 个固定大厂边缘域名节点按连接轮询，组名默认沿用安装时填写的 CDN 节点名，可随时在 `edit-sub` 中通过 `cdnGroupName` 自定义；另保留已配置的外部聚合节点）。
+> - **模式 3**：通过 Cloudflare 橙云转发备选链路，Zone 需设为 `Full (strict)` 并开启 `Network → gRPC`；客户端节点为直连、单个 CDN 节点与 6 个固定大厂边缘域名节点：Mihomo 订阅 `PROXY` 组仅保留直连与隐藏均载组（聚合那 6 个大厂域按连接轮询，组名默认沿用安装时填写的 CDN 节点名，可随时在 `edit-sub` 中通过 `cdnGroupName` 自定义；另保留已配置的外部聚合节点），Base64 订阅则把直连、单 CDN 节点与 6 个大厂域平铺成链接列表（Base64 没有分组与均载语义）。
 
 **<span style="color:red">模式推荐：</span>**
 
@@ -87,7 +87,6 @@ sudo easy_x show
 | `easy_x apply` | 在本机重建代理、Caddy 与订阅配置 |
 | `easy_x apply-cloud` | 同步收敛云端 DNS、CDN 与证书资源 |
 | `easy_x renew-cert` | 续期 TLS 证书并重载 Caddy |
-| `easy_x refresh-ips` | （模式 3）探测并刷新 CDN 三网优选 IP（支持 `--candidates`） |
 | `easy_x upgrade` | 更新 easy_x 代码 |
 | `easy_x update-core` | 更新 Xray 与 Caddy 核心并重启 |
 | `easy_x uninstall` | 清理关联云端资源并回滚本机部署 |

@@ -23,7 +23,6 @@ from easy_x.adapters.lock import FlockLockProvider, SystemClock
 from easy_x.adapters.mangle import TrafficCounters
 from easy_x.adapters.probe_log import PROBE_LOG_PREFIX
 from easy_x.cli.app import main
-from easy_x.domain.cdn_ip_pool import HttpProbeSample, TcpProbeSample
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
     CERTBOT_LINEAGE_DIRECT,
@@ -48,7 +47,6 @@ from easy_x.ports.cloud import (
     DnsRecord,
     ZoneSettingsSnapshot,
 )
-from easy_x.ports.probe import GlobalpingQuota, HttpProbeRequest, TcpProbeRequest
 from easy_x.ports.system import CommandResult, HttpResponse
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
@@ -62,7 +60,6 @@ _TEMPLATES = _REPO_ROOT / "src" / "easy_x" / "templates"
 
 _CF_TOKEN = "cf-token-abcdefghijklmnopqrst"
 
-_GLOBALPING_TOKEN = "globalping-token-2026"
 
 _OWNER_TOKEN = "owner-token-1234"
 
@@ -529,13 +526,6 @@ class _Cloudflare:
         self.zones: tuple[tuple[str, str], ...] = (("zone-1", "example.com"),)
         # 依次读出：模拟操作者在重试提示期间把 SSL 模式改回 strict。
         self.ssl_mode_sequence: list[str] = []
-        self.official_ipv4_cidrs: tuple[str, ...] = (
-            "103.21.244.0/22",
-            "104.16.0.0/13",
-            "172.64.0.0/13",
-            "188.114.96.0/20",
-        )
-        self.h2_rejected_ips: set[str] = set()
 
     def verify_token_and_zone(self, token: SecretStr, zone_name: str) -> str:
         self._calls.add("cloudflare.verify")
@@ -629,22 +619,6 @@ class _Cloudflare:
         self, token: SecretStr, zone_id: str, phase: str, ruleset_id: str, rule_id: str
     ) -> None:
         self._calls.add(f"cloudflare.delete_rule:{ruleset_id}")
-
-    def fetch_official_ipv4_cidrs(self) -> tuple[str, ...]:
-        self._calls.add("cloudflare.official_ipv4_cidrs")
-        return self.official_ipv4_cidrs
-
-    def filter_tls_h2_candidates(
-        self,
-        ips: Sequence[str],
-        *,
-        sni: str,
-        limit: int,
-        timeout: float = 1.5,
-    ) -> tuple[str, ...]:
-        self._calls.add(f"cloudflare.filter_tls_h2:{sni}:{limit}")
-        accepted = [ip for ip in ips if ip not in self.h2_rejected_ips]
-        return tuple(accepted[:limit])
 
 class _CloudFront:
     def __init__(self, calls: _Calls) -> None:
@@ -780,85 +754,6 @@ class _Certbot:
         return expected_sha256
 
 
-class _Globalping:
-    """GlobalpingGateway double spending credits and returning one sample per carrier."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, tuple[int, ...]]] = []
-        self.http_calls: list[tuple[str, str, tuple[int, ...]]] = []
-        self.tokens: list[str] = []
-        self.remaining: int | None = 500
-        # 每次探测前跑一次：用来在探测进行中改动 state.json，模拟并发 edit-sub / uninstall。
-        self.on_call: Callable[[], None] | None = None
-        # 第 N 次调用（1 起）抛这个异常，模拟 429 或网络故障。
-        self.fail_on_call: int | None = None
-        self.error: Exception = CloudApiError(
-            "globalping POST /measurements returned http 429"
-        )
-        self._total_calls = 0
-
-    def _consume_quota(self, cost: int, token: SecretStr) -> GlobalpingQuota:
-        if self.on_call is not None:
-            self.on_call()
-        self._total_calls += 1
-        self.tokens.append(token.reveal())
-        if self.fail_on_call is not None and self._total_calls == self.fail_on_call:
-            raise self.error
-        if self.remaining is not None:
-            self.remaining = max(0, self.remaining - cost)
-        return GlobalpingQuota(remaining=self.remaining, limit=500, reset_seconds=None)
-
-    def measure_tcp(
-        self,
-        request: TcpProbeRequest,
-        *,
-        token: SecretStr,
-        timeout_seconds: float = 30.0,
-    ) -> tuple[tuple[TcpProbeSample, ...], GlobalpingQuota]:
-        self.calls.append((request.target_ip, tuple(request.carrier_asns)))
-        quota = self._consume_quota(
-            len(request.carrier_asns) * request.probe_limit_per_carrier, token
-        )
-        octet = int(request.target_ip.rsplit(".", 1)[-1])
-        samples = tuple(
-            TcpProbeSample(
-                target_ip=request.target_ip,
-                carrier_asn=asn,
-                probe_city="",
-                probe_country="CN",
-                rtts_ms=(float(octet), float(octet) + 2.0),
-                loss_ratio=0.0,
-            )
-            for asn in request.carrier_asns
-        )
-        return samples, quota
-
-    def measure_http(
-        self,
-        request: HttpProbeRequest,
-        *,
-        token: SecretStr,
-        timeout_seconds: float = 30.0,
-    ) -> tuple[tuple[HttpProbeSample, ...], GlobalpingQuota]:
-        self.http_calls.append((request.target_ip, request.host, tuple(request.carrier_asns)))
-        quota = self._consume_quota(
-            len(request.carrier_asns) * request.probe_limit_per_carrier, token
-        )
-        octet = int(request.target_ip.rsplit(".", 1)[-1])
-        samples = tuple(
-            HttpProbeSample(
-                target_ip=request.target_ip,
-                carrier_asn=asn,
-                probe_city="",
-                probe_country="CN",
-                http_ok=True,
-                ttfb_ms=float(octet) * 3.0 + 150.0,
-            )
-            for asn in request.carrier_asns
-        )
-        return samples, quota
-
-
 class _Http:
     """HttpClient double serving the local acceptance probes the workflows issue."""
 
@@ -914,7 +809,6 @@ class _Host:
         self.probe_log = _ProbeLog(self.calls)
         self.cloudflare = _Cloudflare(self.calls)
         self.cloudfront = _CloudFront(self.calls)
-        self.globalping = _Globalping()
         self.certbot = _Certbot(self.calls)
         # 已安装的主机总有证书 lineage：验收会校验指纹，缺失即视为故障。
         for lineage in (CERTBOT_LINEAGE_DIRECT, CERTBOT_LINEAGE_CDN):
@@ -940,7 +834,6 @@ class _Host:
             cloudflare=self.cloudflare,
             cloudfront=self.cloudfront,
             certbot=self.certbot,
-            globalping=self.globalping,
             host_root=root,
         )
         self.container = replace(
