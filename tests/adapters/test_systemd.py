@@ -31,6 +31,23 @@ def test_systemd_renders_complete_units(tmp_path: Path) -> None:
     assert "Type=simple" in service
     assert "Restart=on-failure" in service
     assert "RestartSec=3" in service
+    assert "TimeoutStopSec" not in service
+    assert (
+        "TimeoutStopSec=15"
+        in manager.render_service_unit(
+            description="easy_x caddy",
+            exec_start="/usr/bin/caddy run",
+            timeout_stop_sec=15,
+        )
+    )
+    # 0 在 systemd 里是「无限等待」，负数无意义：一律在边界拒掉。
+    for invalid in (0, -5):
+        with pytest.raises(ValidationError):
+            manager.render_service_unit(
+                description="easy_x caddy",
+                exec_start="/usr/bin/caddy run",
+                timeout_stop_sec=invalid,
+            )
     assert "[Install]" in service
     assert "WantedBy=multi-user.target" in service
     timer = manager.render_timer_unit(
@@ -74,6 +91,8 @@ def test_systemd_install_unit_writes_file_and_reloads(tmp_path: Path) -> None:
         ("systemctl", "enable", "--now", "easy_x-cdn.service"),
         ("systemctl", "reload-or-restart", "easy_x-cdn.service"),
     ]
+    # 重启同样要等停 job（无 ExecReload 的单元就是真停）：不能沿用 runner 的 60 秒默认值。
+    assert runner.timeouts[2] is not None and runner.timeouts[2] > 90
 
 
 def test_systemd_stop_and_disable_distinguishes_missing_units(tmp_path: Path) -> None:
@@ -147,6 +166,10 @@ def test_systemd_remove_unit_stops_then_deletes(tmp_path: Path) -> None:
         ("systemctl", "disable", "--now", "easy_x-cdn.service"),
         ("systemctl", "daemon-reload"),
     ]
+    # 停用要等 systemd 的 DefaultTimeoutStopSec=90s（单元自行 SIGKILL 才算停下）：
+    # 用 runner 默认的 60 秒会先杀掉 systemctl，回滚就会误报超时。
+    assert runner.timeouts[0] is None
+    assert runner.timeouts[1] is not None and runner.timeouts[1] > 90
 
 
 def test_systemd_batch_install_and_remove_reload_once(tmp_path: Path) -> None:

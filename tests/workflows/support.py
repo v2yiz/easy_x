@@ -129,6 +129,7 @@ class _Runner:
         sshd_config: Path,
     ) -> None:
         self.calls: list[tuple[str, ...]] = []
+        self.timeouts: list[float | None] = []
         self.active: set[str] = set()
         self.enabled: set[str] = set()
         self.fail_matches: list[str] = []
@@ -186,6 +187,7 @@ class _Runner:
     ) -> CommandResult:
         args = tuple(argv)
         self.calls.append(args)
+        self.timeouts.append(timeout)
         key = " ".join(args)
         if any(match in key for match in self.fail_matches):
             return CommandResult(1, "", "injected failure")
@@ -340,6 +342,13 @@ class _Runner:
 
     def count(self, *prefix: str) -> int:
         return sum(1 for call in self.calls if call[: len(prefix)] == prefix)
+
+    def timeout_for(self, *prefix: str) -> float | None:
+        """Runner timeout of the first command starting with ``prefix``."""
+        for call, call_timeout in zip(self.calls, self.timeouts, strict=True):
+            if call[: len(prefix)] == prefix:
+                return call_timeout
+        raise AssertionError(f"no call starts with {prefix}")
 
     def _dropin_ports(self) -> list[int]:
         """The ports the easy_x drop-in asks sshd to listen on, in file order."""

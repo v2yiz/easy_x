@@ -37,10 +37,13 @@ _SUB_MATCHERS = (
 
 # Caddy 2.11.6+ 默认启用 1 分钟 read_body_idle / write_idle 流空闲超时，
 # 会强杀 XHTTP stream-up 静默超过 60s 的长流，显式置 -1s 关闭（保留 read_header 与 idle）。
+# grace_period 5s：SIGTERM 后最多等 5 秒排空在途连接（默认无限，长流会让 Caddy 一直
+# 不退场，只能等 systemd 的 TimeoutStopSec 兜底 SIGKILL）。
 _GLOBAL_OPTIONS = (
     "{",
     "\tadmin unix/%(admin_socket)s",
     "\tauto_https off",
+    "\tgrace_period 5s",
     "\tservers {",
     "\t\tprotocols h1 h2",
     "\t\ttimeouts {",
@@ -102,6 +105,7 @@ _SUB_HEADER_MARKERS = tuple(f"header {header}" for header in _SUB_HEADERS)
 
 _REQUIRED_SNIPPETS: tuple[tuple[str, str], ...] = (
     ("auto_https off", "Caddyfile 缺少 auto_https off"),
+    ("grace_period 5s", "Caddyfile 缺少 grace_period 5s"),
     ("admin unix/", "Caddyfile 缺少 admin socket"),
     ("protocols h1 h2", "Caddyfile 缺少 h1/h2 协议声明"),
     ("read_body_idle -1s", "Caddyfile 缺少 read_body_idle -1s"),

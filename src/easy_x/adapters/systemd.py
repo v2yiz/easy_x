@@ -10,6 +10,12 @@ from easy_x.ports.system import CommandResult, CommandRunner, FileStore
 
 _UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9._@-]+\.(service|timer)\Z")
 
+# systemd 默认 DefaultTimeoutStopSec=90s：`systemctl disable --now` 会一直等到单元真正停下
+# 才返回，优雅关闭等长连接的服务（Caddy 的 ws/xhttp 流）要走满 90 秒 SIGKILL。runner 默认
+# 60 秒会先把 systemctl 自己掐掉，回滚于是报超时、单元文件还留在盘上。停用等待必须长于
+# systemd 的上限，真正的停用时长交给单元自己的 TimeoutStopSec 收敛。
+_STOP_TIMEOUT = 300.0
+
 
 def _single_line(value: str, label: str) -> str:
     """Refuse a unit directive value that would inject extra lines."""
@@ -39,6 +45,7 @@ class SystemdManager:
         wanted_by: str = "multi-user.target",
         condition_path_exists: Sequence[str] | str | None = None,
         runtime_directory: str | None = None,
+        timeout_stop_sec: int | None = None,
     ) -> str:
         lines = ["[Unit]", f"Description={_single_line(description, 'Description')}"]
         conditions = (
@@ -62,6 +69,12 @@ class SystemdManager:
         lines += [
             f"Restart={_single_line(restart, 'Restart')}",
             f"RestartSec={restart_sec}",
+        ]
+        if timeout_stop_sec is not None:
+            if timeout_stop_sec <= 0:
+                raise ValidationError("systemd TimeoutStopSec must be positive")
+            lines.append(f"TimeoutStopSec={timeout_stop_sec}")
+        lines += [
             "",
             "[Install]",
             f"WantedBy={_single_line(wanted_by, 'WantedBy')}",
@@ -133,7 +146,8 @@ class SystemdManager:
         self._systemctl("enable", "--now", unit)
 
     def reload_or_restart(self, unit: str) -> None:
-        self._systemctl("reload-or-restart", unit)
+        # 无 ExecReload 的单元（Caddy）会真的停下再启动，同属停用等待。
+        self._systemctl("reload-or-restart", unit, timeout=_STOP_TIMEOUT)
 
     def is_active(self, unit: str) -> bool:
         return is_systemd_active(self._runner, unit)
@@ -145,7 +159,7 @@ class SystemdManager:
         if state.stdout.strip() == "not-found":
             return
         if stop_first:
-            self._systemctl("disable", "--now", unit)
+            self._systemctl("disable", "--now", unit, timeout=_STOP_TIMEOUT)
         else:
             self._systemctl("disable", unit)
 
@@ -164,13 +178,13 @@ class SystemdManager:
         if removed:
             self._systemctl("daemon-reload")
 
-    def _systemctl(self, *args: str) -> CommandResult:
+    def _systemctl(self, *args: str, timeout: float | None = None) -> CommandResult:
         """Run one systemctl command: a non-zero exit names the exact command and unit.
 
         超时消息由 runner 自己带上完整命令行，这里不再重复拼接，只在非零退出时补上
         ``run_checked`` 不带的组件（systemctl 的 stderr 不一定点出 unit）。
         """
-        result = self._runner.run(["systemctl", *args])
+        result = self._runner.run(["systemctl", *args], timeout=timeout)
         if result.returncode != 0:
             raise ExternalCommandError(
                 f"systemctl {' '.join(args)} failed with exit code "

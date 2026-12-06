@@ -397,6 +397,7 @@ def test_caddyfile_full_matrix(
         content, state=state, blocked=blocked, subscription_ok=subscription_ok
     )
     assert "auto_https off" in content
+    assert "grace_period 5s" in content
     assert "read_body_idle -1s" in content
     assert "write_idle -1s" in content
     assert "header -Server" in content

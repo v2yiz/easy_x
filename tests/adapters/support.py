@@ -71,6 +71,7 @@ class _RecordingRunner:
 
     def __init__(self, responder: Callable[[tuple[str, ...]], CommandResult] | None = None) -> None:
         self.calls: list[tuple[str, ...]] = []
+        self.timeouts: list[float | None] = []
         self.envs: list[Mapping[str, str] | None] = []
         self.inputs: list[bytes | None] = []
         self._responder = responder if responder is not None else _success
@@ -86,6 +87,7 @@ class _RecordingRunner:
     ) -> CommandResult:
         command = tuple(str(argument) for argument in argv)
         self.calls.append(command)
+        self.timeouts.append(timeout)
         self.envs.append(env)
         self.inputs.append(input_data)
         return self._responder(command)

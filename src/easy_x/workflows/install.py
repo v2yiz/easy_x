@@ -748,6 +748,9 @@ def run_install(
                                 "--adapter caddyfile"
                             ),
                             runtime_directory="easy_x-caddy",
+                            # Caddy 优雅关闭会等在途 ws/xhttp 长流，而 Caddyfile 为了让这些流
+                            # 不被掐已关掉空闲超时：不给上限就得等 systemd 的 90 秒 SIGKILL。
+                            timeout_stop_sec=15,
                         ),
                     ),
                 )

@@ -341,6 +341,8 @@ def test_install_enables_caddy_with_runtime_directory(tmp_path: Path) -> None:
 
     caddy_unit = (host.paths.systemd_dir / "easy_x-caddy.service").read_text(encoding="utf-8")
     assert "RuntimeDirectory=easy_x-caddy" in caddy_unit
+    # 优雅关闭等长流，不设上限就只能等 systemd 的 90 秒 SIGKILL。
+    assert "TimeoutStopSec=15" in caddy_unit
     assert ("systemctl", "enable", "--now", "easy_x-xray.service") in host.runner.calls
     assert ("systemctl", "enable", "--now", "easy_x-caddy.service") in host.runner.calls
 
