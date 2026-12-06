@@ -239,10 +239,11 @@ def test_host_init_configures_and_restores_sysctl(tmp_path: Path) -> None:
     content = sysctl_file.read_text(encoding="utf-8")
     assert "net.ipv6.conf.all.disable_ipv6 = 1" in content
     assert "net.ipv4.tcp_congestion_control = bbr" in content
-    assert runner.calls == [("sysctl", "--system")]
+    expected_call = ("sysctl", "-p", str(sysctl_file))
+    assert runner.calls == [expected_call]
     initializer.configure_ipv4_and_bbr(enable_bbr=False)
     assert "bbr" not in sysctl_file.read_text(encoding="utf-8")
-    assert runner.calls == [("sysctl", "--system"), ("sysctl", "--system")]
+    assert runner.calls == [expected_call, expected_call]
 
 
 def test_host_init_applies_ssh_port_and_verifies_effective_config(tmp_path: Path) -> None:

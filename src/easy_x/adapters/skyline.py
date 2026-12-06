@@ -36,6 +36,11 @@ DAEMON_UNIT = "skyline-speederd.service"
 ENABLE_UNIT = "skyline-speeder-enable.service"
 
 _SYSCTL_FILE = Path("etc") / "sysctl.d" / "99-easy_x.conf"
+_LEGACY_SYSCTL_CONF = Path("etc") / "sysctl.conf"
+_LEGACY_BBR_WARNING = (
+    "警告：/etc/sysctl.conf 仍将 net.ipv4.tcp_congestion_control 设为 bbr，"
+    "任何 sysctl --system 都会覆盖 skyline_cc，建议注释该行"
+)
 _SECURE_BOOT_VARIABLE = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 _RELEASE_MARKER = ".easy-x-release"
 _INSTALLED_MARKER = ".easy-x-installed"
@@ -150,11 +155,12 @@ class SkylineManager:
 
     def apply_tcp_tuning(self) -> None:
         """Write the single easy_x sysctl file with IPv6 off and a conservative TCP profile."""
+        target = self._host_root / _SYSCTL_FILE
         content = "\n".join(TCP_TUNING_SETTINGS) + "\n"
-        self._fs.write_atomic(
-            self._host_root / _SYSCTL_FILE, content.encode("utf-8"), mode=0o644
-        )
-        self._run(["sysctl", "--system"])
+        self._fs.write_atomic(target, content.encode("utf-8"), mode=0o644)
+        # 只加载 easy_x 自己的 sysctl 文件，避免 sysctl --system 重放 /etc/sysctl.conf
+        # 里残留的 tcp_congestion_control=bbr 把运行中的 skyline_cc 覆盖掉。
+        self._run(["sysctl", "-p", str(target)])
 
     def ensure_physical_fq(self) -> None:
         """Replace the default interface root qdisc with fq, rolling back on failure."""
@@ -200,14 +206,18 @@ class SkylineManager:
         notify("开始：复核已安装的 Skyline Speeder")
         self.check_skyline_requirements()
         self.apply_tcp_tuning()
+        if self._legacy_bbr_conflict():
+            notify(_LEGACY_BBR_WARNING)
         if not self.physical_fq_active():
             self.ensure_physical_fq()
         started = all(
             self._runner.run(["systemctl", "enable", "--now", unit]).returncode == 0
             for unit in (DAEMON_UNIT, ENABLE_UNIT)
         )
-        if not started or not self._runtime_healthy():
-            notify("Skyline Speeder 未通过运行态复核，改为重装")
+        reasons = () if not started else self._runtime_unhealthy_reasons()
+        if not started or reasons:
+            detail = "单元启动失败" if not started else "；".join(reasons)
+            notify(f"Skyline Speeder 未通过运行态复核（{detail}），改为重装")
             return self.install_and_enable(arch=arch, on_step=on_step)
         self._fs.remove(self._paths.kernel_reboot_marker)
         notify("已完成：复核已安装的 Skyline Speeder")
@@ -241,6 +251,8 @@ class SkylineManager:
         notify("已完成：停止已存在的 Skyline Speeder 服务")
         notify("开始：应用 Skyline TCP 调优与 fq qdisc")
         self.apply_tcp_tuning()
+        if self._legacy_bbr_conflict():
+            notify(_LEGACY_BBR_WARNING)
         self.ensure_physical_fq()
         notify("已完成：应用 Skyline TCP 调优与 fq qdisc")
         notify("开始：准备 Skyline Speeder release（下载、校验、解包）")
@@ -315,7 +327,8 @@ class SkylineManager:
         notify("开始：启用并验收 Skyline 单元")
         self._run(["systemctl", "enable", "--now", DAEMON_UNIT])
         self._run(["systemctl", "enable", "--now", ENABLE_UNIT])
-        if not self._runtime_healthy():
+        reasons = self._runtime_unhealthy_reasons()
+        if reasons:
             self.stop_services()
             # 回滚只撤销本次 TCP 调优：/etc/sysctl.d/99-easy_x.conf 同时承载 init 写入的
             # IPv6 禁用基线，整文件删除会在运行态与重启后重新打开 IPv6。
@@ -325,7 +338,9 @@ class SkylineManager:
                 mode=0o644,
             )
             self._run(["sysctl", "--system"])
-            raise ExternalCommandError("Skyline Speeder 运行态验收未通过，已停用并恢复 sysctl")
+            raise ExternalCommandError(
+                f"Skyline Speeder 运行态验收未通过（{'；'.join(reasons)}），已停用并恢复 sysctl"
+            )
         self._fs.remove(self._paths.kernel_reboot_marker)
         notify("已完成：启用并验收 Skyline 单元")
         return "active"
@@ -336,27 +351,43 @@ class SkylineManager:
             return "pending_reboot"
         if not self._fs.exists(self._paths.skyline_source_dir / _INSTALLED_MARKER):
             return "pending_activation"
-        return "active" if self._runtime_healthy() else "degraded"
+        return "active" if not self._runtime_unhealthy_reasons() else "degraded"
 
     def stop_services(self) -> None:
         """Stop and disable both Skyline units, tolerating units that do not exist.
 
         上游的 ``skyline-speeder-enable.service`` 在 ExecStop 里摘 struct_ops，停用实测要
-        60 秒量级（systemd 日志里 Stopping → Deactivated 就是 60 秒）：用默认 60 秒硬超时
-        会正好被这次停用撞上，把整个 init 打断。停不掉就不能继续重装（install.sh 会去动仍在
-        运行的二进制），所以这里只是放宽等待，失败仍然中止。
+        60 秒量级（systemd 日志里 Stopping → Deactivated 就是 60 秒）：这里把等待上限放宽到
+        300 秒，并忽略单元不存在或已停用时的非零退出码。
         """
         for unit in (ENABLE_UNIT, DAEMON_UNIT):
             self._runner.run(["systemctl", "disable", "--now", unit], timeout=300.0)
 
-    def _runtime_healthy(self) -> bool:
-        if not all(is_systemd_active(self._runner, unit) for unit in (DAEMON_UNIT, ENABLE_UNIT)):
+    def _runtime_unhealthy_reasons(self) -> tuple[str, ...]:
+        reasons: list[str] = []
+        for unit in (DAEMON_UNIT, ENABLE_UNIT):
+            if not is_systemd_active(self._runner, unit):
+                reasons.append(f"{unit} 未运行")
+        cc = self._sysctl("net.ipv4.tcp_congestion_control")
+        if cc != SKYLINE_CONGESTION_CONTROL:
+            reasons.append(f"cc={cc or '未知'}（期望 {SKYLINE_CONGESTION_CONTROL}）")
+        qdisc = self._sysctl("net.core.default_qdisc")
+        if qdisc != "fq":
+            reasons.append(f"default_qdisc={qdisc or '未知'}（期望 fq）")
+        if not self.physical_fq_active():
+            reasons.append("默认网卡根队列非 fq")
+        return tuple(reasons)
+
+    def _legacy_bbr_conflict(self) -> bool:
+        """Whether /etc/sysctl.conf still pins bbr: every ``sysctl --system`` replays it."""
+        conf = self._host_root / _LEGACY_SYSCTL_CONF
+        if not self._fs.exists(conf):
             return False
-        if self._sysctl("net.ipv4.tcp_congestion_control") != SKYLINE_CONGESTION_CONTROL:
-            return False
-        if self._sysctl("net.core.default_qdisc") != "fq":
-            return False
-        return self.physical_fq_active()
+        for line in self._fs.read_text(conf).splitlines():
+            name, _, value = line.partition("=")
+            if name.strip() == "net.ipv4.tcp_congestion_control" and value.strip() == "bbr":
+                return True
+        return False
 
     def _sysctl(self, name: str) -> str | None:
         result = self._runner.run(["sysctl", "-n", name])

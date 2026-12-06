@@ -169,7 +169,7 @@ def test_install_rolls_back_local_steps_without_touching_the_cloud(tmp_path: Pat
     assert host.cloudflare.deleted == []
     assert host.cloudfront.deleted == []
     assert not host.paths.caddy_bin.exists()
-    assert host.runner.count("sysctl", "--system") >= 1
+    assert host.runner.count("sysctl", "-p") >= 1
 
 
 def test_cleanup_partial_refuses_installed_nodes(tmp_path: Path) -> None:

@@ -83,3 +83,5 @@ def test_health_check_rollback_keeps_the_ipv6_baseline(tmp_path: Path) -> None:
     ):
         assert key in content
     assert not any(call[:2] == ("sysctl", "-w") for call in runner.calls)
+    # 验收失败回滚仍用 sysctl --system 以还原宿主机默认配置（同时保留 IPv6 禁用基线）。
+    assert ("sysctl", "--system") in runner.calls

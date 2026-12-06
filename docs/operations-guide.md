@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.22.0 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.22.1 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`。
@@ -28,7 +28,7 @@ sudo easy_x apply
 ```
 
 - **热重载 Caddy**：通过 admin socket 就地重载配置，保持在途连接不断开。
-- **Skyline 自愈**：`skyline` 模式下重放 sysctl 与 `fq` 队列并检查服务健康，异常时自动执行一次幂等重装。
+- **Skyline 自愈**：`skyline` 模式下只重放 `/etc/sysctl.d/99-easy_x.conf` 与 `fq` 队列并检查服务健康，异常时自动执行一次幂等重装；若 `/etc/sysctl.conf` 仍固定 `tcp_congestion_control = bbr`，`apply` 会在日志中提示注释该行（任何 `sysctl --system` 都会用它覆盖 `skyline_cc`）。
 - **伪装站保护**：保留 `/var/www/easy_x/camouflage/index.html` 中已有的自定义页面。
 - **流量熔断控制**（模式 2）：支持 `--blocked` 保持熔断态重建，或 `--unblock` 在配额未耗尽或跨月后解除本机阻断。
 

@@ -278,7 +278,9 @@ class HostInitializer:
             settings.append(BBR_CONGESTION_SETTING)
         content = "\n".join(settings) + "\n"
         self._fs.write_atomic(self._sysctl_file, content.encode("utf-8"), mode=0o644)
-        run_checked(self._runner, ["sysctl", "--system"])
+        # 只加载 easy_x 自己的 sysctl 文件，避免 sysctl --system 重放 /etc/sysctl.conf
+        # 里残留的 tcp_congestion_control=bbr 把运行中的 skyline_cc 覆盖掉。
+        run_checked(self._runner, ["sysctl", "-p", str(self._sysctl_file)])
 
     def configure_timezone_and_time_sync(self) -> None:
         """Pin the timezone and enable NTP; Reality rejects skewed clocks beyond 2 minutes."""

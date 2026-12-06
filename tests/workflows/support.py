@@ -313,9 +313,14 @@ class _Runner:
             swaps = self._store.virtual[Path("/proc/swaps")]
             self._store.virtual[Path("/proc/swaps")] = f"{swaps}/swapfile file 1572864 0 -2\n"
             return CommandResult(0, "", "")
-        if args[:2] == ("sysctl", "--system"):
-            if self._sysctl_file.exists():
-                text = self._sysctl_file.read_text(encoding="utf-8")
+        if args[:2] in {("sysctl", "--system"), ("sysctl", "-p")}:
+            target = (
+                Path(args[2])
+                if args[:2] == ("sysctl", "-p") and len(args) >= 3
+                else self._sysctl_file
+            )
+            if target.exists():
+                text = target.read_text(encoding="utf-8")
                 for line in text.splitlines():
                     name, _, value = line.partition("=")
                     if name.strip() and not name.lstrip().startswith(("#", ";")):
@@ -1017,4 +1022,4 @@ class _Skyline:
         # The real manager applies its drop-in right away; only then do the sysctl
         # runtime values match the file again.
         if self._runner is not None:
-            self._runner.run(["sysctl", "--system"])
+            self._runner.run(["sysctl", "-p", str(self._sysctl_file)])
