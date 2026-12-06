@@ -1,1 +1,1 @@
-"""easy_x: declarative two-topology proxy deployment toolkit."""
+"""easy_x: declarative three-topology proxy deployment toolkit."""

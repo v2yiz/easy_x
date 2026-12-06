@@ -547,10 +547,13 @@ def test_subscription_mihomo_external_nodes() -> None:
     assert "# EASY_X_PROXY_NAME" not in mihomo
     assert "# EASY_X_PROXY_GROUP" not in mihomo
     assert '  - name: "direct-node"' in mihomo
-    assert '  - name: "edge"' in mihomo
+    assert '  - name: "edge"' not in mihomo
     assert '        - "direct-node"' in mihomo
-    assert '        - "备用-CDN-固定"' in mihomo
-    assert "name: 备用-CDN-均衡" in mihomo
+    assert '        - "备用-CDN-均载"' in mihomo
+    assert "name: 备用-CDN-均载" in mihomo
+    assert "备用-CDN-固定" not in mihomo
+    assert "备用-CDN-均衡" not in mihomo
+    assert "备用-CDN-AUTO" not in mihomo
     assert '        - "reality-ext"' in mihomo
     assert '  - name: "edge-Shopify"' in mihomo
     assert '    server: "shops.myshopify.com"' in mihomo
@@ -562,6 +565,55 @@ def test_subscription_mihomo_external_nodes() -> None:
     decoded = base64.b64decode(bundle.files["base64.txt"]).decode("utf-8")
     assert "@shops.myshopify.com:443?" in decoded
     assert "#edge-Shopify" in decoded
+
+
+def test_subscription_mode3_with_optimised_endpoints_keeps_base64_and_prunes_mihomo() -> None:
+    bundle = render_subscription_bundle(
+        _state("reality-cloudflare"),
+        mihomo_template=_template("mihomo.yaml"),
+        cdn_endpoints=(("edge1", "104.16.1.10"), ("edge2", "104.16.2.10")),
+    )
+    uris = base64.b64decode(bundle.files["base64.txt"]).decode("utf-8").splitlines()
+    uri_names = [uri.split("#", 1)[1] for uri in uris]
+    assert uri_names[:3] == ["direct-node", "edge1", "edge2"]
+    assert "@104.16.1.10:443?" in uris[1]
+    assert "@104.16.2.10:443?" in uris[2]
+    assert "edge" not in uri_names
+    assert "edge-Shopify" in uri_names
+    assert "reality-ext" in uri_names
+    all_uris = base64.b64decode(bundle.files["base64-all.txt"]).decode("utf-8").splitlines()
+    all_uri_names = [uri.split("#", 1)[1] for uri in all_uris]
+    assert "edge1" in all_uri_names
+    assert "opt-reality-ext" in all_uri_names
+
+    mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
+    assert '"edge1"' not in mihomo
+    assert '"edge2"' not in mihomo
+    proxy_groups = mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
+    proxy_group = proxy_groups.split("- name: PROXY", 1)[1].split("\n    - name:", 1)[0]
+    proxy_members = [
+        line.strip()[2:].strip('"')
+        for line in proxy_group.splitlines()
+        if line.strip().startswith("- ")
+    ]
+    assert proxy_members == [
+        "direct-node",
+        "备用-CDN-均载",
+        "reality-ext",
+        "xhttp-ext",
+        "legacy-ext",
+    ]
+    lb_group = proxy_groups.split("- name: 备用-CDN-均载", 1)[1].split("\n    - name:", 1)[0]
+    assert "type: load-balance" in lb_group
+    assert "strategy: round-robin" in lb_group
+    assert "hidden: true" in lb_group
+    lb_members = [
+        line.strip()[2:].strip('"')
+        for line in lb_group.splitlines()
+        if line.strip().startswith("- ")
+    ]
+    assert len(lb_members) == 6
+    assert lb_members[0] == "edge-Shopify"
 
 
 def test_subscription_mihomo_template_is_unified_low_memory() -> None:

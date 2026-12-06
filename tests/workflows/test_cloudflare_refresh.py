@@ -1,5 +1,6 @@
 """Preferred-IP refresh, H2 precheck, teardown and CLI tests for mode 3."""
 
+import base64
 import json
 from collections.abc import Mapping
 from dataclasses import replace
@@ -22,6 +23,7 @@ from easy_x.domain.constants import (
 from easy_x.domain.errors import CloudApiError, StateError, ValidationError
 from easy_x.domain.models import SecretStr, State
 from easy_x.domain.topology import ProtocolId, required_listen_ports
+from easy_x.domain.validators import validate_local_node_name
 from easy_x.ports.probe import GlobalpingQuota, HttpProbeRequest, TcpProbeRequest
 from easy_x.ports.system import HttpResponse
 from easy_x.workflows import cdn_ip_refresh, install, uninstall
@@ -77,49 +79,32 @@ def test_cloudflare_cold_start_and_regular_refresh_budget_sizes(tmp_path: Path) 
     assert "OnUnitActiveSec=3h" in timer.read_text(encoding="utf-8")
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
     proxy_groups = mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
-    assert "name: 备用-CDN-AUTO" in proxy_groups
-    cdn_auto = proxy_groups.split("- name: 备用-CDN-AUTO", 1)[1].split("\n    - name:", 1)[0]
-    assert "hidden: true" not in cdn_auto
-    assert "lazy: false" in cdn_auto
-    assert "tolerance: 25" in cdn_auto
-    assert "name: 备用-CDN-AUTO-均衡" in proxy_groups
-    cdn_auto_balance = proxy_groups.split("- name: 备用-CDN-AUTO-均衡", 1)[1].split(
-        "\n    - name:", 1
-    )[0]
-    assert "type: load-balance" in cdn_auto_balance
-    assert "strategy: round-robin" in cdn_auto_balance
-    assert "hidden: true" in cdn_auto_balance
-    assert "lazy: false" in cdn_auto_balance
-    assert '"edge1"' in cdn_auto_balance
-    assert "name: 备用-CDN-固定" in proxy_groups
-    cdn_fixed = proxy_groups.split("- name: 备用-CDN-固定", 1)[1].split("\n    - name:", 1)[0]
-    assert "type: select" in cdn_fixed
-    assert '        - "备用-CDN-均衡"' in cdn_fixed
-    assert cdn_fixed.rstrip().endswith('"备用-CDN-均衡"')
-    assert mihomo.index('        - "edge-Shopify"') < mihomo.index('        - "备用-CDN-均衡"')
-    assert "name: 备用-CDN-均衡" in proxy_groups
-    cdn_balance = proxy_groups.split("- name: 备用-CDN-均衡", 1)[1].split("\n    - name:", 1)[0]
+    for removed in ("备用-CDN-AUTO", "备用-CDN-AUTO-均衡", "备用-CDN-固定", "备用-CDN-均衡"):
+        assert f"name: {removed}" not in proxy_groups
+    assert "name: 备用-CDN-均载" in proxy_groups
+    cdn_balance = proxy_groups.split("- name: 备用-CDN-均载", 1)[1].split("\n    - name:", 1)[0]
     assert "type: load-balance" in cdn_balance
     assert "strategy: round-robin" in cdn_balance
     assert "hidden: true" in cdn_balance
     assert "lazy: false" in cdn_balance
     for suffix, domain in CLOUDFLARE_FIXED_EDGE_ENDPOINTS:
-        assert f'"edge-{suffix}"' in cdn_fixed
         assert f'"edge-{suffix}"' in cdn_balance
         assert f'server: "{domain}"' in mihomo
-    # 固定节点与固定均衡组只留在自己的分组里，不平铺进 PROXY；AUTO 与 AUTO-均衡排在固定组之前。
+    # 模式 3 的 Mihomo PROXY 只保留直连与 备用-CDN-均载，不平铺 6 个大厂节点也不留动态优选孤儿节点。
     proxy_group = proxy_groups.split("- name: PROXY", 1)[1].split("\n    - name:", 1)[0]
-    assert '"备用-CDN-AUTO"' in proxy_group
-    assert '"备用-CDN-AUTO-均衡"' in proxy_group
-    assert '"备用-CDN-固定"' in proxy_group
-    assert '"备用-CDN-均衡"' not in proxy_group
+    assert '"direct-node"' in proxy_group
+    assert '"备用-CDN-均载"' in proxy_group
+    assert '"edge1"' not in mihomo
     for suffix, _domain in CLOUDFLARE_FIXED_EDGE_ENDPOINTS:
         assert f'"edge-{suffix}"' not in proxy_group
-    assert (
-        mihomo.index('        - "备用-CDN-AUTO"')
-        < mihomo.index('        - "备用-CDN-AUTO-均衡"')
-        < mihomo.index('        - "备用-CDN-固定"')
+    assert mihomo.index('        - "direct-node"') < mihomo.index('        - "备用-CDN-均载"')
+    base64_uris = (
+        base64.b64decode((host.paths.subscription_dir / "base64.txt").read_bytes())
+        .decode("utf-8")
+        .splitlines()
     )
+    assert any(uri.endswith("#edge1") for uri in base64_uris)
+    assert any(uri.endswith("#edge-Shopify") for uri in base64_uris)
 
     # 二次日常刷新：已有缓存，按 24 候选（含历史精英复检）探测。
     host.globalping.calls.clear()
@@ -151,9 +136,10 @@ def test_cloudflare_without_globalping_token_keeps_classic_single_node(tmp_path:
     assert not (host.paths.systemd_dir / "easy_x-cloudflare-ip-refresh.timer").exists()
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
     assert "name: 备用-CDN-AUTO" not in mihomo
-    # 没填 Globalping Token 时不启用动态优选，但 6 个固化大厂域仍然立即可用。
-    assert "name: 备用-CDN-固定" in mihomo
-    assert '        - "备用-CDN-固定"' in mihomo
+    # 没填 Globalping Token 时不启用动态优选，Mihomo 同样只保留直连与 备用-CDN-均载。
+    assert "name: 备用-CDN-均载" in mihomo
+    assert '        - "备用-CDN-均载"' in mihomo
+    assert '  - name: "edge"' not in mihomo
     for suffix, domain in CLOUDFLARE_FIXED_EDGE_ENDPOINTS:
         assert f'"edge-{suffix}"' in mihomo
         assert f'server: "{domain}"' in mihomo
@@ -227,22 +213,16 @@ def test_state_from_json_dict_rejects_mode3_external_node_colliding_with_preferr
     with pytest.raises(StateError, match="edge-Shopify"):
         State.from_json_dict(raw_fixed)
 
-    raw_group = _mode2_state().to_json_dict(include_secrets=True)
-    raw_group["subscription_config"] = json.loads(_subscription_document("备用-CDN-固定"))
-    with pytest.raises(StateError, match="备用-CDN-固定"):
-        State.from_json_dict(raw_group)
-
     raw_balance = _mode2_state().to_json_dict(include_secrets=True)
-    raw_balance["subscription_config"] = json.loads(_subscription_document("备用-CDN-均衡"))
-    with pytest.raises(StateError, match="备用-CDN-均衡"):
+    raw_balance["subscription_config"] = json.loads(_subscription_document("备用-CDN-均载"))
+    with pytest.raises(StateError, match="备用-CDN-均载"):
         State.from_json_dict(raw_balance)
 
-    raw_auto_balance = _mode2_state().to_json_dict(include_secrets=True)
-    raw_auto_balance["subscription_config"] = json.loads(
-        _subscription_document("备用-CDN-AUTO-均衡")
-    )
-    with pytest.raises(StateError, match="备用-CDN-AUTO-均衡"):
-        State.from_json_dict(raw_auto_balance)
+    with pytest.raises(ValidationError, match="备用-CDN-均载"):
+        validate_local_node_name("备用-CDN-均载")
+    # 已随 0.22.0 清理的旧组名不再保留，同名外部节点不应被误拦。
+    assert validate_local_node_name("AUTO") == "AUTO"
+    assert validate_local_node_name("CDN-FALLBACK") == "CDN-FALLBACK"
 
 
 def test_edit_sub_can_repair_state_with_legacy_colliding_external_node(tmp_path: Path) -> None:
@@ -273,9 +253,9 @@ def test_edit_sub_can_repair_state_with_legacy_colliding_external_node(tmp_path:
     repaired = host.state_store.load_state()
     assert [node.name for node in repaired.subscription_config.nodes] == ["custom-shopify"]
 
-    # 交互式 edit-sub 同样必须能读出与保留组名（备用-CDN-固定）冲突的旧 state.json 并自愈。
+    # 交互式 edit-sub 同样必须能读出与保留组名（备用-CDN-均载）冲突的旧 state.json 并自愈。
     raw_reserved = _mode2_state().to_json_dict(include_secrets=True)
-    raw_reserved["subscription_config"] = json.loads(_subscription_document("备用-CDN-固定"))
+    raw_reserved["subscription_config"] = json.loads(_subscription_document("备用-CDN-均载"))
     host.paths.state_file.write_text(
         json.dumps(raw_reserved, ensure_ascii=False) + "\n", encoding="utf-8"
     )

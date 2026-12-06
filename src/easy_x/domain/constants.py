@@ -37,19 +37,11 @@ PRIVATE_IPV4_CIDRS: tuple[str, ...] = (
     "192.88.99.0/24",
 )
 
-CDN_BACKUP_AUTO_GROUP = "备用-CDN-AUTO"
-CDN_BACKUP_AUTO_BALANCE_GROUP = "备用-CDN-AUTO-均衡"
-CDN_BACKUP_FIXED_GROUP = "备用-CDN-固定"
-CDN_BACKUP_BALANCE_GROUP = "备用-CDN-均衡"
+CDN_BACKUP_LOAD_BALANCE_GROUP = "备用-CDN-均载"
 
 RESERVED_NODE_NAMES: frozenset[str] = frozenset(
     {
-        "AUTO",
-        CDN_BACKUP_AUTO_GROUP,
-        CDN_BACKUP_AUTO_BALANCE_GROUP,
-        CDN_BACKUP_FIXED_GROUP,
-        CDN_BACKUP_BALANCE_GROUP,
-        "CDN-FALLBACK",
+        CDN_BACKUP_LOAD_BALANCE_GROUP,
         "PROXY",
         "GLOBAL",
         "DIRECT",
@@ -155,8 +147,8 @@ CLOUDFLARE_PREFERRED_CIDRS: tuple[tuple[str, str], ...] = (
     ("141.101.64.0/18", "T3"),
     ("198.41.128.0/17", "T3"),
 )
-# 模式 3 固化的 6 个大厂 Cloudflare 边缘接入域（零 Globalping 额度，不参与官方段交集，放进独立手动组
-# 备用-CDN-固定）：涵盖 2 个独立企业/BYOIP 段（23.227.38.x、208.103.161.x，不在公开 ips-v4 内）与
+# 模式 3 固化的 6 个大厂 Cloudflare 边缘接入域（零 Globalping 额度，不参与官方段交集，收进隐藏均载组
+# 备用-CDN-均载）：涵盖 2 个独立企业/BYOIP 段（23.227.38.x、208.103.161.x，不在公开 ips-v4 内）与
 # 4 组互不重叠的官方边缘段（104.18 / 104.16 / 104.19，以及 time.is 同时解析的 104.26 与 172.67）。
 CLOUDFLARE_FIXED_EDGE_ENDPOINTS: tuple[tuple[str, str], ...] = (
     ("Shopify", "shops.myshopify.com"),

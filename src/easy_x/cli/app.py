@@ -67,7 +67,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.21.0"
+DEFAULT_VERSION = "0.22.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -982,7 +982,7 @@ def _cmd_refresh_ips(
         raise CloudApiError(
             "；".join(report.warnings) or "本轮未更新任何运营商，已保留现有 Cloudflare 优选缓存"
         )
-    # 缓存变了就重发一次订阅：Mihomo 的 备用-CDN-AUTO 组跟着新节点走，不必再手工 apply。
+    # 缓存变了就重发一次订阅：Base64 订阅跟着新优选节点走，不必再手工 apply。
     # 探测不持锁，但发布要进去：探测期间 edit-sub 改过的 Token 或 uninstall 删掉的
     # state.json 不能被这次后台刷新用旧 state 盖回去。
     store = StateStore(container.fs, container.paths)
@@ -1287,7 +1287,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_json(sub.add_parser("cdn-traffic-sync", help="采样并执行 CDN 流量保护"))
     _add_json(sub.add_parser("probe-log-apply", help="恢复 GFW 探针日志规则（开机单元调用）"))
     refresh_parser = _add_json(
-        sub.add_parser("refresh-ips", help="刷新 CDN 优选边缘 IP 并重发订阅")
+        sub.add_parser("refresh-ips", help="刷新 CDN 优选边缘 IP 并重发订阅（仅影响 Base64 订阅）")
     )
     refresh_parser.add_argument("--candidates", type=int, help="覆盖本轮候选 IP 上限")
 

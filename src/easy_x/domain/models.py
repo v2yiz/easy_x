@@ -308,7 +308,7 @@ class State:
             local_names: list[str] = []
             cf_node_prefix = _as_optional_str(raw, "cf_node_prefix")
             # 仅用于 edit-sub 读取升级前留下的旧 state.json：同时放行与本机节点名、
-            # 保留组名（如 备用-CDN-固定）的历史冲突，新配置写入前仍走完整严格校验。
+            # 保留组名（如 备用-CDN-均载）的历史冲突，新配置写入前仍走完整严格校验。
             if not allow_legacy_node_name_conflicts:
                 local_names = [
                     name
