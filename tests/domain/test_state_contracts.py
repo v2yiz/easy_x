@@ -231,8 +231,25 @@ def test_state_rejects_a_reality_public_key_that_is_not_43_characters(value: str
             lambda p: p["subscription_config"]["nodes"][0].__setitem__("name", "edge"),
             "nodes[0]",
         ),
+        (
+            lambda p: p["subscription_config"]["nodes"][0].__setitem__(
+                "name", "edge-aws-static"
+            ),
+            "collides with a local node",
+        ),
+        (
+            lambda p: p["subscription_config"].__setitem__("cdnGroupName", "edge-aws-static"),
+            "cdnGroupName collides with a local node",
+        ),
     ],
-    ids=["path-trailing-slash", "pbk-format", "quota-zero", "local-name-collision"],
+    ids=[
+        "path-trailing-slash",
+        "pbk-format",
+        "quota-zero",
+        "local-name-collision",
+        "edge-pool-node-collision",
+        "cdn-group-edge-pool-collision",
+    ],
 )
 def test_state_rejects_legacy_documents_with_a_locatable_error(
     mutate: object, field: str
@@ -243,3 +260,37 @@ def test_state_rejects_legacy_documents_with_a_locatable_error(
     with pytest.raises(StateError) as excinfo:
         State.from_json_dict(payload)
     assert field in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("cf_node_prefix", "direct_node_name", "match"),
+    [
+        ("Edge", "edge", "direct_node_name must differ from cf_node_prefix"),
+        ("edge", "Edge", "direct_node_name must differ from cf_node_prefix"),
+        ("edge", "Edge-AWS-Static", "direct_node_name must not reuse a fixed edge node name"),
+    ],
+    ids=["prefix-side-uppercase", "direct-side-uppercase", "edge-pool-uppercase"],
+)
+def test_state_rejects_case_insensitive_local_node_conflicts(
+    cf_node_prefix: str, direct_node_name: str, match: str
+) -> None:
+    payload = _topology_payload("reality-cloudfront")
+    payload["cf_node_prefix"] = cf_node_prefix
+    payload["direct_node_name"] = direct_node_name
+    with pytest.raises(StateError, match=match):
+        State.from_json_dict(payload)
+
+
+def test_state_loads_again_after_the_conflicting_node_name_is_edited() -> None:
+    payload = _topology_payload("reality-cloudfront")
+    baseline = State.from_json_dict(payload)
+    payload["direct_node_name"] = "Edge-AWS-Static"
+    with pytest.raises(StateError):
+        State.from_json_dict(payload)
+    # 手工改开 direct_node_name 后，除该字段外整份状态应原样恢复。
+    payload["direct_node_name"] = "direct-fixed"
+    recovered = State.from_json_dict(payload)
+    assert recovered.to_json_dict(include_secrets=True) == {
+        **baseline.to_json_dict(include_secrets=True),
+        "direct_node_name": "direct-fixed",
+    }

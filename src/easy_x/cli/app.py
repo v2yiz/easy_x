@@ -68,7 +68,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.31.2"
+DEFAULT_VERSION = "0.32.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -535,7 +535,6 @@ def _cmd_install(
             answers=answers.fields,
             cf_token=answers.cf_token,
             allowed_tokens=answers.allowed_tokens,
-            cdn_edge_address=answers.cdn_edge_address,
             aws_access_key_id=answers.aws_access_key_id,
             aws_secret_access_key=answers.aws_secret_access_key,
             arch=_resolve_arch(args.arch),
@@ -771,8 +770,10 @@ def _cmd_edit_sub(
         # 本机节点名与外部聚合节点/cdnGroupName 重名只有在后面的 JSON 里才能改：
         # 先提示一句，不在这里硬拦（旧配置自愈与“同一轮改名+删同名节点”都是合法路径）。
         fixed_names = (
-            tuple(name for name, _domain in fixed_cdn_endpoints(cf_node_prefix))
-            if spec.cdn_provider == "cloudflare" and cf_node_prefix is not None
+            tuple(
+                name for name, _domain in fixed_cdn_endpoints(cf_node_prefix, spec.cdn_provider)
+            )
+            if spec.cdn_provider != "none" and cf_node_prefix is not None
             else ()
         )
         local_lower = {

@@ -10,7 +10,12 @@ from pathlib import Path
 
 import pytest
 
-from easy_x.domain.constants import PRIVATE_IPV4_CIDRS, STATE_SCHEMA_VERSION
+from easy_x.domain.constants import (
+    CLOUDFLARE_FIXED_EDGE_ENDPOINTS,
+    CLOUDFRONT_FIXED_EDGE_ENDPOINTS,
+    PRIVATE_IPV4_CIDRS,
+    STATE_SCHEMA_VERSION,
+)
 from easy_x.domain.errors import ConfigError, ValidationError
 from easy_x.domain.models import (
     SecretStr,
@@ -457,8 +462,18 @@ def test_subscription_bundle_has_six_products(protocol: str) -> None:
     proxy_group = next(o for o in default_sb["outbounds"] if o["tag"] == "PROXY")
     if protocol == "reality-cloudfront":
         assert "edge" in proxy_group["outbounds"]
-        cdn_out = next(o for o in default_sb["outbounds"] if o["tag"] == "edge")
-        assert cdn_out["server"] == "edge.example.com"
+        urltest = next(o for o in default_sb["outbounds"] if o["tag"] == "edge")
+        assert urltest["type"] == "urltest"
+        assert urltest["outbounds"] == [
+            "edge-AWS-Static",
+            "edge-AWS-Assets",
+            "edge-AWS-Edge",
+            "edge-AWS-Docs",
+            "edge-AWS-CLI",
+            "edge-AWS-CF-IPs",
+        ]
+        cdn_out = next(o for o in default_sb["outbounds"] if o["tag"] == "edge-AWS-Static")
+        assert cdn_out["server"] == "d1.awsstatic.com"
         assert cdn_out["transport"] == {
             "type": "ws",
             "path": "/edge",
@@ -473,22 +488,32 @@ def test_subscription_base64_order_and_external_contract() -> None:
     assert b"\n" not in raw.rstrip(b"\n")
     decoded = base64.b64decode(raw).decode("utf-8")
     assert not decoded.endswith("\n")
-    assert len(decoded.splitlines()) == 5
+    assert len(decoded.splitlines()) == 11
     uris = decoded.splitlines()
     assert "#direct-node" in uris[0]
     assert "#edge" in uris[1]
-    assert "#reality-ext" in uris[2]
-    assert "packetEncoding=xudp" in uris[2]
-    assert "&mlkem=0" not in uris[2]
-    assert "type=xhttp" in uris[3]
-    assert "extra=" in uris[3]
-    assert "#legacy-ext" in uris[4]
-    assert "&mlkem=0" in uris[4]
-    assert "packetEncoding=xudp" not in uris[4]
+    assert "@edge.example.com:443?" in uris[1]
+    assert [uri.split("#", 1)[1] for uri in uris[2:8]] == [
+        "edge-AWS-Static",
+        "edge-AWS-Assets",
+        "edge-AWS-Edge",
+        "edge-AWS-Docs",
+        "edge-AWS-CLI",
+        "edge-AWS-CF-IPs",
+    ]
+    assert "@d1.awsstatic.com:443?" in uris[2]
+    assert "#reality-ext" in uris[8]
+    assert "packetEncoding=xudp" in uris[8]
+    assert "&mlkem=0" not in uris[8]
+    assert "type=xhttp" in uris[9]
+    assert "extra=" in uris[9]
+    assert "#legacy-ext" in uris[10]
+    assert "&mlkem=0" in uris[10]
+    assert "packetEncoding=xudp" not in uris[10]
 
     all_uris = base64.b64decode(bundle.files["base64-all.txt"]).decode("utf-8").splitlines()
-    assert len(all_uris) == 6
-    assert "#opt-reality-ext" in all_uris[5]
+    assert len(all_uris) == 12
+    assert "#opt-reality-ext" in all_uris[11]
 
 
 def test_subscription_mihomo_external_nodes() -> None:
@@ -518,23 +543,33 @@ def test_subscription_mihomo_external_nodes() -> None:
     assert "#edge-Shopify" in decoded
 
 
-def test_subscription_reality_cloudflare_flattens_the_fixed_edge_pool_for_base64() -> None:
-    bundle = _bundle("reality-cloudflare")
+@pytest.mark.parametrize(
+    ("protocol", "endpoints", "custom_group"),
+    [
+        ("cloudflare", CLOUDFLARE_FIXED_EDGE_ENDPOINTS, "CF-纯均载"),
+        ("reality-cloudfront", CLOUDFRONT_FIXED_EDGE_ENDPOINTS, "AWS-均载"),
+        ("reality-cloudflare", CLOUDFLARE_FIXED_EDGE_ENDPOINTS, "🇺🇸VMISS-均载"),
+    ],
+    ids=["cloudflare", "reality-cloudfront", "reality-cloudflare"],
+)
+def test_subscription_cdn_modes_render_the_fixed_edge_pool(
+    protocol: str,
+    endpoints: tuple[tuple[str, str], ...],
+    custom_group: str,
+) -> None:
+    # 直连节点有无由拓扑决定，避免参数与协议不一致时拿到“错误的期望值”。
+    has_direct = get_topology(protocol).direct_reality
+    bundle = _bundle(protocol)
+    fixed_names = [f"edge-{suffix}" for suffix, _domain in endpoints]
+    first_name, first_domain = fixed_names[0], endpoints[0][1]
     uris = base64.b64decode(bundle.files["base64.txt"]).decode("utf-8").splitlines()
     uri_names = [uri.split("#", 1)[1] for uri in uris]
-    # Base64 是纯链接列表，只能平铺：直连 + 单 CDN 节点 + 6 个固定大厂域。
-    assert uri_names[:8] == [
-        "direct-node",
-        "edge",
-        "edge-Shopify",
-        "edge-Notion",
-        "edge-Visa-SG",
-        "edge-Canva",
-        "edge-DigitalOcean",
-        "edge-TimeIS",
-    ]
-    assert "@edge.example.com:443?" in uris[1]
-    assert "@shops.myshopify.com:443?" in uris[2]
+    # Base64 是纯链接列表，只能平铺：可选直连 + 单 CDN 节点 + 6 个固定边缘域。
+    prefix_names = (["direct-node"] if has_direct else []) + ["edge", *fixed_names]
+    assert uri_names[: len(prefix_names)] == prefix_names
+    cdn_index = 1 if has_direct else 0
+    assert "@edge.example.com:443?" in uris[cdn_index]
+    assert f"@{first_domain}:443?" in uris[cdn_index + 1]
     all_uri_names = [
         uri.split("#", 1)[1]
         for uri in base64.b64decode(bundle.files["base64-all.txt"]).decode("utf-8").splitlines()
@@ -550,7 +585,8 @@ def test_subscription_reality_cloudflare_flattens_the_fixed_edge_pool_for_base64
     ]
     # 单 CDN 节点在 Mihomo 里是均载组的组名，不再是一份可直连的 proxy 块。
     assert "edge" not in proxy_blocks
-    assert "edge-Shopify" in proxy_blocks
+    assert first_name in proxy_blocks
+    assert f'    server: "{first_domain}"' in proxies
     proxy_groups = mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
     proxy_group = proxy_groups.split("- name: PROXY", 1)[1].split("\n    - name:", 1)[0]
     proxy_members = [
@@ -558,13 +594,14 @@ def test_subscription_reality_cloudflare_flattens_the_fixed_edge_pool_for_base64
         for line in proxy_group.splitlines()
         if line.strip().startswith("- ")
     ]
-    assert proxy_members == [
-        "direct-node",
+    expected_proxy_members = [
+        *(["direct-node"] if has_direct else []),
         "edge",
         "reality-ext",
         "xhttp-ext",
         "legacy-ext",
     ]
+    assert proxy_members == expected_proxy_members
     lb_group = proxy_groups.split('- name: "edge"', 1)[1].split("\n    - name:", 1)[0]
     assert "type: load-balance" in lb_group
     assert "strategy: round-robin" in lb_group
@@ -574,32 +611,37 @@ def test_subscription_reality_cloudflare_flattens_the_fixed_edge_pool_for_base64
         for line in lb_group.splitlines()
         if line.strip().startswith("- ")
     ]
-    assert lb_members == [
-        "edge-Shopify",
-        "edge-Notion",
-        "edge-Visa-SG",
-        "edge-Canva",
-        "edge-DigitalOcean",
-        "edge-TimeIS",
-    ]
+    assert lb_members == fixed_names
 
-    # 自定义 cdnGroupName（含 emoji 与中文）覆盖默认 cf_node_prefix。
-    base_state = _state("reality-cloudflare")
+    # 自定义 cdnGroupName 同时覆盖 Mihomo 隐藏均载组名与 sing-box urltest tag。
+    base_state = _state(protocol)
     custom_state = replace(
         base_state,
         subscription_config=replace(
-            base_state.subscription_config, cdn_group_name="🇺🇸VMISS-均载"
+            base_state.subscription_config, cdn_group_name=custom_group
         ),
     )
-    custom_mihomo = render_subscription_bundle(
+    custom_bundle = render_subscription_bundle(
         custom_state,
         mihomo_template=_template("mihomo.yaml"),
         singbox_template=_template("singbox.json"),
-    ).files["mihomo.yaml"].decode("utf-8")
+    )
+    custom_mihomo = custom_bundle.files["mihomo.yaml"].decode("utf-8")
     custom_groups = custom_mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
-    assert '    - name: "🇺🇸VMISS-均载"' in custom_groups
-    assert '        - "🇺🇸VMISS-均载"' in custom_groups
+    assert f'    - name: "{custom_group}"' in custom_groups
+    assert f'        - "{custom_group}"' in custom_groups
     assert '    - name: "edge"' not in custom_groups
+    custom_sb = json.loads(custom_bundle.files["singbox.json"].decode("utf-8"))
+    validate_singbox_client_config(custom_sb)
+    custom_proxy = next(o for o in custom_sb["outbounds"] if o["tag"] == "PROXY")
+    custom_urltest = next(o for o in custom_sb["outbounds"] if o["type"] == "urltest")
+    assert custom_proxy["outbounds"] == [
+        *(["direct-node"] if has_direct else []),
+        custom_group,
+        "reality-ext",
+    ]
+    assert custom_urltest["tag"] == custom_group
+    assert custom_urltest["outbounds"] == fixed_names
 
 
 def test_subscription_mihomo_template_is_unified_low_memory() -> None:

@@ -111,7 +111,6 @@ class InstallRequest:
         answers: Mapping[str, str],
         cf_token: SecretStr,
         allowed_tokens: Mapping[str, SecretStr],
-        cdn_edge_address: str | None,
         aws_access_key_id: str | None,
         aws_secret_access_key: SecretStr | None,
         arch: str,
@@ -136,9 +135,7 @@ class InstallRequest:
             cf_token=cf_token,
             sub_download_name=answers["sub_download_name"],
             owner_token=owner_token,
-            subscription_config=SubscriptionConfig(
-                allowed_tokens=allowed_tokens, nodes=(), cdn_edge_address=cdn_edge_address
-            ),
+            subscription_config=SubscriptionConfig(allowed_tokens=allowed_tokens, nodes=()),
             arch=arch,
             direct_domain=answers.get("direct_domain"),
             direct_node_name=answers.get("direct_node_name"),

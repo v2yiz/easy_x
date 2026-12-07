@@ -39,7 +39,7 @@ Host *
 
 > [!NOTE]
 > - **模式 2 / 模式 4**：通过 Cloudflare 橙云转发 `VLESS + HTTPUpgrade`，Zone 设为 `Full (strict)`，内置 6 个固定大厂边缘节点；模式 2 仅需 1 个一级子域名，由 Caddy 直接监听公网 `443`。
-> - **模式 3**：使用 AWS CloudFront **Flat-Rate Free 套餐（`$0/月`，含 100 GB/月基准流量与 100 万次请求、无超额计费，需已升级为标准付费计划的 AWS 账号）**，自动编排 ACM 证书、专属受管 AWS WAF Web ACL（默认 `Allow`、无拦截规则）与全球边缘分发；代理节点默认通过 `*.cloudfront.182682.xyz` 优选域名接入，采用标准 RFC 6455 `WebSocket`（`AllViewerExceptHostHeader` 透传握手头），内置 `100 GiB`（约 `107 GB`，略超 100 GB 基准无额外扣费）月度下行保护。
+> - **模式 3**：使用 AWS CloudFront **Flat-Rate Free 套餐（`$0/月`，含 100 GB/月基准流量与 100 万次请求、无超额计费，需已升级为标准付费计划的 AWS 账号）**，自动编排 ACM 证书、专属受管 AWS WAF Web ACL（默认 `Allow`、无拦截规则）与全球边缘分发；订阅内置 6 个固定 AWS 边缘节点，采用标准 RFC 6455 `WebSocket`（`AllViewerExceptHostHeader` 透传握手头），内置 `100 GiB`（约 `107 GB`，略超 100 GB 基准无额外扣费）月度下行保护。
 
 **<span style="color:red">模式推荐：</span>**
 
@@ -62,7 +62,6 @@ sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/m
 - **SSH 端口**（首次初始化）：`1` 迁至 `22222`（默认）/ `2` 保持现状 / `3` 手工输入
 - **部署模式**：`1` 纯 Reality（默认）/ `2` 纯 CloudFlare / `3` Reality + CloudFront / `4` Reality + CloudFlare
 - **订阅部署**：`1` 部署订阅（默认）/ `2` 仅输出节点 URI
-- **CDN 优选前缀**（模式 3）：回车采用自动生成的 10 位前缀
 - **定时重启**：`1` 每天 04:00（默认）/ `2` 自定义小时 / `3` 关闭（支持 `--reboot-hour <0-23>`）
 
 安装完成后按提示重启一次主机以生效内核与 TCP 加速；若迁移了 SSH 端口，先在云安全组放行并用 `ssh -p <新端口>` 验证可达。后续修改端口执行 `sudo easy_x init`。

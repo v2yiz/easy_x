@@ -240,14 +240,14 @@ def validate_local_node_conflict(
     """Reject a CDN node name that collides with the direct node or its fixed edge pool."""
     if direct_node_name is None or cf_node_prefix is None:
         return
-    if direct_node_name == cf_node_prefix:
+    if direct_node_name.lower() == cf_node_prefix.lower():
         raise ValidationError(f"CDN 节点名称不能与直连节点名称（{cf_node_prefix}）相同")
-    if cdn_provider == "cloudflare" and direct_node_name in {
-        name for name, _domain in fixed_cdn_endpoints(cf_node_prefix)
+    if cdn_provider != "none" and direct_node_name.lower() in {
+        name.lower() for name, _domain in fixed_cdn_endpoints(cf_node_prefix, cdn_provider)
     }:
         raise ValidationError(
             f"直连节点名称（{direct_node_name}）不能占用 CDN 节点名称（{cf_node_prefix}）"
-            "下的固定大厂域节点名，请修改直连节点名称或换一个 CDN 节点名称"
+            "下的固定边缘域节点名，请修改直连节点名称或换一个 CDN 节点名称"
         )
 
 

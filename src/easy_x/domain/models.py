@@ -242,18 +242,23 @@ class State:
         spec = get_topology(self.protocol)
         if self.cf_node_prefix is not None:
             validators.validate_local_node_name(self.cf_node_prefix, field_name="cf_node_prefix")
-            if self.direct_node_name == self.cf_node_prefix:
+            if (
+                self.direct_node_name is not None
+                and self.direct_node_name.lower() == self.cf_node_prefix.lower()
+            ):
                 raise StateError("direct_node_name must differ from cf_node_prefix")
         if self.direct_node_name is not None:
             validators.validate_local_node_name(
                 self.direct_node_name, field_name="direct_node_name"
             )
         if (
-            spec.cdn_provider == "cloudflare"
+            spec.cdn_provider != "none"
             and self.cf_node_prefix is not None
             and self.direct_node_name is not None
-            and self.direct_node_name
-            in {name for name, _domain in fixed_cdn_endpoints(self.cf_node_prefix)}
+            and self.direct_node_name.lower() in {
+                name.lower()
+                for name, _domain in fixed_cdn_endpoints(self.cf_node_prefix, spec.cdn_provider)
+            }
         ):
             raise StateError(
                 "direct_node_name must not reuse a fixed edge node name of"
@@ -268,12 +273,13 @@ class State:
             ):
                 raise StateError("cdnGroupName must differ from direct_node_name")
             if (
-                spec.cdn_provider == "cloudflare"
+                spec.cdn_provider != "none"
                 and self.cf_node_prefix is not None
-                and cdn_group_name.lower()
-                in {
+                and cdn_group_name.lower() in {
                     name.lower()
-                    for name, _domain in fixed_cdn_endpoints(self.cf_node_prefix)
+                    for name, _domain in fixed_cdn_endpoints(
+                        self.cf_node_prefix, spec.cdn_provider
+                    )
                 }
             ):
                 raise StateError(
@@ -333,12 +339,12 @@ class State:
             cdn_group_forbidden: list[str] = (
                 [raw_direct_node_name] if raw_direct_node_name is not None else []
             )
-            if (
-                cf_node_prefix is not None
-                and get_topology(_as_str(raw, "protocol")).cdn_provider == "cloudflare"
-            ):
-                # 模式 2 / 模式 4 还会渲染固定大厂域节点：加载时同步拦截重名。
-                fixed = [name for name, _domain in fixed_cdn_endpoints(cf_node_prefix)]
+            cdn_provider = get_topology(_as_str(raw, "protocol")).cdn_provider
+            if cf_node_prefix is not None and cdn_provider != "none":
+                # 模式 2 / 模式 3 / 模式 4 还会渲染固定边缘域节点：加载时同步拦截重名。
+                fixed = [
+                    name for name, _domain in fixed_cdn_endpoints(cf_node_prefix, cdn_provider)
+                ]
                 local_names.extend(fixed)
                 cdn_group_forbidden.extend(fixed)
             return cls(

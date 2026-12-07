@@ -11,7 +11,10 @@ import pytest
 from easy_x.adapters.host_init import restore_managed_ports
 from easy_x.cli.app import main
 from easy_x.cli.prompts import StdioPromptIO, prompt_grub_pc
-from easy_x.domain.constants import CLOUDFLARE_FIXED_EDGE_ENDPOINTS
+from easy_x.domain.constants import (
+    CLOUDFLARE_FIXED_EDGE_ENDPOINTS,
+    CLOUDFRONT_FIXED_EDGE_ENDPOINTS,
+)
 from easy_x.domain.errors import UserInputError
 from easy_x.domain.models import (
     SecretStr,
@@ -43,7 +46,7 @@ _CLOUDFLARE_ANSWERS = [
     "",  # 定时重启策略：默认每天凌晨 4 点
 ]
 
-# 模式 2（纯 CloudFlare）：不问直连域名/直连节点名/优选前缀/AWS 凭据。
+# 模式 2（纯 CloudFlare）：不问直连域名/直连节点名/AWS 凭据。
 _PURE_CLOUDFLARE_ANSWERS = [
     "2",
     "1",  # 订阅部署：部署
@@ -67,12 +70,11 @@ _CLOUDFRONT_ANSWERS = [
     "edge",
     "main",
     _OWNER_TOKEN,
-    "",  # CDN 优选前缀：随机默认
     "203.0.113.10",
     _AWS_KEY,
 ]
 
-# 模式 1 不问 CDN 节点域名/名称、CDN 优选前缀与 AWS 凭据。
+# 模式 1 不问 CDN 节点域名/名称与 AWS 凭据。
 _REALITY_ANSWERS = [
     "1",
     "1",  # 订阅部署：部署
@@ -283,6 +285,7 @@ def test_install_cloudfront_reboot_hour_and_secrecy(tmp_path: Path) -> None:
     assert payload["subscription_urls"] == {
         "owner": f"https://sub.example.com/subscribe?token={_OWNER_TOKEN}"
     }
+    assert len(payload["node_uris"]) == 2 + len(CLOUDFRONT_FIXED_EDGE_ENDPOINTS)
     assert out.count(_OWNER_TOKEN) == 1
     state = host.state_store.load_state()
     assert state.scheduled_reboot_enabled is True

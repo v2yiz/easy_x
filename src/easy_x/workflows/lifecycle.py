@@ -436,9 +436,14 @@ def edit_subscription(
         forbidden_group_names = tuple(
             name for name in (effective_direct_node_name,) if name is not None
         )
-        if spec.cdn_provider == "cloudflare" and effective_cf_node_prefix is not None:
-            # 模式 2 / 模式 4 另外渲染 <prefix>-<大厂域> 节点：同名外部节点会让 Mihomo 报重名。
-            fixed = tuple(name for name, _domain in fixed_cdn_endpoints(effective_cf_node_prefix))
+        if spec.cdn_provider != "none" and effective_cf_node_prefix is not None:
+            # 模式 2/3/4 另渲染 <prefix>-<边缘域>：同名外部节点会让 Mihomo 报重名。
+            fixed = tuple(
+                name
+                for name, _domain in fixed_cdn_endpoints(
+                    effective_cf_node_prefix, spec.cdn_provider
+                )
+            )
             local_names = (*local_names, *fixed)
             forbidden_group_names = (*forbidden_group_names, *fixed)
         config = validate_subscription_config(
@@ -580,13 +585,9 @@ def get_show_info(container: ServiceContainer) -> ShowSummary:
         uris.append(build_singbox_reality_uri(state))
     if spec.cdn_provider != "none":
         uris.append(build_singbox_cdn_uri(state))
-        if (
-            spec.cdn_provider == "cloudflare"
-            and state.deploy_subscription
-            and state.cf_node_prefix is not None
-        ):
+        if state.deploy_subscription and state.cf_node_prefix is not None:
             uris.extend(
                 build_singbox_cdn_uri(state, server_override=domain, name_override=name)
-                for name, domain in fixed_cdn_endpoints(state.cf_node_prefix)
+                for name, domain in fixed_cdn_endpoints(state.cf_node_prefix, spec.cdn_provider)
             )
     return ShowSummary(protocol=state.protocol, subscription_urls=urls, node_uris=tuple(uris))

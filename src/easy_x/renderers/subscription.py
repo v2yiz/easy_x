@@ -46,9 +46,9 @@ def render_subscription_bundle(
     """Render every subscription product once per node for both default and -all variants.
 
     全模式统一使用 sing-box 核心，均产出 Base64、Mihomo YAML 与 sing-box JSON（6 份产物）。
-    模式 2 / 模式 4 的 Mihomo ``PROXY`` 保留隐藏均载组（6 个固定大厂域，模式 4 另含直连），
-    Base64 平铺单 CDN 节点与固定节点（模式 4 另含直连）；``singbox{,-all}.json`` 用
-    ``urltest`` 组（3m / 30ms 容差 / 14m 空闲超时）聚合 6 个固定大厂域。
+    模式 2/3/4 的 Mihomo ``PROXY`` 保留隐藏均载组（6 个固定边缘域，模式 3/4 另含直连），
+    Base64 平铺单 CDN 节点与固定节点（模式 3/4 另含直连）；``singbox{,-all}.json`` 用
+    ``urltest`` 组（3m / 30ms 容差 / 14m 空闲超时）聚合 6 个固定边缘域。
     """
     spec = get_topology(state.protocol)
 
@@ -62,8 +62,7 @@ def render_subscription_bundle(
             raise ConfigError(f"{state.protocol.value} 缺少直连节点名")
         direct = (build_singbox_reality_uri(state), build_mihomo_singbox_reality_yaml(state))
         products.append((False, direct_node_name, *direct))
-    # 模式 2 / 模式 4 的固定大厂域节点进 Mihomo 隐藏均载组，单 CDN 节点只服务 Base64。
-    uses_fixed_edge_pool = spec.cdn_provider == "cloudflare"
+    # 模式 2/3/4 的固定边缘域节点进 Mihomo 隐藏均载组，单 CDN 节点只服务 Base64。
     cdn_prefix: str | None = None
     cdn_load_balance_group: str | None = None
     if spec.cdn_provider != "none":
@@ -79,20 +78,19 @@ def render_subscription_bundle(
                 build_mihomo_singbox_cdn_yaml(state),
             )
         )
-        if uses_fixed_edge_pool:
-            cdn_load_balance_group = state.subscription_config.cdn_group_name or cdn_prefix
-            for name, domain in fixed_cdn_endpoints(cdn_prefix):
-                fixed_cdn_names.append(name)
-                products.append(
-                    (
-                        False,
-                        name,
-                        build_singbox_cdn_uri(state, server_override=domain, name_override=name),
-                        build_mihomo_singbox_cdn_yaml(
-                            state, server_override=domain, name_override=name
-                        ),
-                    )
+        cdn_load_balance_group = state.subscription_config.cdn_group_name or cdn_prefix
+        for name, domain in fixed_cdn_endpoints(cdn_prefix, spec.cdn_provider):
+            fixed_cdn_names.append(name)
+            products.append(
+                (
+                    False,
+                    name,
+                    build_singbox_cdn_uri(state, server_override=domain, name_override=name),
+                    build_mihomo_singbox_cdn_yaml(
+                        state, server_override=domain, name_override=name
+                    ),
                 )
+            )
     for node in state.subscription_config.nodes:
         if isinstance(node, VlessRealityNode):
             uri, block = (
@@ -112,7 +110,7 @@ def render_subscription_bundle(
     files: dict[str, bytes] = {}
     groups: list[str] = []
     if cdn_load_balance_group is not None:
-        # 隐藏均载组：6 个大厂边缘域按 round-robin 打散，直接作为 PROXY 备选成员，面板不展开。
+        # 隐藏均载组：6 个固定边缘域按 round-robin 打散，直接作为 PROXY 备选成员，面板不展开。
         groups.extend(
             [
                 f"    - name: {json_scalar(cdn_load_balance_group)}",
@@ -131,14 +129,10 @@ def render_subscription_bundle(
     for suffix, include_optional in (("", False), ("-all", True)):
         chosen = [entry for entry in products if include_optional or not entry[0]]
         uris = [uri for _, _, uri, _ in chosen]
-        mihomo_chosen = (
-            [entry for entry in chosen if entry[1] not in cdn_node_set]
-            if uses_fixed_edge_pool
-            else chosen
-        )
+        mihomo_chosen = [entry for entry in chosen if entry[1] not in cdn_node_set]
         names = [name for _, name, _, _ in mihomo_chosen]
         if cdn_load_balance_group is not None:
-            # 6 个大厂边缘节点收进隐藏均载组（默认沿用 cf_node_prefix，可由 cdnGroupName 覆盖），
+            # 6 个固定边缘节点收进隐藏均载组（默认沿用 cf_node_prefix，可由 cdnGroupName 覆盖），
             # 不平铺进 PROXY；Mihomo PROXY 保留直连与该均载组（外加外部聚合节点）。
             non_grouped = [name for name in names if name not in fixed_cdn_set]
             if direct_node_name is not None and direct_node_name in non_grouped:
@@ -177,15 +171,12 @@ def render_subscription_bundle(
     if spec.direct_reality:
         local_outbounds.append(build_singbox_client_reality_outbound(state))
     if spec.cdn_provider != "none" and cdn_prefix is not None:
-        if uses_fixed_edge_pool:
-            for name, domain in fixed_cdn_endpoints(cdn_prefix):
-                local_outbounds.append(
-                    build_singbox_client_cdn_outbound(
-                        state, server_override=domain, name_override=name
-                    )
+        for name, domain in fixed_cdn_endpoints(cdn_prefix, spec.cdn_provider):
+            local_outbounds.append(
+                build_singbox_client_cdn_outbound(
+                    state, server_override=domain, name_override=name
                 )
-        else:
-            local_outbounds.append(build_singbox_client_cdn_outbound(state))
+            )
     for suffix, include_optional in (("", False), ("-all", True)):
         selected_nodes = [
             n for n in state.subscription_config.nodes if include_optional or not n.optional
@@ -198,7 +189,7 @@ def render_subscription_bundle(
         proxy_members: list[str] = []
         if direct_node_name is not None:
             proxy_members.append(direct_node_name)
-        if cdn_load_balance_group is not None and fixed_cdn_names:
+        if cdn_load_balance_group is not None:
             cdn_group_outbounds.append(
                 {
                     "type": "urltest",
@@ -211,8 +202,6 @@ def render_subscription_bundle(
                 }
             )
             proxy_members.append(cdn_load_balance_group)
-        elif spec.cdn_provider != "none" and cdn_prefix is not None:
-            proxy_members.append(cdn_prefix)
         proxy_members.extend(node.name for node in supported_nodes)
         outbounds: list[dict[str, object]] = [
             {

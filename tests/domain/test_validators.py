@@ -2,10 +2,11 @@
 
 import pytest
 
+from easy_x.domain.cdn_edges import fixed_cdn_endpoints
 from easy_x.domain.constants import (
     PRIVATE_IPV4_CIDRS,
 )
-from easy_x.domain.errors import ValidationError
+from easy_x.domain.errors import ConfigError, ValidationError
 from easy_x.domain.models import (
     VlessRealityNode,
     VlessXhttpNode,
@@ -15,6 +16,7 @@ from easy_x.domain.validators import (
     validate_allowed_tokens,
     validate_fqdn,
     validate_ipv4,
+    validate_local_node_conflict,
     validate_short_id,
     validate_sub_download_name,
     validate_subscription_config,
@@ -343,3 +345,27 @@ def test_anchored_messages_reject_a_trailing_newline(value: str) -> None:
     for validator in validators:
         with pytest.raises(ValidationError):
             validator(value)
+
+
+def test_validate_local_node_conflict_is_case_insensitive_for_both_cdn_providers() -> None:
+    with pytest.raises(ValidationError):
+        validate_local_node_conflict(
+            direct_node_name="Edge", cf_node_prefix="edge", cdn_provider="cloudfront"
+        )
+    with pytest.raises(ValidationError):
+        validate_local_node_conflict(
+            direct_node_name="edge-aws-static",
+            cf_node_prefix="edge",
+            cdn_provider="cloudfront",
+        )
+    with pytest.raises(ValidationError):
+        validate_local_node_conflict(
+            direct_node_name="edge-visa-sg",
+            cf_node_prefix="edge",
+            cdn_provider="cloudflare",
+        )
+
+
+def test_fixed_cdn_endpoints_rejects_none_provider() -> None:
+    with pytest.raises(ConfigError):
+        fixed_cdn_endpoints("edge", "none")

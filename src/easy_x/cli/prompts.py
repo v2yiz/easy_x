@@ -6,7 +6,6 @@ import json
 import os
 import re
 import secrets
-import string
 import sys
 import termios
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -249,13 +248,6 @@ def prompt_tcp_acceleration(io: PromptIO) -> TcpAcceleration:
 
 
 _REBOOT_HOUR_DEFAULT = 4
-
-# CDN 优选地址：10 位前缀（首位字母，其后字母或数字）+ 按模式拼接的泛域名后缀。
-_CDN_EDGE_SUFFIXES: Mapping[str, str] = {
-    "cloudfront": "cloudfront.182682.xyz",
-}
-_CDN_EDGE_PREFIX_RE = re.compile(r"[a-z][a-z0-9]{9}")
-_CDN_EDGE_TAIL_ALPHABET = string.digits + string.ascii_lowercase
 
 
 def prompt_scheduled_reboot(io: PromptIO) -> int | None:
@@ -503,7 +495,8 @@ _MODE_DESCRIPTIONS: Mapping[ProtocolId, str] = {
         "订阅内置 6 个固定大厂边缘节点"
     ),
     ProtocolId.REALITY_CLOUDFRONT: (
-        "VLESS Reality 直连 + CloudFront (sing-box WebSocket)，需 Cloudflare Token + AWS 密钥"
+        "VLESS Reality 直连 + CloudFront (sing-box WebSocket)，需 Cloudflare Token + AWS 密钥；"
+        "订阅内置 6 个固定 AWS 边缘节点"
     ),
     ProtocolId.REALITY_CLOUDFLARE: (
         "VLESS Reality 直连 + CloudFlare (sing-box HTTPUpgrade)，需 Cloudflare Token；"
@@ -564,7 +557,6 @@ class InstallAnswers:
     protocol: ProtocolId
     deploy_subscription: bool
     fields: Mapping[str, str]
-    cdn_edge_address: str | None
     cf_token: SecretStr
     allowed_tokens: Mapping[str, SecretStr]
     aws_access_key_id: str | None
@@ -765,20 +757,6 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         except ValidationError as exc:
             io.write(f"输入无效：{exc}\n")
             buffered = _read_token_answer(io)
-    # CDN 优选地址：仅模式 3（CloudFront）按固定泛域名后缀拼 10 位前缀；
-    # 模式 2 / 模式 4（Cloudflare）的节点域名来自固定大厂域，不再询问优选前缀。
-    cdn_edge_address: str | None = None
-    if spec.cdn_provider in _CDN_EDGE_SUFFIXES:
-        default_prefix = secrets.choice(string.ascii_lowercase) + "".join(
-            secrets.choice(_CDN_EDGE_TAIL_ALPHABET) for _ in range(9)
-        )
-        while True:
-            answer = io.read_line(f"CDN 优选前缀 [{default_prefix}]（回车采用）: ").strip()
-            prefix = answer or default_prefix
-            if _CDN_EDGE_PREFIX_RE.fullmatch(prefix) is not None:
-                cdn_edge_address = f"{prefix}.{_CDN_EDGE_SUFFIXES[spec.cdn_provider]}"
-                break
-            io.write("CDN 优选前缀无效：只能输入 10 位前缀（首位小写字母，其后小写字母或数字）\n")
     fields["ipv4"] = prompt_text(
         io,
         "VPS 公网 IPv4",
@@ -812,7 +790,6 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         protocol=protocol,
         deploy_subscription=deploy_subscription,
         fields=fields,
-        cdn_edge_address=cdn_edge_address,
         cf_token=cf_token,
         allowed_tokens=owner_tokens,
         aws_access_key_id=aws_key_id,

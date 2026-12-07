@@ -103,7 +103,7 @@ def test_edit_subscription_rejects_local_node_name_collisions(tmp_path: Path) ->
             direct_node_name="same",
             cf_node_prefix="same",
         )
-    with pytest.raises(ValidationError, match="固定大厂域节点名"):
+    with pytest.raises(ValidationError, match="固定边缘域节点名"):
         lifecycle.edit_subscription(
             host.container,
             {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []},

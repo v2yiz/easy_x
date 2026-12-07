@@ -1,7 +1,6 @@
 """Tests split from orig_cli.py."""
 
 import json
-import re
 from collections.abc import Mapping
 from dataclasses import replace
 from io import StringIO
@@ -142,7 +141,6 @@ def test_install_interactive_cloudfront_skips_cf_node_domain_auto_detects_ip_and
             "",  # accept default sub download name ("easy_x")
             "short",  # invalid owner token -> retries
             _OWNER_TOKEN,
-            "",  # CDN 优选前缀：随机默认
             "",  # accept auto-detected IPv4 ("203.0.113.10")
             _AWS_KEY,
             "1",  # 定时重启策略：每天凌晨 4 点（默认）
@@ -297,7 +295,6 @@ def test_install_interactive_cloudfront_accepts_all_defaults_and_autogenerates_o
             "",  # default cf_node_prefix ("cdn")
             "",  # default sub_download_name ("EASY-X")
             "",  # auto-generate owner_token
-            "",  # CDN 优选前缀：随机默认
             "",  # default detected ipv4 ("203.0.113.10")
             _AWS_KEY,
             "1",  # 定时重启策略：每天凌晨 4 点（默认）
@@ -341,12 +338,9 @@ def test_install_interactive_cloudfront_accepts_all_defaults_and_autogenerates_o
     assert state.cf_node_prefix == "cdn"
     assert state.sub_download_name == "EASY-X"
     assert state.vps_public_ipv4 == "203.0.113.10"
-    # 模式 3 的优选地址默认随机生成，后缀固定走 CloudFront 泛域名。
-    assert state.subscription_config.cdn_edge_address is not None
-    assert re.fullmatch(
-        r"[a-z][a-z0-9]{9}\.cloudfront\.182682\.xyz",
-        state.subscription_config.cdn_edge_address,
-    ) is not None
+    # 模式 3 改用 6 个固定 AWS 边缘域，安装时不再询问或默认生成第三方泛域名。
+    assert "CDN 优选前缀" not in rendered
+    assert state.subscription_config.cdn_edge_address is None
     generated_token = state.owner_token.reveal()
     assert TOKEN_VALUE_RE.match(generated_token) is not None
     payload = json.loads(out.getvalue())
@@ -1752,7 +1746,7 @@ def test_install_reality_cloudflare_skips_cdn_edge_prefix_prompt(tmp_path: Path)
     io.assert_all_lines_consumed()
 
 
-def test_install_rejects_a_malformed_cdn_edge_prefix_and_keeps_the_typed_one(
+def test_install_reality_cloudfront_skips_cdn_edge_prefix_prompt(
     tmp_path: Path,
 ) -> None:
     host = _Host(tmp_path / "root")
@@ -1769,8 +1763,6 @@ def test_install_rejects_a_malformed_cdn_edge_prefix_and_keeps_the_typed_one(
             "edge",
             "main",
             _OWNER_TOKEN,
-            "ABC1234567",  # 大写 + 非 10 位 -> 报错重问
-            "kz9z8y7x6w",
             "203.0.113.10",
             _AWS_KEY,
             "",
@@ -1791,16 +1783,15 @@ def test_install_rejects_a_malformed_cdn_edge_prefix_and_keeps_the_typed_one(
     )
 
     assert code == 0, err.getvalue() or out.getvalue()
-    assert "CDN 优选前缀无效" in "".join(io.written)
-    address = host.state_store.load_state().subscription_config.cdn_edge_address
-    assert address == "kz9z8y7x6w.cloudfront.182682.xyz"
+    assert "CDN 优选前缀" not in "".join(io.written)
+    assert host.state_store.load_state().subscription_config.cdn_edge_address is None
     io.assert_all_lines_consumed()
 
 
 def test_install_reprompts_a_cdn_node_name_colliding_with_a_fixed_edge_name(
     tmp_path: Path,
 ) -> None:
-    """直连名占用了 <prefix>-<大厂域>：安装交互层就报错重问，不必等到工作流。"""
+    """直连名占用了 <prefix>-<边缘域>：安装交互层就报错重问，不必等到工作流。"""
     host = _Host(tmp_path / "root")
     _init_host(host)
     io = _FakeIO(
@@ -1871,13 +1862,13 @@ _NO_SUBSCRIPTION_ANSWERS: list[tuple[ProtocolId, list[str], list[str]]] = [
         ["2", "2", "example.com", "", "", "203.0.113.10", "1", ""],
         [_CF_TOKEN],
     ),
-    # 模式 3：订阅域名仍在（兼作 CloudFront 节点域名），但不再问订阅名与密码。
+    # 模式 3：订阅域名仍在（兼作 CloudFront 节点域名），不再问订阅名、密码与优选前缀。
     (
         ProtocolId.REALITY_CLOUDFRONT,
-        ["3", "2", "example.com", "", "", "", "", "", "203.0.113.10", _AWS_KEY, "1", ""],
+        ["3", "2", "example.com", "", "", "", "", "203.0.113.10", _AWS_KEY, "1", ""],
         [_CF_TOKEN, _AWS_SECRET],
     ),
-    # 模式 4：订阅域名/名称/密码与 CDN 优选前缀都不问（模式 4 没有该前缀）。
+    # 模式 4：不问订阅域名、订阅名称与访问密码。
     (
         ProtocolId.REALITY_CLOUDFLARE,
         ["4", "2", "example.com", "", "", "", "", "203.0.113.10", "1", ""],
@@ -1910,8 +1901,8 @@ def test_install_without_subscription_prints_only_node_links(
     rendered = "".join(io.written)
     assert "订阅名称" not in rendered
     assert "订阅访问密码" not in rendered
-    # 不部署订阅时不问 CDN 优选前缀（只有模式 3 的 CloudFront 泛域名需要它）。
-    assert "CDN 优选前缀" not in rendered or protocol is ProtocolId.REALITY_CLOUDFRONT
+    # 全模式均不再询问 CDN 优选前缀。
+    assert "CDN 优选前缀" not in rendered
     # 模式 3 的订阅域名兼作 CloudFront 节点域名，其余模式均不问订阅域名。
     assert ("订阅域名" in rendered) is (protocol is ProtocolId.REALITY_CLOUDFRONT)
     state = host.state_store.load_state()
