@@ -354,7 +354,7 @@ def test_validate_local_node_conflict_is_case_insensitive_for_both_cdn_providers
         )
     with pytest.raises(ValidationError):
         validate_local_node_conflict(
-            direct_node_name="edge-aws-static",
+            direct_node_name="edge-static",
             cf_node_prefix="edge",
             cdn_provider="cloudfront",
         )

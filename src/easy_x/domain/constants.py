@@ -105,15 +105,17 @@ CLOUDFLARE_FIXED_EDGE_ENDPOINTS: tuple[tuple[str, str], ...] = (
 
 # 模式 3 固化的 6 个 AWS 官方 CloudFront 边缘接入域（收进隐藏均载组 / urltest 组，
 # 组名默认沿用 cf_node_prefix 并可由 cdnGroupName 自定义）：
+# 标签与模式 2/4 的 Cloudflare 池一致，只写域名语义，不再重复厂商标记
+# （节点名是 `<cf_node_prefix>-<标签>`，前缀本身常已带 🇺🇸AWS 这类标记）。
 # 全部为 AWS 自有基础设施域名；2026-12 人工核对 A 记录均落入 AWS 官方 ip-ranges.json
 # （service=CLOUDFRONT）前缀内且 6 域间不共享 /16（GeoDNS 解析结果会随调度变化，非长期不变量）。
 CLOUDFRONT_FIXED_EDGE_ENDPOINTS: tuple[tuple[str, str], ...] = (
-    ("AWS-Static", "d1.awsstatic.com"),
-    ("AWS-Assets", "d0.awsstatic.com"),
-    ("AWS-Edge", "l0.awsstatic.com"),
-    ("AWS-Docs", "docs.aws.amazon.com"),
-    ("AWS-CLI", "awscli.amazonaws.com"),
-    ("AWS-CF-IPs", "d7uri8nf7uskq.cloudfront.net"),
+    ("Static", "d1.awsstatic.com"),
+    ("Assets", "d0.awsstatic.com"),
+    ("Edge", "l0.awsstatic.com"),
+    ("Docs", "docs.aws.amazon.com"),
+    ("CLI", "awscli.amazonaws.com"),
+    ("IP-Ranges", "d7uri8nf7uskq.cloudfront.net"),
 )
 
 SKYLINE_REPO_URL = "https://github.com/CYBERVERSE-Research/skyline-speeder"

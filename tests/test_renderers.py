@@ -465,14 +465,14 @@ def test_subscription_bundle_has_six_products(protocol: str) -> None:
         urltest = next(o for o in default_sb["outbounds"] if o["tag"] == "edge")
         assert urltest["type"] == "urltest"
         assert urltest["outbounds"] == [
-            "edge-AWS-Static",
-            "edge-AWS-Assets",
-            "edge-AWS-Edge",
-            "edge-AWS-Docs",
-            "edge-AWS-CLI",
-            "edge-AWS-CF-IPs",
+            "edge-Static",
+            "edge-Assets",
+            "edge-Edge",
+            "edge-Docs",
+            "edge-CLI",
+            "edge-IP-Ranges",
         ]
-        cdn_out = next(o for o in default_sb["outbounds"] if o["tag"] == "edge-AWS-Static")
+        cdn_out = next(o for o in default_sb["outbounds"] if o["tag"] == "edge-Static")
         assert cdn_out["server"] == "d1.awsstatic.com"
         assert cdn_out["transport"] == {
             "type": "ws",
@@ -494,12 +494,12 @@ def test_subscription_base64_order_and_external_contract() -> None:
     assert "#edge" in uris[1]
     assert "@edge.example.com:443?" in uris[1]
     assert [uri.split("#", 1)[1] for uri in uris[2:8]] == [
-        "edge-AWS-Static",
-        "edge-AWS-Assets",
-        "edge-AWS-Edge",
-        "edge-AWS-Docs",
-        "edge-AWS-CLI",
-        "edge-AWS-CF-IPs",
+        "edge-Static",
+        "edge-Assets",
+        "edge-Edge",
+        "edge-Docs",
+        "edge-CLI",
+        "edge-IP-Ranges",
     ]
     assert "@d1.awsstatic.com:443?" in uris[2]
     assert "#reality-ext" in uris[8]
@@ -514,6 +514,32 @@ def test_subscription_base64_order_and_external_contract() -> None:
     all_uris = base64.b64decode(bundle.files["base64-all.txt"]).decode("utf-8").splitlines()
     assert len(all_uris) == 12
     assert "#opt-reality-ext" in all_uris[11]
+
+
+def test_fixed_edge_node_names_do_not_repeat_a_provider_token() -> None:
+    # 前缀常被写成「🇺🇸AWS」这类带厂商标记的名字：标签不应再叠一次 AWS/CF。
+    state = replace(_state("reality-cloudfront"), cf_node_prefix="🇺🇸AWS")
+    bundle = render_subscription_bundle(
+        state,
+        mihomo_template=_template("mihomo.yaml"),
+        singbox_template=_template("singbox.json"),
+    )
+    mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
+    groups = mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
+    lb_group = groups.split('- name: "🇺🇸AWS"', 1)[1]
+    members = [
+        line.strip()[2:].strip('"')
+        for line in lb_group.splitlines()
+        if line.strip().startswith("- ")
+    ]
+    assert members == [
+        "🇺🇸AWS-Static",
+        "🇺🇸AWS-Assets",
+        "🇺🇸AWS-Edge",
+        "🇺🇸AWS-Docs",
+        "🇺🇸AWS-CLI",
+        "🇺🇸AWS-IP-Ranges",
+    ]
 
 
 def test_subscription_mihomo_external_nodes() -> None:
