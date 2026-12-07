@@ -45,7 +45,7 @@ Host *
 
 - **<span style="color:red">线路好 + 不需要备用链路，选模式 1</span>**
 - **<span style="color:red">线路一般 / 仅需 CDN 隐藏源站 IP，选模式 2</span>**
-- **<span style="color:red">线路好 + 有可用信用卡，选模式 3</span>**
+- **<span style="color:red">线路好 + 有可用信用卡并希望CDN链路的效果也很好，选模式 3</span>**
 - **<span style="color:red">线路好 + 无可用信用卡，选模式 4</span>**
 
 ## 一键安装
