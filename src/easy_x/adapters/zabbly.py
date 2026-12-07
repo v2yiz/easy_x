@@ -17,6 +17,17 @@ _SUBKEY_RECORD_TYPES = frozenset({"sub", "ssb", "uid", "uat"})
 _SOURCES_PATH = Path("etc") / "apt" / "sources.list.d" / "zabbly-kernel.sources"
 _KEYRING_PATH = Path("etc") / "apt" / "keyrings" / "zabbly.asc"
 _BOOT_DEPENDENCIES = ("usr/sbin/update-grub",)
+# 与 host_init / aws_cli 保持同一套非交互 apt 参数：新机刚启动时后台 unattended-upgrades
+# 会持有 dpkg 锁，conffile 问答和 needrestart 在非交互会话里也会把 apt 卡成失败。
+_APT_OPTIONS = (
+    "-o",
+    "DPkg::Lock::Timeout=300",
+    "-o",
+    "Dpkg::Options::=--force-confdef",
+    "-o",
+    "Dpkg::Options::=--force-confold",
+)
+_APT_ENV = {"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_SUSPEND": "1"}
 
 
 def parse_version(text: str) -> tuple[int, int] | None:
@@ -51,7 +62,6 @@ def install_zabbly_kernel(
     key_file = var_lib_dir / "zabbly-key.asc"
     keyring_file = host_root / _KEYRING_PATH
     sources_file = host_root / _SOURCES_PATH
-    env = {"DEBIAN_FRONTEND": "noninteractive"}
     fs.write_atomic(key_file, key, mode=0o644)
     kernel_installed = False
     try:
@@ -86,11 +96,20 @@ def install_zabbly_kernel(
             "Signed-By: /etc/apt/keyrings/zabbly.asc\n"
         )
         fs.write_atomic(sources_file, sources.encode("utf-8"), mode=0o644)
-        run_checked(runner, ["apt-get", "update"], env=env, timeout=120.0)
+        run_checked(
+            runner, ["apt-get", *_APT_OPTIONS, "update"], env=_APT_ENV, timeout=120.0
+        )
         run_checked(
             runner,
-            ["apt-get", "install", "-y", "--no-install-recommends", "linux-zabbly"],
-            env=env,
+            [
+                "apt-get",
+                *_APT_OPTIONS,
+                "install",
+                "-y",
+                "--no-install-recommends",
+                "linux-zabbly",
+            ],
+            env=_APT_ENV,
             timeout=1800.0,
         )
         kernel_installed = True
@@ -112,8 +131,10 @@ def install_zabbly_kernel(
         fs.remove(keyring_file)
         if kernel_installed:
             # 验收失败时取回本次装上的内核包，不留下无法解释的半升级状态。
-            runner.run(["apt-get", "remove", "-y", "linux-zabbly"], env=env)
-        runner.run(["apt-get", "update"], env=env, timeout=120.0)
+            runner.run(
+                ["apt-get", *_APT_OPTIONS, "remove", "-y", "linux-zabbly"], env=_APT_ENV
+            )
+        runner.run(["apt-get", *_APT_OPTIONS, "update"], env=_APT_ENV, timeout=120.0)
         raise
     finally:
         fs.remove(key_file)

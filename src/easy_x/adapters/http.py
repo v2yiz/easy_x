@@ -15,7 +15,6 @@ from easy_x.domain.errors import ExternalCommandError, ValidationError
 from easy_x.domain.validators import validate_ipv4
 from easy_x.ports.system import HttpResponse
 
-_DEFAULT_CONTEXT: ssl.SSLContext | None = None
 _MAX_BODY_BYTES = 64 * 1024 * 1024
 _CHUNK_BYTES = 64 * 1024
 
@@ -134,12 +133,8 @@ class UrllibHttpClient:
             raise ValidationError("only https urls are allowed")
         if not parsed.hostname:
             raise ValidationError("https url must include a host name")
-        context = _DEFAULT_CONTEXT
-        if ca_file is not None:
-            context = ssl.create_default_context(cafile=str(ca_file))
-        elif context is None:
-            context = ssl.create_default_context()
-            globals()["_DEFAULT_CONTEXT"] = context
+        # 每次按需新建：系统包升级（ca-certificates）后不必担心进程内残留旧上下文。
+        context = ssl.create_default_context(cafile=None if ca_file is None else str(ca_file))
         if resolve_ip is None:
             opener = urllib.request.build_opener(
                 _HttpsOnlyRedirectHandler(None), urllib.request.HTTPSHandler(context=context)

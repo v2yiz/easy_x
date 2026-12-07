@@ -88,6 +88,31 @@ def test_traffic_guard_state_machine(tmp_path: Path) -> None:
     assert restored["inbounds"]
 
 
+def test_traffic_guard_retries_a_transient_mangle_failure(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    state = host.state_store.load_state()
+    reloads_before = host.runner.count(
+        "systemctl", "reload-or-restart", "easy_x-singbox.service"
+    )
+    host.runner.downlink_bytes = 2000
+    host.runner.fail_once_matches.append("iptables -t mangle -w 5 -L easy_x-cdn")
+
+    outcome = traffic_guard.sync_cdn_traffic(host.container, state)
+
+    usage = traffic_guard.read_traffic_usage(host.container)
+    assert usage is not None
+    assert (usage.blocked, usage.enforced) == (False, True)
+    assert (usage.used_bytes, usage.last_downlink) == (0, 2000)
+    assert outcome.transition == "none"
+    # 就地重试一次就够：不写阻断态、不重载代理、不动订阅。
+    assert host.clock.sleeps == [2.0]
+    assert (
+        host.runner.count("systemctl", "reload-or-restart", "easy_x-singbox.service")
+        == reloads_before
+    )
+
+
 def test_traffic_guard_fails_closed_and_keeps_the_checkpoint(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFRONT)
@@ -97,6 +122,8 @@ def test_traffic_guard_fails_closed_and_keeps_the_checkpoint(tmp_path: Path) -> 
     host.runner.fail_matches.append("iptables -t mangle -w 5 -L easy_x-cdn")
     with pytest.raises(ExternalCommandError):
         traffic_guard.sync_cdn_traffic(host.container, state)
+    # 重试全部用尽才落阻断态。
+    assert host.clock.sleeps == [2.0, 2.0]
     usage = traffic_guard.read_traffic_usage(host.container)
     assert usage is not None
     assert usage.blocked is True

@@ -46,6 +46,7 @@ from easy_x.domain.errors import (
     ExternalCommandError,
     StateError,
     UserInputError,
+    ValidationError,
     VerificationError,
 )
 from easy_x.domain.models import SecretStr
@@ -67,7 +68,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.31.0"
+DEFAULT_VERSION = "0.31.1"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -674,15 +675,13 @@ def _cmd_apply_cloud(
     aws_key_id: str | None = None
     aws_secret: SecretStr | None = None
     if spec.cdn_provider == "cloudfront":
+        # 与 install / uninstall 一致：先提示 Access Key ID，再提示 Secret。
         aws_key_id = env_credential(io, AWS_KEY_ID_ENV)
-        aws_secret = prompt_secret(
-            io,
-            "AWS Secret Access Key",
-            env_var=AWS_SECRET_ENV,
-            required=False,
-        )
-        if aws_key_id is None and aws_secret is not None:
+        aws_secret = _env_secret(io, AWS_SECRET_ENV)
+        if aws_key_id is None:
             aws_key_id = prompt_text(io, "AWS Access Key ID")
+        if aws_secret is None:
+            aws_secret = prompt_secret(io, "AWS Secret Access Key（输入不回显）")
     state = lifecycle.apply_cloud(
         container,
         cf_token=_env_secret(io, CF_TOKEN_ENV),
@@ -726,6 +725,9 @@ def _cmd_edit_sub(
 ) -> int:
     direct_node_name: str | None = None
     cf_node_prefix: str | None = None
+    name: str | None = None
+    # 交互模式下可以反复重贴的默认值；文件模式保持 None（只读一次，校验失败直接抛出）。
+    prompt_defaults: tuple[Mapping[str, object], Mapping[str, object]] | None = None
     if args.config_file is None:
         if not io.is_tty():
             raise UserInputError("edit-sub 需要 --config-file，或在交互终端中直接运行")
@@ -734,7 +736,7 @@ def _cmd_edit_sub(
             # 未部署订阅时没有可编辑的订阅面：先拒绝，不要先问一遍再报错。
             raise ConfigError("本机未部署订阅：需重新安装并选择部署订阅后才能编辑订阅")
         spec = get_topology(state.protocol)
-        name: str | None = prompt_sub_download_name(io, state.sub_download_name)
+        name = prompt_sub_download_name(io, state.sub_download_name)
         if spec.direct_reality and state.direct_node_name is not None:
             direct_node_name = prompt_direct_node_name(io, state.direct_node_name)
         if spec.cdn_provider != "none" and state.cf_node_prefix is not None:
@@ -774,31 +776,42 @@ def _cmd_edit_sub(
                 f"提示：当前 cdnGroupName（{group_name}）与本机节点重名（代理组与节点同名会被 "
                 "Mihomo 拒绝），请在下方订阅配置 JSON 中改用其他组名\n"
             )
-        document = prompt_subscription_document(
-            io,
+        prompt_defaults = (
             state.subscription_config.to_json_dict(include_secrets=True),
-            shown=state.subscription_config.to_json_dict(include_secrets=False),
+            state.subscription_config.to_json_dict(include_secrets=False),
         )
-    else:
-        path = Path(args.config_file)
+    while True:
+        if prompt_defaults is None:
+            path = Path(args.config_file)
+            try:
+                loaded: object = json.loads(_read_bytes(container, path).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise UserInputError(f"{path} 不是合法 JSON") from exc
+            if not isinstance(loaded, Mapping):
+                raise UserInputError(f"{path} 必须是 JSON 对象")
+            document: Mapping[str, object] = loaded
+        else:
+            current, shown = prompt_defaults
+            document = prompt_subscription_document(io, current, shown=shown)
+        tokens = document.get("allowedTokens")
+        if not isinstance(tokens, Mapping):
+            raise UserInputError("订阅配置必须包含 allowedTokens 对象")
         try:
-            loaded: object = json.loads(_read_bytes(container, path).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise UserInputError(f"{path} 不是合法 JSON") from exc
-        if not isinstance(loaded, Mapping):
-            raise UserInputError(f"{path} 必须是 JSON 对象")
-        document, name = loaded, None
-    tokens = document.get("allowedTokens")
-    if not isinstance(tokens, Mapping):
-        raise UserInputError("订阅配置必须包含 allowedTokens 对象")
+            result = lifecycle.edit_subscription(
+                container,
+                document,
+                sub_download_name=name,
+                direct_node_name=direct_node_name,
+                cf_node_prefix=cf_node_prefix,
+            )
+        except ValidationError as exc:
+            if prompt_defaults is None:
+                raise
+            # 粘错的 JSON 不让人重跑整轮问答：当场说明原因并重新粘贴。
+            io.write(f"订阅配置未通过校验：{exc}\n请重新粘贴订阅配置 JSON\n")
+            continue
+        break
     nodes = document.get("nodes")
-    result = lifecycle.edit_subscription(
-        container,
-        document,
-        sub_download_name=name,
-        direct_node_name=direct_node_name,
-        cf_node_prefix=cf_node_prefix,
-    )
     if args.json:
         _write_json(
             out,

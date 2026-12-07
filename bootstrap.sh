@@ -60,11 +60,17 @@ while [ "$#" -gt 0 ]; do
       ;;
     --install-dir)
       [ "$#" -ge 2 ] || die "--install-dir 需要一个参数" 2
+      case "$2" in
+        -*) die "--install-dir 不能以 - 开头" 2 ;;
+      esac
       install_dir="$2"
       shift 2
       ;;
     --bin-path)
       [ "$#" -ge 2 ] || die "--bin-path 需要一个参数" 2
+      case "$2" in
+        -*) die "--bin-path 不能以 - 开头" 2 ;;
+      esac
       bin_path="$2"
       shift 2
       ;;
@@ -126,9 +132,9 @@ case "$install_dir" in
   /) die "--install-dir 不能是 /" 2 ;;
 esac
 [[ "$install_dir" =~ ^/[A-Za-z0-9._/-]+$ ]] \
-  || die "--install-dir 只能包含字母、数字、点、下划线、斜线与连字符" 2
+  || die "--install-dir 必须是绝对路径，且只能包含字母、数字、点、下划线、斜线与连字符" 2
 [[ "$bin_path" =~ ^/[A-Za-z0-9._/-]+$ ]] \
-  || die "--bin-path 只能包含字母、数字、点、下划线、斜线与连字符" 2
+  || die "--bin-path 必须是绝对路径，且只能包含字母、数字、点、下划线、斜线与连字符" 2
 case "$install_dir" in
   *..*) die "--install-dir 不能包含 .." 2 ;;
 esac

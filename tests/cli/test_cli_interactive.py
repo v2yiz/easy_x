@@ -1437,6 +1437,39 @@ def test_edit_sub_prompts_for_the_name_and_a_pasted_document(tmp_path: Path) -> 
     io.assert_all_lines_consumed()
 
 
+def test_edit_sub_re_pastes_the_document_after_a_rejected_config(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_reality_cloudflare_state())
+    _seed_camouflage(host)
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "",  # 订阅名称：保留
+            "",  # 直连节点名称：保留
+            "",  # CDN 节点名称：保留
+            _subscription_document("direct-edge"),  # 与本机直连节点重名 -> 校验失败
+            _subscription_document("extra"),  # 重新粘贴
+        ],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["edit-sub", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert "订阅配置未通过校验" in "".join(io.written)
+    state = host.state_store.load_state()
+    assert [node.name for node in state.subscription_config.nodes] == ["extra"]
+    io.assert_all_lines_consumed()
+
+
 def test_edit_sub_pure_reality_skips_cdn_node_name_prompt(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)

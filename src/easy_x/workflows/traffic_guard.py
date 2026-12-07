@@ -27,6 +27,10 @@ _GIB = 1024**3
 _LABEL = "cdn-traffic.json"
 # 采样频率：开机 15 秒后首次、此后每 15 秒一次。
 _TRAFFIC_POLL_SECONDS = "15s"
+# iptables 自带 -w 5；这里再就地图一次短退避重试，覆盖与 apply / ufw 并发撞表的瞬时窗口。
+# 持续失败才落阻断态：单次瞬时失败不该把整个计费周期锁在熔断态。
+_SAMPLE_ATTEMPTS = 3
+_SAMPLE_RETRY_SECONDS = 2.0
 
 Transition = Literal["none", "blocked", "unblocked_new_period"]
 
@@ -240,11 +244,20 @@ def sync_cdn_traffic(container: ServiceContainer, state: State) -> TrafficGuardO
             raise StateError(
                 "cdn-traffic.json 已损坏并备份为 cdn-traffic.json.invalid，已按阻断处理"
             )
-        try:
-            container.mangle.ensure_rules()
-            counters = container.mangle.read_counters()
-        except ExternalCommandError:
-            # Without counters the guard cannot prove usage is safe: fail closed once.
+        failure: ExternalCommandError | None = None
+        for attempt in range(_SAMPLE_ATTEMPTS):
+            try:
+                container.mangle.ensure_rules()
+                counters = container.mangle.read_counters()
+                failure = None
+                break
+            except ExternalCommandError as exc:
+                failure = exc
+                if attempt == _SAMPLE_ATTEMPTS - 1:
+                    break
+                container.clock.sleep(_SAMPLE_RETRY_SECONDS)
+        if failure is not None:
+            # 重试后仍读不到计数器：无法证明用量安全，落一次阻断态并等人工确认。
             baseline = previous if previous is not None else _period_usage(
                 period, TrafficCounters(uplink_bytes=0, downlink_bytes=0)
             )
@@ -252,7 +265,7 @@ def sync_cdn_traffic(container: ServiceContainer, state: State) -> TrafficGuardO
                 apply_cdn_traffic_state(
                     container, locked_state, replace(baseline, blocked=True), blocked=True
                 )[0]
-            raise
+            raise failure
         transition: Transition = "none"
         if previous is None:
             usage = _period_usage(period, counters)

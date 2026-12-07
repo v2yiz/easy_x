@@ -963,6 +963,32 @@ def test_apply_cloud_cloudfront_prompts_for_aws_and_converges(tmp_path: Path) ->
     assert any("AWS Secret Access Key" in label for label in io.written)
 
 
+def test_apply_cloud_cloudfront_prompts_for_the_key_id_before_the_secret(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_cloudfront_state())
+    io = _FakeIO(
+        tty=True,
+        env={"EASY_X_CF_TOKEN": _CF_TOKEN},
+        lines=["prompted-access-key-id"],
+        secrets=["aws-secret-value"],
+    )
+    out = StringIO()
+    err = StringIO()
+    code = main(
+        ["apply-cloud", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+    assert code == 0, err.getvalue()
+    aws_prompts = [entry for entry in io.written if entry.startswith("AWS ")]
+    assert aws_prompts[0].startswith("AWS Access Key ID")
+    assert aws_prompts[1].startswith("AWS Secret Access Key")
+    io.assert_all_lines_consumed()
+
+
 def test_cleanup_partial_reports_failed_steps_and_keeps_the_cloud_inventory(
     tmp_path: Path,
 ) -> None:

@@ -133,6 +133,8 @@ class _Runner:
         self.active: set[str] = set()
         self.enabled: set[str] = set()
         self.fail_matches: list[str] = []
+        # 只让命中的下一次调用失败，用来注入瞬时故障（重试后自愈）。
+        self.fail_once_matches: list[str] = []
         self.listen_ports: set[int] = set()
         # 服务重启后监听是异步的：模拟 Caddy 还要被抽样 N 次才真正监听它的端口。
         self.caddy_bind_lag_samples = 0
@@ -188,6 +190,10 @@ class _Runner:
         self.calls.append(args)
         self.timeouts.append(timeout)
         key = " ".join(args)
+        for match in list(self.fail_once_matches):
+            if match in key:
+                self.fail_once_matches.remove(match)
+                return CommandResult(1, "", "injected transient failure")
         if any(match in key for match in self.fail_matches):
             return CommandResult(1, "", "injected failure")
         if args[:3] == ("systemctl", "is-active", "--quiet"):

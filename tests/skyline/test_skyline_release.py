@@ -23,6 +23,26 @@ from tests.skyline.support import (
     _zabbly_key_responder,
 )
 
+# Zabbly 内核的 apt 调用带一整套非交互选项：断言必须按完整 argv 写。
+_APT_OPTIONS = (
+    "-o",
+    "DPkg::Lock::Timeout=300",
+    "-o",
+    "Dpkg::Options::=--force-confdef",
+    "-o",
+    "Dpkg::Options::=--force-confold",
+)
+_APT_INSTALL = (
+    "apt-get",
+    *_APT_OPTIONS,
+    "install",
+    "-y",
+    "--no-install-recommends",
+    "linux-zabbly",
+)
+_APT_UPDATE = ("apt-get", *_APT_OPTIONS, "update")
+_APT_REMOVE = ("apt-get", *_APT_OPTIONS, "remove", "-y", "linux-zabbly")
+
 
 def test_amd64_with_new_glibc_installs_the_prebuilt_package(tmp_path: Path) -> None:
     skyline, runner = _skyline(tmp_path, _healthy_host())
@@ -109,7 +129,7 @@ def test_old_kernel_installs_zabbly_and_defers_to_a_reboot(tmp_path: Path) -> No
     )
 
     assert skyline.install_and_enable("amd64") == "pending_reboot"
-    assert runner.issued("apt-get", "install", "-y", "--no-install-recommends", "linux-zabbly")
+    assert _APT_INSTALL in runner.calls
     assert runner.issued("update-grub")
     sources = (tmp_path / "etc" / "apt" / "sources.list.d" / "zabbly-kernel.sources").read_text(
         encoding="utf-8"
@@ -154,7 +174,7 @@ def test_zabbly_kernel_accepts_a_public_key_with_subkeys(tmp_path: Path) -> None
 
     skyline.ensure_zabbly_kernel()
 
-    assert runner.issued("apt-get", "install", "-y", "--no-install-recommends", "linux-zabbly")
+    assert _APT_INSTALL in runner.calls
 
 
 @pytest.mark.parametrize(
@@ -194,7 +214,7 @@ def test_zabbly_kernel_refuses_a_key_it_did_not_pin(tmp_path: Path, colon_output
 
     with pytest.raises(ExternalCommandError):
         skyline.ensure_zabbly_kernel()
-    assert not runner.issued("apt-get", "install", "-y", "--no-install-recommends", "linux-zabbly")
+    assert _APT_INSTALL not in runner.calls
     assert not (tmp_path / "etc" / "apt" / "keyrings" / "zabbly.asc").exists()
 
 
@@ -211,13 +231,13 @@ def test_zabbly_apt_failure_cleans_up_sources_and_uses_timeout(tmp_path: Path) -
                 f"pub:-:4096:1:82CC8797C838DCFD:1:::\nfpr:::::::::{ZABBLY_KEY_FINGERPRINT}:\n",
                 "",
             ),
-            ("apt-get", "update"): CommandResult(1, "", "timeout"),
+            _APT_UPDATE: CommandResult(1, "", "timeout"),
         }
     )
     skyline, runner = _skyline(tmp_path, responder, archives={ZABBLY_KEY_URL: b"key-material"})
     with pytest.raises(ExternalCommandError):
         skyline.install_and_enable("amd64")
-    update_index = runner.calls.index(("apt-get", "update"))
+    update_index = runner.calls.index(_APT_UPDATE)
     assert runner.timeouts[update_index] == 120.0
     assert not (tmp_path / "etc" / "apt" / "sources.list.d" / "zabbly-kernel.sources").exists()
     assert not (tmp_path / "etc" / "apt" / "keyrings" / "zabbly.asc").exists()
@@ -248,7 +268,7 @@ def test_zabbly_kernel_failure_after_install_rolls_the_package_back(
     with pytest.raises(ExternalCommandError, match="Zabbly 内核镜像"):
         skyline.install_and_enable("amd64")
 
-    assert runner.issued("apt-get", "remove", "-y", "linux-zabbly")
+    assert _APT_REMOVE in runner.calls
     assert not (tmp_path / "etc" / "apt" / "keyrings" / "zabbly.asc").exists()
 
 

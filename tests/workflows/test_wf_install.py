@@ -550,7 +550,7 @@ def test_install_rejects_invalid_static_arguments_before_touching_apt(
             host.container, _request(ProtocolId.REALITY_CLOUDFRONT, **kwargs)
         )
 
-    assert not any(call[:2] == ("apt-get", "update") for call in host.runner.calls)
+    assert not any(call[:1] == ("apt-get",) for call in host.runner.calls)
 
 
 def test_install_rejects_an_undecodable_marker_and_force_can_rebuild_it(tmp_path: Path) -> None:

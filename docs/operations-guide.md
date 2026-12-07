@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.31.0 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.31.1 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐时，执行 `sudo easy_x apply-cloud` 会自动安装或跟随最新官方 AWS CLI v2 并校验版本，补齐 IAM 权限后即可收敛）。
@@ -149,7 +149,7 @@ sudo easy_x edit-sub --config-file sub.json     # 仅从 JSON 文件更新订阅
 
 - **计量口径**：通过 iptables `mangle` 统计回环 `127.0.0.1:10086` 下行字节。为与客户端 `subscription-userinfo` 的二进制显示口径一致，默认阈值设为 `100 GiB`（约 `107.4 GB`，略高于套餐十进制 `100 GB` 基准）；由于 Flat-Rate Free 套餐无超额计费，略微超过 `100 GB` 不会产生额外费用（按 UTC 自然月累计至 `/var/lib/easy_x/cdn-traffic.json`，请求次数由套餐 100 万次月度配额覆盖）。
 - **订阅流量头**：定时同步 `/etc/easy_x/caddy/subscription-userinfo`，客户端自动展示当月已用流量与下月 1 日重置时间。
-- **熔断与恢复**：达阈值后自动移除 sing-box CDN 入站并将 CDN 路径设为 `503`（直连与伪装站保持正常）；次月 UTC 零点自动清零恢复。存量节点升级后执行 `sudo easy_x apply-cloud`（自动安装或跟随最新官方 AWS CLI v2）并补齐 IAM 权限，即可将高于 `100 GiB` 的旧上限收敛至 `100 GiB` 并绑定 Flat-Rate Free 套餐（若当月已用超 `100 GiB` 会随即触发熔断，次月 UTC 零点自动恢复）。因瞬时计数异常触发熔断时，确认配额未满后执行 `sudo easy_x apply --unblock` 恢复。
+- **熔断与恢复**：达阈值后自动移除 sing-box CDN 入站并将 CDN 路径设为 `503`（直连与伪装站保持正常）；次月 UTC 零点自动清零恢复。存量节点升级后执行 `sudo easy_x apply-cloud`（自动安装或跟随最新官方 AWS CLI v2）并补齐 IAM 权限，即可将高于 `100 GiB` 的旧上限收敛至 `100 GiB` 并绑定 Flat-Rate Free 套餐（若当月已用超 `100 GiB` 会随即触发熔断，次月 UTC 零点自动恢复）。读不到计数器时会先就地重试（共 3 次、间隔 2 秒），持续失败才熔断；确认配额未满后执行 `sudo easy_x apply --unblock` 恢复。
 - **卸载与重装**：`uninstall` 保留 `/var/lib/easy_x/cdn-traffic.json` 以延续同月账本，同月重装若已达上限会直接按熔断态发布，跨月自动归零；确认配额未满却被旧账本拦住时，删除该文件后执行 `sudo easy_x apply`。
 - **状态查看**：执行 `sudo easy_x status` 查看 `traffic_usage`（`enforced: false` 时执行 `sudo easy_x cdn-traffic-sync` 或 `sudo easy_x apply` 收敛）。
 
