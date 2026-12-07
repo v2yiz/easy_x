@@ -1,6 +1,8 @@
 """Tests split from orig_adapters.py."""
 
 import hashlib
+import io
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -9,18 +11,13 @@ from easy_x.adapters.core_installer import normalize_arch, resolve_local_arch
 from easy_x.domain.constants import (
     CADDY_VERSION,
     SINGBOX_LATEST_RELEASE_API_URL,
-    XRAY_LATEST_RELEASE_URL,
 )
 from easy_x.domain.errors import (
     ConfigError,
     ValidationError,
 )
-from easy_x.ports.system import HttpResponse
 from tests.adapters.support import (
     _SINGBOX_VERSION,
-    _XRAY_ASSET,
-    _XRAY_BASE,
-    _XRAY_VERSION,
     _caddy_responses,
     _caddy_urls,
     _installer,
@@ -31,9 +28,6 @@ from tests.adapters.support import (
     _singbox_tag_api_url,
     _tar_gz,
     _version_runner,
-    _xray_responses,
-    _zip_bytes,
-    _zip_with_symlink,
 )
 
 
@@ -46,131 +40,6 @@ def test_normalize_arch_maps_release_names() -> None:
         normalize_arch("mips")
 
 
-def test_install_xray_verifies_and_replaces_binary(tmp_path: Path) -> None:
-    binary = b"#!/bin/sh\necho 'Xray 25.9.11 (Xray, Penetrates Everything.)'\n"
-    archive = _zip_bytes({"xray": binary, "LICENSE": b"license"})
-    installer, layout, http = _installer(
-        tmp_path,
-        _version_runner(f"Xray {_XRAY_VERSION} (Xray, Penetrates Everything.)\n"),
-        _xray_responses(archive),
-    )
-    result = installer.install_xray(arch="x86_64")
-    assert result.core == "xray"
-    assert result.version == _XRAY_VERSION
-    assert result.arch == "amd64"
-    assert result.binary_path == layout.xray_bin
-    assert layout.xray_bin.read_bytes() == binary
-    assert _mode(layout.xray_bin) == 0o755
-    assert http.calls == [
-        f"GET {XRAY_LATEST_RELEASE_URL}",
-        f"GET {_XRAY_BASE}/{_XRAY_ASSET}.dgst",
-        f"GET {_XRAY_BASE}/{_XRAY_ASSET}",
-    ]
-
-
-def test_install_xray_accepts_colon_digest_format(tmp_path: Path) -> None:
-    archive = _zip_bytes({"xray": b"#!/bin/sh\necho 'Xray 25.9.11'\n"})
-    digest = hashlib.sha256(archive).hexdigest()
-    installer, layout, _ = _installer(
-        tmp_path,
-        _version_runner(f"Xray {_XRAY_VERSION} (Xray, Penetrates Everything.)\n"),
-        _xray_responses(archive, dgst=f"SHA2-256: {digest}\n".encode()),
-    )
-    assert installer.install_xray(arch="amd64").version == _XRAY_VERSION
-    assert layout.xray_bin.exists()
-
-
-def test_install_xray_rejects_digest_mismatch(tmp_path: Path) -> None:
-    archive = _zip_bytes({"xray": b"payload"})
-    installer, layout, _ = _installer(
-        tmp_path,
-        _version_runner(f"Xray {_XRAY_VERSION}\n"),
-        _xray_responses(archive, dgst=f"SHA2-256= {'a' * 64}\n".encode()),
-    )
-    layout.xray_bin.parent.mkdir(parents=True)
-    layout.xray_bin.write_bytes(b"old-binary")
-    with pytest.raises(ConfigError):
-        installer.install_xray(arch="amd64")
-    assert layout.xray_bin.read_bytes() == b"old-binary"
-
-
-@pytest.mark.parametrize(
-    "dgst",
-    [
-        b"",
-        b"MD5= d41d8cd98f00b204e9800998ecf8427e\n",
-        b"SHA2-256= aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
-        b"SHA2-256= bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
-    ],
-    ids=["empty", "no-sha256", "ambiguous"],
-)
-def test_install_xray_rejects_unusable_digest_files(tmp_path: Path, dgst: bytes) -> None:
-    archive = _zip_bytes({"xray": b"payload"})
-    installer, layout, _ = _installer(
-        tmp_path, _version_runner(f"Xray {_XRAY_VERSION}\n"), _xray_responses(archive, dgst=dgst)
-    )
-    with pytest.raises(ConfigError):
-        installer.install_xray(arch="amd64")
-
-
-def test_install_xray_rejects_unresolved_latest_tag(tmp_path: Path) -> None:
-    installer, _, _ = _installer(
-        tmp_path,
-        _version_runner(""),
-        {
-            XRAY_LATEST_RELEASE_URL: HttpResponse(
-                200, {}, b"", "https://github.com/XTLS/Xray-core/releases"
-            )
-        },
-    )
-    with pytest.raises(ConfigError):
-        installer.install_xray(arch="amd64")
-
-
-def test_install_xray_rejects_failed_version_self_check(tmp_path: Path) -> None:
-    archive = _zip_bytes({"xray": b"#!/bin/sh\necho 'Xray 0.0.0'\n"})
-    installer, layout, _ = _installer(
-        tmp_path, _version_runner("Xray 0.0.0\n"), _xray_responses(archive)
-    )
-    layout.xray_bin.parent.mkdir(parents=True)
-    layout.xray_bin.write_bytes(b"old-binary")
-    with pytest.raises(ConfigError):
-        installer.install_xray(arch="amd64")
-    assert layout.xray_bin.read_bytes() == b"old-binary"
-
-
-@pytest.mark.parametrize(
-    "archive",
-    [
-        _zip_bytes({"../../etc/easy_x/xray": b"payload"}),
-        _zip_with_symlink("xray"),
-        _zip_bytes({"xray": b"first", "nested/xray": b"second"}),
-        _zip_bytes({"other-binary": b"payload"}),
-    ],
-    ids=["path-traversal", "symlink", "duplicate", "missing"],
-)
-def test_install_xray_rejects_unsafe_archives(tmp_path: Path, archive: bytes) -> None:
-    installer, layout, _ = _installer(
-        tmp_path, _version_runner(f"Xray {_XRAY_VERSION}\n"), _xray_responses(archive)
-    )
-    layout.xray_bin.parent.mkdir(parents=True)
-    layout.xray_bin.write_bytes(b"old-binary")
-    with pytest.raises(ConfigError):
-        installer.install_xray(arch="amd64")
-    assert layout.xray_bin.read_bytes() == b"old-binary"
-    assert [path.name for path in layout.xray_bin.parent.iterdir()] == ["xray"]
-
-
-def test_install_xray_rejects_corrupt_archive(tmp_path: Path) -> None:
-    archive = b"not a zip stream at all"
-    installer, layout, _ = _installer(
-        tmp_path, _version_runner(f"Xray {_XRAY_VERSION}\n"), _xray_responses(archive)
-    )
-    layout.xray_bin.parent.mkdir(parents=True)
-    layout.xray_bin.write_bytes(b"old-binary")
-    with pytest.raises(ConfigError):
-        installer.install_xray(arch="amd64")
-    assert layout.xray_bin.read_bytes() == b"old-binary"
 
 
 @pytest.mark.parametrize("arch", ["amd64", "arm64"])
@@ -311,18 +180,20 @@ def test_resolve_local_arch_refuses_unknown_machines() -> None:
 
 
 def test_core_self_check_runs_from_the_install_directory(tmp_path: Path) -> None:
-    binary = b"#!/bin/sh\necho 'Xray 25.9.11'\n"
-    archive = _zip_bytes({"xray": binary})
-    runner = _version_runner(f"Xray {_XRAY_VERSION} (Xray, Penetrates Everything.)\n")
-    installer, layout, _ = _installer(tmp_path, runner, _xray_responses(archive))
-    layout.xray_bin.parent.mkdir(parents=True)
+    binary = f"#!/bin/sh\necho 'sing-box version {_SINGBOX_VERSION}'\n".encode()
+    archive = _tar_gz({"sing-box": binary})
+    runner = _version_runner(f"sing-box version {_SINGBOX_VERSION}\n")
+    installer, layout, _ = _installer(tmp_path, runner, _singbox_responses(archive))
+    layout.singbox_bin.parent.mkdir(parents=True)
 
-    installer.install_xray(arch="amd64")
+    installer.install_singbox(arch="amd64")
 
     self_check = [call for call in runner.calls if call[0].endswith("self-check")]
     assert self_check
-    assert Path(self_check[0][0]).parent == layout.xray_bin.parent
-    assert not any(entry.name.endswith("self-check") for entry in layout.xray_bin.parent.iterdir())
+    assert Path(self_check[0][0]).parent == layout.singbox_bin.parent
+    assert not any(
+        entry.name.endswith("self-check") for entry in layout.singbox_bin.parent.iterdir()
+    )
 
 
 @pytest.mark.parametrize("arch", ["amd64", "arm64"])
@@ -500,3 +371,46 @@ def test_install_singbox_rejects_unstable_explicit_version(tmp_path: Path) -> No
     installer, _, _ = _installer(tmp_path, _version_runner(""), {})
     with pytest.raises(ValidationError):
         installer.install_singbox(arch="amd64", version="v1.15.0-alpha.17")
+
+
+def _raw_tar_gz(entries: list[tuple[str, bytes | str]]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as bundle:
+        for name, payload in entries:
+            info = tarfile.TarInfo(name)
+            if isinstance(payload, str):
+                info.type = tarfile.SYMTYPE
+                info.linkname = payload
+                bundle.addfile(info)
+            else:
+                info.size = len(payload)
+                bundle.addfile(info, io.BytesIO(payload))
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("archive", "expected_error"),
+    [
+        (_raw_tar_gz([("sing-box", "/etc/passwd")]), "archive member is a link"),
+        (
+            _raw_tar_gz([("a/sing-box", b"one"), ("b/sing-box", b"two")]),
+            "duplicate members",
+        ),
+        (_raw_tar_gz([("README.md", b"no binary")]), "does not contain"),
+        (b"not a tar.gz archive", "not a readable archive"),
+    ],
+    ids=["symlink", "duplicate-member", "missing-member", "corrupt-archive"],
+)
+def test_install_singbox_rejects_unsafe_archives(
+    tmp_path: Path, archive: bytes, expected_error: str
+) -> None:
+    installer, layout, _ = _installer(
+        tmp_path,
+        _version_runner(f"sing-box version {_SINGBOX_VERSION}\n"),
+        _singbox_responses(archive),
+    )
+    layout.singbox_bin.parent.mkdir(parents=True)
+    layout.singbox_bin.write_bytes(b"old-binary")
+    with pytest.raises(ConfigError, match=expected_error):
+        installer.install_singbox(arch="amd64")
+    assert layout.singbox_bin.read_bytes() == b"old-binary"

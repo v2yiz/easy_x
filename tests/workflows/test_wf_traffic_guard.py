@@ -26,8 +26,8 @@ from tests.workflows.support import (
     _caddy_is_blocked,
     _Host,
     _install,
+    _singbox_tags,
     _subscription_products,
-    _xray_tags,
 )
 
 
@@ -40,7 +40,7 @@ def test_traffic_guard_state_machine(tmp_path: Path) -> None:
 
     host.runner.downlink_bytes = 1000
     reloads_before_first = host.runner.count(
-        "systemctl", "reload-or-restart", "easy_x-xray.service"
+        "systemctl", "reload-or-restart", "easy_x-singbox.service"
     )
     first = traffic_guard.sync_cdn_traffic(host.container, state)
     assert (first.usage.used_bytes, first.transition) == (0, "none")
@@ -50,7 +50,7 @@ def test_traffic_guard_state_machine(tmp_path: Path) -> None:
     assert baseline is not None
     assert baseline.blocked is False and baseline.enforced is True
     assert (
-        host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service")
+        host.runner.count("systemctl", "reload-or-restart", "easy_x-singbox.service")
         == reloads_before_first
     )
 
@@ -74,7 +74,7 @@ def test_traffic_guard_state_machine(tmp_path: Path) -> None:
     assert f"download={1152924736}" in userinfo
     assert f"total={limit}" in userinfo
     assert userinfo.endswith("expire=1780272000")
-    assert len(_subscription_products(host)) == 4
+    assert len(_subscription_products(host)) == 6
     proxy_config = json.loads(host.container.proxy_config_path(state).read_text(encoding="utf-8"))
     assert [inbound["tag"] for inbound in proxy_config["inbounds"]] == ["vless-reality-in"]
 
@@ -114,8 +114,8 @@ def test_apply_local_preserves_active_traffic_block(tmp_path: Path) -> None:
 
     lifecycle.apply_local(host.container)
 
-    xray = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
-    assert [inbound["tag"] for inbound in xray["inbounds"]] == ["vless-reality-in"]
+    singbox = json.loads(host.paths.singbox_config.read_text(encoding="utf-8"))
+    assert [inbound["tag"] for inbound in singbox["inbounds"]] == ["vless-reality-in"]
 
 
 def test_apply_local_unblock_clears_traffic_block_and_rebuilds(tmp_path: Path) -> None:
@@ -133,8 +133,11 @@ def test_apply_local_unblock_clears_traffic_block_and_rebuilds(tmp_path: Path) -
     assert usage is not None
     assert not usage.blocked
     assert usage.enforced
-    xray = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
-    assert [inbound["tag"] for inbound in xray["inbounds"]] == ["vless-reality-in", "vless-cdn-in"]
+    singbox = json.loads(host.paths.singbox_config.read_text(encoding="utf-8"))
+    assert [inbound["tag"] for inbound in singbox["inbounds"]] == [
+        "vless-reality-in",
+        "vless-cdn-in",
+    ]
 
 
 def test_apply_local_unblock_checkpoint_first_and_blocks_over_quota(
@@ -147,7 +150,7 @@ def test_apply_local_unblock_checkpoint_first_and_blocks_over_quota(
         '"last_uplink":0,"last_downlink":0,"blocked":true,"enforced":true}\n',
         encoding="utf-8",
     )
-    host.runner.fail_matches.append("reload-or-restart easy_x-xray.service")
+    host.runner.fail_matches.append("reload-or-restart easy_x-singbox.service")
     with pytest.raises(ExternalCommandError):
         lifecycle.apply_local(host.container, unblock=True)
     # The checkpoint is written before the runtime changes, so a crash/failure leaves the
@@ -214,7 +217,7 @@ def test_traffic_guard_read_failure_marks_blocked_before_enforcing_and_short_cir
     state = _install(host, ProtocolId.REALITY_CLOUDFRONT).state
     traffic_guard.sync_cdn_traffic(host.container, state)
     host.runner.fail_matches.extend(
-        ["-j easy_x-cdn", "reload-or-restart easy_x-xray.service"]
+        ["-j easy_x-cdn", "reload-or-restart easy_x-singbox.service"]
     )
 
     with pytest.raises(ExternalCommandError):
@@ -224,18 +227,18 @@ def test_traffic_guard_read_failure_marks_blocked_before_enforcing_and_short_cir
     assert usage is not None
     assert usage.blocked
     assert not usage.enforced
-    xray = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
-    assert [inbound["tag"] for inbound in xray["inbounds"]] == ["vless-reality-in"]
+    singbox = json.loads(host.paths.singbox_config.read_text(encoding="utf-8"))
+    assert [inbound["tag"] for inbound in singbox["inbounds"]] == ["vless-reality-in"]
 
     host.runner.fail_matches.clear()
     outcome = traffic_guard.sync_cdn_traffic(host.container, state)
     assert outcome.usage.blocked and outcome.usage.enforced
 
-    reloads_before = host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service")
+    reloads_before = host.runner.count("systemctl", "reload-or-restart", "easy_x-singbox.service")
     host.runner.fail_matches.append("iptables -t mangle -w 5 -L easy_x-cdn")
     with pytest.raises(ExternalCommandError):
         traffic_guard.sync_cdn_traffic(host.container, state)
-    reloads_after = host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service")
+    reloads_after = host.runner.count("systemctl", "reload-or-restart", "easy_x-singbox.service")
     assert reloads_after == reloads_before
 
 
@@ -261,7 +264,7 @@ def test_apply_local_blocked_persists_the_checkpoint_before_the_runtime(
     traffic_guard.sync_cdn_traffic(host.container, state)
     before = traffic_guard.read_traffic_usage(host.container)
     assert before is not None and not before.blocked
-    host.runner.fail_matches.append("reload-or-restart easy_x-xray.service")
+    host.runner.fail_matches.append("reload-or-restart easy_x-singbox.service")
     with pytest.raises(ExternalCommandError):
         lifecycle.apply_local(host.container, blocked=True)
     partial = traffic_guard.read_traffic_usage(host.container)
@@ -273,8 +276,8 @@ def test_apply_local_blocked_persists_the_checkpoint_before_the_runtime(
     assert enforced is not None and enforced.blocked and enforced.enforced
 
     lifecycle.apply_local(host.container)
-    xray = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
-    assert [inbound["tag"] for inbound in xray["inbounds"]] == ["vless-reality-in"]
+    singbox = json.loads(host.paths.singbox_config.read_text(encoding="utf-8"))
+    assert [inbound["tag"] for inbound in singbox["inbounds"]] == ["vless-reality-in"]
 
 
 def test_apply_local_without_flags_replays_the_persisted_unblock(tmp_path: Path) -> None:
@@ -282,14 +285,14 @@ def test_apply_local_without_flags_replays_the_persisted_unblock(tmp_path: Path)
     state = _install(host, ProtocolId.REALITY_CLOUDFRONT).state
     traffic_guard.sync_cdn_traffic(host.container, state)
     lifecycle.apply_local(host.container, blocked=True)
-    host.runner.fail_matches.append("reload-or-restart easy_x-xray.service")
+    host.runner.fail_matches.append("reload-or-restart easy_x-singbox.service")
     with pytest.raises(ExternalCommandError):
         lifecycle.apply_local(host.container, unblock=True)
 
     host.runner.fail_matches.clear()
     lifecycle.apply_local(host.container)
-    xray = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
-    assert [inbound["tag"] for inbound in xray["inbounds"]] == [
+    singbox = json.loads(host.paths.singbox_config.read_text(encoding="utf-8"))
+    assert [inbound["tag"] for inbound in singbox["inbounds"]] == [
         "vless-reality-in",
         "vless-cdn-in",
     ]
@@ -309,7 +312,7 @@ def test_sync_retries_a_failed_cross_month_unblock(tmp_path: Path) -> None:
     split = traffic_guard.read_traffic_usage(host.container)
     assert split is not None and split.period == "2026-06"
     assert not split.blocked and not split.enforced
-    assert _xray_tags(host) == ["vless-reality-in", "vless-cdn-in"]
+    assert _singbox_tags(host) == ["vless-reality-in", "vless-cdn-in"]
     assert PORT_LOCAL_CDN_BACKEND in host.runner.listen_ports
     assert _caddy_is_blocked(host)
 
@@ -317,19 +320,19 @@ def test_sync_retries_a_failed_cross_month_unblock(tmp_path: Path) -> None:
     retried = traffic_guard.sync_cdn_traffic(host.container, state)
     assert retried.transition == "none"
     assert not retried.usage.blocked and retried.usage.enforced
-    assert _xray_tags(host) == ["vless-reality-in", "vless-cdn-in"]
+    assert _singbox_tags(host) == ["vless-reality-in", "vless-cdn-in"]
     assert not _caddy_is_blocked(host)
     settled = traffic_guard.read_traffic_usage(host.container)
     assert settled is not None and not settled.blocked and settled.enforced
 
     reloads = (
-        host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service"),
+        host.runner.count("systemctl", "reload-or-restart", "easy_x-singbox.service"),
         host.runner.count("systemctl", "reload-or-restart", "easy_x-caddy.service"),
     )
     steady = traffic_guard.sync_cdn_traffic(host.container, state)
     assert steady.transition == "none"
     assert reloads == (
-        host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service"),
+        host.runner.count("systemctl", "reload-or-restart", "easy_x-singbox.service"),
         host.runner.count("systemctl", "reload-or-restart", "easy_x-caddy.service"),
     )
 
@@ -351,7 +354,7 @@ def test_sync_unblocks_a_pending_block_from_the_previous_period(tmp_path: Path) 
     assert outcome.transition == "unblocked_new_period"
     assert outcome.usage.period == "2026-06"
     assert not outcome.usage.blocked and outcome.usage.enforced
-    assert _xray_tags(host) == ["vless-reality-in", "vless-cdn-in"]
+    assert _singbox_tags(host) == ["vless-reality-in", "vless-cdn-in"]
     assert not _caddy_is_blocked(host)
 
 
@@ -366,7 +369,7 @@ def test_sync_keeps_a_steady_unblock_across_the_month_boundary(tmp_path: Path) -
     host.clock.now = datetime(2026, 6, 1, 0, 30, tzinfo=timezone.utc)
     state = host.state_store.load_state()
     reloads = (
-        host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service"),
+        host.runner.count("systemctl", "reload-or-restart", "easy_x-singbox.service"),
         host.runner.count("systemctl", "reload-or-restart", "easy_x-caddy.service"),
     )
 
@@ -381,7 +384,7 @@ def test_sync_keeps_a_steady_unblock_across_the_month_boundary(tmp_path: Path) -
     assert persisted is not None
     assert persisted.blocked is False and persisted.enforced is True
     assert reloads == (
-        host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service"),
+        host.runner.count("systemctl", "reload-or-restart", "easy_x-singbox.service"),
         host.runner.count("systemctl", "reload-or-restart", "easy_x-caddy.service"),
     )
 
@@ -412,14 +415,14 @@ def test_first_counter_read_failure_blocks_without_a_previous_checkpoint(tmp_pat
     assert usage is not None
     assert usage.blocked and usage.enforced
     assert usage.used_bytes == 0
-    xray = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
-    assert [inbound["tag"] for inbound in xray["inbounds"]] == ["vless-reality-in"]
+    singbox = json.loads(host.paths.singbox_config.read_text(encoding="utf-8"))
+    assert [inbound["tag"] for inbound in singbox["inbounds"]] == ["vless-reality-in"]
 
 
 def test_apply_converges_a_blocked_but_unenforced_checkpoint(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFRONT)
-    assert _xray_tags(host) == ["vless-reality-in", "vless-cdn-in"]
+    assert _singbox_tags(host) == ["vless-reality-in", "vless-cdn-in"]
     assert PORT_LOCAL_CDN_BACKEND in host.runner.listen_ports
     host.paths.traffic_state_file.write_text(
         '{"schema_version":1,"period":"2026-05","used_bytes":4096,'
@@ -432,7 +435,7 @@ def test_apply_converges_a_blocked_but_unenforced_checkpoint(tmp_path: Path) -> 
     usage = traffic_guard.read_traffic_usage(host.container)
     assert usage is not None
     assert usage.blocked and usage.enforced
-    assert _xray_tags(host) == ["vless-reality-in"]
+    assert _singbox_tags(host) == ["vless-reality-in"]
     assert _caddy_is_blocked(host)
 
 
@@ -450,8 +453,8 @@ def test_cdn_traffic_sync_quarantines_a_corrupt_checkpoint_and_blocks(
     assert quarantined.read_text(encoding="utf-8") == "{truncated"
     usage = traffic_guard.read_traffic_usage(host.container)
     assert usage is not None and usage.blocked and usage.enforced
-    xray = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
-    assert [inbound["tag"] for inbound in xray["inbounds"]] == ["vless-reality-in"]
+    singbox = json.loads(host.paths.singbox_config.read_text(encoding="utf-8"))
+    assert [inbound["tag"] for inbound in singbox["inbounds"]] == ["vless-reality-in"]
 
 
 def test_apply_local_blocked_still_works_with_a_corrupt_checkpoint(tmp_path: Path) -> None:
@@ -477,8 +480,8 @@ def test_apply_local_without_flags_fails_closed_on_a_corrupt_checkpoint(
 
     usage = traffic_guard.read_traffic_usage(host.container)
     assert usage is not None and usage.blocked
-    xray = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
-    assert [inbound["tag"] for inbound in xray["inbounds"]] == ["vless-reality-in"]
+    singbox = json.loads(host.paths.singbox_config.read_text(encoding="utf-8"))
+    assert [inbound["tag"] for inbound in singbox["inbounds"]] == ["vless-reality-in"]
 
 
 def test_install_seeds_the_userinfo_header_with_a_month_end_expiry(tmp_path: Path) -> None:
@@ -515,7 +518,7 @@ def test_traffic_guard_on_cloudfront_blocks_the_cdn_inbound_and_rolls_over(tmp_p
     assert blocked.usage.blocked is True and blocked.usage.enforced is True
     assert blocked.limit_bytes == limit
     assert blocked.usage.used_bytes == limit
-    assert _xray_tags(host) == ["vless-reality-in"]
+    assert _singbox_tags(host) == ["vless-reality-in"]
     assert PORT_LOCAL_CDN_BACKEND not in host.runner.listen_ports
     assert _caddy_is_blocked(host)
     caddy = host.paths.caddy_config.read_text(encoding="utf-8")
@@ -532,7 +535,7 @@ def test_traffic_guard_on_cloudfront_blocks_the_cdn_inbound_and_rolls_over(tmp_p
     assert rolled.transition == "unblocked_new_period"
     assert rolled.usage.blocked is False and rolled.usage.enforced is True
     assert rolled.usage.used_bytes == 0
-    assert _xray_tags(host) == ["vless-reality-in", "vless-cdn-in"]
+    assert _singbox_tags(host) == ["vless-reality-in", "vless-cdn-in"]
     assert PORT_LOCAL_CDN_BACKEND in host.runner.listen_ports
     assert not _caddy_is_blocked(host)
     assert host.container.userinfo_file().read_text(encoding="utf-8") == (

@@ -72,14 +72,6 @@ class PathLayout:
         return self.var_lib_dir / "cdn-traffic.json"
 
     @property
-    def xray_bin(self) -> Path:
-        return self.etc_dir / "xray" / "xray"
-
-    @property
-    def xray_config(self) -> Path:
-        return self.etc_dir / "xray" / "config.json"
-
-    @property
     def singbox_bin(self) -> Path:
         return self.etc_dir / "sing-box" / "sing-box"
 

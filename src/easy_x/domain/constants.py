@@ -57,9 +57,6 @@ REALITY_SHORT_ID_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}){1,8}\Z")
 SUB_DOWNLOAD_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
 REALITY_PUBLIC_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{43}=?\Z")
 
-XRAY_RELEASE_BASE = "https://github.com/XTLS/Xray-core/releases/download"
-XRAY_LATEST_RELEASE_URL = "https://github.com/XTLS/Xray-core/releases/latest"
-
 SINGBOX_RELEASE_BASE = "https://github.com/SagerNet/sing-box/releases/download"
 SINGBOX_RELEASE_API_BASE = "https://api.github.com/repos/SagerNet/sing-box/releases"
 SINGBOX_LATEST_RELEASE_API_URL = f"{SINGBOX_RELEASE_API_BASE}/latest"

@@ -40,15 +40,12 @@ from easy_x.ports.system import (
 from easy_x.renderers import (
     CaddyPaths,
     render_singbox_server_config,
-    render_xray_server_config,
     validate_singbox_server_config,
-    validate_xray_server_config,
 )
 
 CADDY_UNIT = "easy_x-caddy.service"
-XRAY_UNIT = "easy_x-xray.service"
 SINGBOX_UNIT = "easy_x-singbox.service"
-CORE_UNITS: tuple[str, ...] = (CADDY_UNIT, XRAY_UNIT, SINGBOX_UNIT)
+CORE_UNITS: tuple[str, ...] = (CADDY_UNIT, SINGBOX_UNIT)
 TRAFFIC_GUARD_SERVICE = "easy_x-cdn-traffic-guard.service"
 TRAFFIC_GUARD_TIMER = "easy_x-cdn-traffic-guard.timer"
 TRAFFIC_GUARD_UNITS: tuple[str, ...] = (TRAFFIC_GUARD_TIMER, TRAFFIC_GUARD_SERVICE)
@@ -198,15 +195,11 @@ class ServiceContainer:
 
     def proxy_unit(self, state: State) -> str:
         """systemd unit of the proxy core this topology runs."""
-        if get_topology(state.protocol).proxy_core == "sing-box":
-            return SINGBOX_UNIT
-        return XRAY_UNIT
+        return SINGBOX_UNIT
 
     def proxy_config_path(self, state: State) -> Path:
         """On-disk server configuration of the proxy core this topology runs."""
-        if get_topology(state.protocol).proxy_core == "sing-box":
-            return self.paths.singbox_config
-        return self.paths.xray_config
+        return self.paths.singbox_config
 
     def check_singbox_config(self, payload: bytes, *, label: str) -> None:
         """Validate a candidate sing-box JSON document with the installed binary."""
@@ -222,17 +215,12 @@ class ServiceContainer:
             raise ConfigError(f"{label} 未通过 sing-box check 校验{suffix}")
 
     def write_proxy_config(self, state: State, *, blocked: bool = False) -> None:
-        """Render, validate and atomically publish the proxy server configuration."""
+        """Render, validate and atomically publish the sing-box server configuration."""
         spec = get_topology(state.protocol)
-        if spec.proxy_core == "sing-box":
-            config = render_singbox_server_config(state, blocked=blocked)
-            validate_singbox_server_config(config, spec=spec, blocked=blocked)
-        else:
-            config = render_xray_server_config(state, blocked=blocked)
-            validate_xray_server_config(config, spec=spec, blocked=blocked)
+        config = render_singbox_server_config(state, blocked=blocked)
+        validate_singbox_server_config(config, spec=spec, blocked=blocked)
         payload = (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        if spec.proxy_core == "sing-box":
-            self.check_singbox_config(payload, label="sing-box 服务端配置")
+        self.check_singbox_config(payload, label="sing-box 服务端配置")
         self.fs.write_atomic(self.proxy_config_path(state), payload, mode=0o600)
 
     def certbot_lineages(self, protocol: ProtocolId) -> tuple[str, ...]:

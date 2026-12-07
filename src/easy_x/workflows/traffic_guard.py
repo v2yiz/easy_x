@@ -73,7 +73,7 @@ def seed_userinfo(container: ServiceContainer, state: State) -> None:
 
 
 def ensure_sampling_units(container: ServiceContainer) -> None:
-    """Install and enable the 15 秒采样单元：安装器与 apply 共用，升级上来的节点靠 apply 补齐。"""
+    """Install and enable the 15 秒采样单元：安装器与 apply 共用，支持幂等补齐。"""
     container.systemd.install_units(
         (
             (

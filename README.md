@@ -1,13 +1,13 @@
 # easy_x
 
-面向全新 **Debian 12/13** 与 **Ubuntu 22.04/24.04/26.04 LTS**（amd64 / arm64，IPv4）的单节点代理部署与运维工具。基于 Python 3.10+ 标准库，统一编排 Xray / sing-box、Caddy、UFW、Fail2ban 与 TCP 加速。
+面向全新 **Debian 12/13** 与 **Ubuntu 22.04/24.04/26.04 LTS**（amd64 / arm64，IPv4）的单节点代理部署与运维工具。基于 Python 3.10+ 标准库，统一编排 sing-box、Caddy、UFW、Fail2ban 与 TCP 加速。
 
 ## 详细文档
 
 - [前置准备手册](docs/preparation-guide.md)：域名规划、Cloudflare Token 与 AWS 密钥
 - [客户端使用指南](docs/client-guide.md)：客户端推荐、订阅导入与常见排查
 - [运维与排障指南](docs/operations-guide.md)：日常维护、证书续期、流量保护、卸载与排查
-- [系统架构与技术参考](docs/technical-reference.md)：架构设计、四模式拓扑与安全边界
+- [系统架构与技术参考](docs/technical-reference.md)：架构设计、三模式拓扑与安全边界
 
 ## 开始前准备
 
@@ -28,26 +28,23 @@ Host *
 
 ## 模式选择
 
-全模式共用单 `443` 端口。模式 1 提供 VLESS Reality 直连，模式 2/3/4 额外提供 CDN 备选链路：
+全模式统一使用最新稳定版 `sing-box` 并共用单 `443` 端口，均提供 Base64、Mihomo YAML 与官方 sing-box JSON 订阅。模式 1 提供 VLESS Reality 直连，模式 2/3 额外提供 CDN 备选链路：
 
 | 模式 | 选项 | 核心与链路协议 | 所需凭据 |
 | :--- | :--- | :--- | :--- |
-| **1. 纯 Reality** | `1` | Xray · VLESS Reality | Cloudflare Token |
-| **2. Reality + CloudFront** | `2` | Xray · VLESS Reality + WebSocket | Cloudflare Token + AWS 密钥 |
-| **3. Reality + CloudFlare (Xray)** | `3` | Xray · VLESS Reality + XHTTP | Cloudflare Token |
-| **4. Reality + CloudFlare (sing-box)** | `4` | sing-box · VLESS Reality + HTTPUpgrade | Cloudflare Token |
+| **1. 纯 Reality** | `1` | sing-box · VLESS Reality | Cloudflare Token |
+| **2. Reality + CloudFront** | `2` | sing-box · VLESS Reality + WebSocket | Cloudflare Token + AWS 密钥 |
+| **3. Reality + CloudFlare** | `3` | sing-box · VLESS Reality + HTTPUpgrade | Cloudflare Token |
 
 > [!NOTE]
-> - **模式 2**：使用 AWS CloudFront（`PriceClass_100`），内置 985 GiB 月度下行流量熔断保护，对齐免费额度。
-> - **模式 3**：通过 Cloudflare 橙云转发 XHTTP 备选链路，Zone 需设为 `Full (strict)` 并开启 `Network → gRPC`；仅支持 Mihomo / Base64 订阅（官方 sing-box 不支持 XHTTP）。
-> - **模式 4**：核心为最新稳定版 `sing-box`，备选链路采用 `VLESS + HTTPUpgrade`（无需开启 `Network → gRPC`），除 Base64 与 Mihomo 外，额外生成 `singbox.json` / `singbox-all.json`，可直接导入官方 sing-box 客户端。
+> - **模式 2**：使用 AWS CloudFront（`PriceClass_100`），CDN 备选链路采用标准 RFC 6455 `WebSocket`（已配 `AllViewerExceptHostHeader` 透传握手头，社区实测 WebSocket 稳定而 HTTPUpgrade 无法通过），内置 985 GiB 月度下行流量熔断保护，对齐免费额度。
+> - **模式 3**：通过 Cloudflare 橙云转发 `VLESS + HTTPUpgrade` 备选链路，Zone 仅需设为 `Full (strict)`（无需开启 `Network → gRPC`），内置 6 个固定大厂边缘节点。
 
 **<span style="color:red">模式推荐：</span>**
 
 - **<span style="color:red">线路好 + 不需要备用链路，选模式 1</span>**
 - **<span style="color:red">线路好 + 有可用信用卡，选模式 2</span>**
-- **<span style="color:red">线路好 + 无可用信用卡（仅用 Mihomo/小火箭），选模式 3</span>**
-- **<span style="color:red">线路好 + 无可用信用卡（需用 sing-box 官方客户端或免开 gRPC），选模式 4</span>**
+- **<span style="color:red">线路好 + 无可用信用卡，选模式 3</span>**
 
 ## 一键安装
 
@@ -61,7 +58,7 @@ sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/m
 
 - **TCP 加速**：`1` skyline（默认）/ `2` bbr / `3` default
 - **SSH 端口**（首次初始化）：`1` 迁至 `22222`（默认）/ `2` 保持现状 / `3` 手工输入
-- **部署模式**：`1` 纯 Reality（默认）/ `2` Reality + CloudFront / `3` Reality + CloudFlare (Xray) / `4` Reality + CloudFlare (sing-box)
+- **部署模式**：`1` 纯 Reality（默认）/ `2` Reality + CloudFront / `3` Reality + CloudFlare
 - **订阅部署**：`1` 部署订阅（默认）/ `2` 仅输出节点 URI
 - **CDN 优选前缀**（模式 2）：回车采用自动生成的 10 位前缀
 - **定时重启**：`1` 每天 04:00（默认）/ `2` 自定义小时 / `3` 关闭（支持 `--reboot-hour <0-23>`）
@@ -76,7 +73,7 @@ sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/m
 sudo easy_x show
 ```
 
-推荐 **FlClash / Clash Verge Rev / Clash Mi**（Mihomo ≥ 1.19.9），模式 4 同时支持官方 **sing-box（SFA / SFI / SFM）** 直连导入，亦兼容 **Shadowrocket / v2rayN** 等客户端。详见 [客户端使用指南](docs/client-guide.md)。
+全模式均支持 **FlClash / Clash Verge Rev / Clash Mi**（Mihomo ≥ 1.19.9）与官方 **sing-box（SFA / SFI / SFM）** 直连导入，亦兼容 **Shadowrocket / v2rayN** 等客户端。详见 [客户端使用指南](docs/client-guide.md)。
 
 ## 常用命令
 
@@ -91,12 +88,12 @@ sudo easy_x show
 | `easy_x apply-cloud` | 同步收敛云端 DNS、CDN 与证书资源 |
 | `easy_x renew-cert` | 续期 TLS 证书并重载 Caddy |
 | `easy_x upgrade` | 更新 easy_x 代码 |
-| `easy_x update-core` | 更新代理核心（Xray 或 sing-box）与 Caddy 并重启 |
+| `easy_x update-core` | 更新代理核心（sing-box）与 Caddy 并重启 |
 | `easy_x uninstall` | 清理关联云端资源并回滚本机部署 |
 
 ## 核心特性
 
 - **单端口复用**：公网仅开放 TCP `443`，直连 Reality 与 CDN 回源、订阅及伪装站统一分流。
-- **源站保护**：模式 2/3/4 通过 `X-Easy-X-Origin-Key` 校验回源请求，其余流量静默展示伪装站；全模式集成 UFW、Fail2ban 与内网 SSRF 阻断。
+- **源站保护**：模式 2/3 通过 `X-Easy-X-Origin-Key` 校验回源请求，其余流量静默展示伪装站；全模式集成 UFW、Fail2ban 与内网 SSRF 阻断。
 - **流量熔断**：模式 2 内置 985 GiB 月度流量保护，达阈值自动切换阻断态，次月 UTC 零点自动恢复。
 - **探测分析**：自动记录 `443` 端口主动探测日志，可通过 `sudo easy_x hellogfw` 统计分析。

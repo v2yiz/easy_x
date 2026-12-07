@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 from easy_x.domain.constants import (
     PORT_LOCAL_CDN_BACKEND,
@@ -20,7 +21,6 @@ from easy_x.renderers._shared import (
     render_vless_mihomo_yaml,
     render_vless_uri,
 )
-from easy_x.renderers.xray_server import RealityKeypair
 
 _LOG_LEVEL = "warning"
 _DNS_SERVER = "8.8.8.8"
@@ -28,6 +28,15 @@ _REALITY_TAG = "vless-reality-in"
 _CDN_TAG = "vless-cdn-in"
 _DNS_PRIMARY_TAG = "easy_x-ipv4-primary"
 _IP_LITERAL_RE = re.compile(r"^[0-9.]+$|:")
+
+
+@dataclass(frozen=True)
+class RealityKeypair:
+    """Reality keypair parsed from ``sing-box generate reality-keypair`` output."""
+
+    private_key: SecretStr
+    public_key: str
+
 
 # 指纹名单取自 sing-box 1.14+ 的 utls 枚举：不在名单里的值会让 sing-box 拒绝整份配置。
 SUPPORTED_SINGBOX_FINGERPRINTS: frozenset[str] = frozenset(
@@ -79,7 +88,9 @@ def parse_singbox_reality_keypair_output(output: str) -> RealityKeypair:
 def _topology(state: State) -> TopologySpec:
     spec = get_topology(state.protocol)
     if spec.proxy_core != "sing-box":
-        raise ConfigError(f"{spec.protocol.value} 使用 {spec.proxy_core} 核心，不能按 sing-box 渲染")
+        raise ConfigError(
+            f"{spec.protocol.value} 使用 {spec.proxy_core} 核心，不能按 sing-box 渲染"
+        )
     return spec
 
 
@@ -93,10 +104,20 @@ def _reality_identity(state: State) -> tuple[str, str, str, str]:
     return domain, node_name, public_key, short_id
 
 
-def _cdn_public_host(state: State) -> str:
+def _cdn_public_host(state: State, spec: TopologySpec) -> str:
+    if spec.cdn_provider == "none":
+        raise ConfigError(f"{state.protocol.value} 没有 CDN 节点域名")
+    if spec.cdn_provider == "cloudfront":
+        if state.subscription_domain is None:
+            raise ConfigError("CloudFront 拓扑缺少订阅域名")
+        return state.subscription_domain
     if state.cf_node_domain is None:
         raise ConfigError(f"{state.protocol.value} 缺少 CDN 节点域名")
     return state.cf_node_domain
+
+
+def _cdn_edge_address(state: State, spec: TopologySpec) -> str:
+    return state.subscription_config.cdn_edge_address or _cdn_public_host(state, spec)
 
 
 def _cdn_node_name(state: State) -> str:
@@ -106,7 +127,7 @@ def _cdn_node_name(state: State) -> str:
 
 
 def render_singbox_server_config(state: State, *, blocked: bool = False) -> dict[str, object]:
-    """Render the sing-box server config (Reality 443 + HTTPUpgrade 10086)."""
+    """Render the sing-box server config (Reality 443 + optional CDN 10086)."""
     spec = _topology(state)
     domain, _, _, short_id = _reality_identity(state)
     private_key = state.reality_private_key
@@ -287,18 +308,18 @@ def build_singbox_reality_uri(state: State) -> str:
 def build_singbox_cdn_uri(
     state: State, *, server_override: str | None = None, name_override: str | None = None
 ) -> str:
-    """VLESS HTTPUpgrade share link; locks ALPN http/1.1 so h2 never breaks Upgrade."""
-    _topology(state)
-    host = _cdn_public_host(state)
+    """VLESS CDN share link (ws or httpupgrade); locks ALPN http/1.1."""
+    spec = _topology(state)
+    host = _cdn_public_host(state, spec)
     return render_vless_uri(
         uuid=state.vless_uuid,
-        host=server_override or host,
+        host=server_override or _cdn_edge_address(state, spec),
         port=PORT_PUBLIC_HTTPS,
         name=name_override or _cdn_node_name(state),
         query=[
             ("encryption", "none"),
             ("security", "tls"),
-            ("type", "httpupgrade"),
+            ("type", spec.cdn_transport),
             ("alpn", "http/1.1"),
             ("sni", host),
             ("fp", "chrome"),
@@ -331,25 +352,27 @@ def build_mihomo_singbox_reality_yaml(state: State) -> str:
 def build_mihomo_singbox_cdn_yaml(
     state: State, *, server_override: str | None = None, name_override: str | None = None
 ) -> str:
-    """Mihomo proxy entry for sing-box HTTPUpgrade (network: ws + v2ray-http-upgrade)."""
-    _topology(state)
-    host = _cdn_public_host(state)
+    """Mihomo proxy entry for sing-box CDN (WebSocket or HTTPUpgrade)."""
+    spec = _topology(state)
+    host = _cdn_public_host(state, spec)
+    extra = [
+        "    alpn:",
+        "      - http/1.1",
+        "    ws-opts:",
+        f"      path: {json_scalar(state.vless_path)}",
+        "      headers:",
+        f"        Host: {json_scalar(host)}",
+    ]
+    if spec.cdn_transport == "httpupgrade":
+        extra.append("      v2ray-http-upgrade: true")
     return render_vless_mihomo_yaml(
         name=name_override or _cdn_node_name(state),
-        host=server_override or host,
+        host=server_override or _cdn_edge_address(state, spec),
         port=PORT_PUBLIC_HTTPS,
         uuid=state.vless_uuid,
         network="ws",
         sni=host,
-        extra=[
-            "    alpn:",
-            "      - http/1.1",
-            "    ws-opts:",
-            f"      path: {json_scalar(state.vless_path)}",
-            "      headers:",
-            f"        Host: {json_scalar(host)}",
-            "      v2ray-http-upgrade: true",
-        ],
+        extra=extra,
     )
 
 
@@ -382,7 +405,7 @@ def build_singbox_client_cdn_outbound(
 ) -> dict[str, object]:
     """sing-box JSON outbound for the local VLESS CDN node."""
     spec = _topology(state)
-    host = _cdn_public_host(state)
+    host = _cdn_public_host(state, spec)
     transport: dict[str, object] = (
         {"type": "ws", "path": state.vless_path, "headers": {"Host": host}}
         if spec.cdn_transport == "ws"
@@ -391,7 +414,7 @@ def build_singbox_client_cdn_outbound(
     return {
         "type": "vless",
         "tag": name_override or _cdn_node_name(state),
-        "server": server_override or host,
+        "server": server_override or _cdn_edge_address(state, spec),
         "server_port": PORT_PUBLIC_HTTPS,
         "uuid": state.vless_uuid,
         "tls": {
@@ -474,9 +497,12 @@ def validate_singbox_client_config(config: Mapping[str, object]) -> None:
             for member in as_sequence(members, label="outbound.outbounds"):
                 if member not in tag_set:
                     raise ConfigError(f"sing-box 策略组引用了不存在的出站：{member!r}")
-        if item.get("type") == "selector" and item.get("default") is not None:
-            if item["default"] not in tag_set:
-                raise ConfigError(f"sing-box selector 默认出站不存在：{item['default']!r}")
+        if (
+            item.get("type") == "selector"
+            and item.get("default") is not None
+            and item["default"] not in tag_set
+        ):
+            raise ConfigError(f"sing-box selector 默认出站不存在：{item['default']!r}")
     route = as_mapping(root.get("route"), label="route")
     if route.get("final") not in tag_set:
         raise ConfigError(f"sing-box route.final 不存在：{route.get('final')!r}")
@@ -509,10 +535,14 @@ def validate_singbox_client_config(config: Mapping[str, object]) -> None:
     default_resolver = route.get("default_domain_resolver")
     if isinstance(default_resolver, str):
         if default_resolver not in server_tags:
-            raise ConfigError(f"sing-box route.default_domain_resolver 不存在：{default_resolver!r}")
-    elif isinstance(default_resolver, Mapping):
-        if default_resolver.get("server") not in server_tags:
-            raise ConfigError("sing-box route.default_domain_resolver.server 不存在")
+            raise ConfigError(
+                f"sing-box route.default_domain_resolver 不存在：{default_resolver!r}"
+            )
+    elif (
+        isinstance(default_resolver, Mapping)
+        and default_resolver.get("server") not in server_tags
+    ):
+        raise ConfigError("sing-box route.default_domain_resolver.server 不存在")
     default_http_client = route.get("default_http_client")
     if isinstance(default_http_client, str) and default_http_client:
         http_clients = [
@@ -536,7 +566,9 @@ def validate_singbox_client_config(config: Mapping[str, object]) -> None:
                 or (isinstance(resolver, Mapping) and resolver.get("server") in server_tags)
             )
             if not resolver_ok:
-                raise ConfigError(f"sing-box 域名型 DNS 服务器缺少合法 domain_resolver：{server_addr}")
+                raise ConfigError(
+                    f"sing-box 域名型 DNS 服务器缺少合法 domain_resolver：{server_addr}"
+                )
     dns_rules = [
         as_mapping(r, label="dns.rules")
         for r in as_sequence(dns.get("rules"), label="dns.rules")
@@ -550,10 +582,12 @@ def validate_singbox_client_config(config: Mapping[str, object]) -> None:
             for ref in as_sequence(rule["rule_set"], label="dns.rules.rule_set"):
                 if ref not in set_tags:
                     raise ConfigError(f"sing-box dns.rules 引用了不存在的规则集：{ref!r}")
-        if rule.get("action") == "evaluate" and isinstance(rule.get("tag"), str):
-            eval_tags.add(rule["tag"])
-        if rule.get("action") == "respond" and isinstance(rule.get("match_response"), str):
-            respond_tags.add(rule["match_response"])
+        eval_tag = rule.get("tag")
+        if rule.get("action") == "evaluate" and isinstance(eval_tag, str):
+            eval_tags.add(eval_tag)
+        match_resp = rule.get("match_response")
+        if rule.get("action") == "respond" and isinstance(match_resp, str):
+            respond_tags.add(match_resp)
     if eval_tags != respond_tags:
         raise ConfigError(
             f"sing-box dns.rules 的 evaluate 与 respond 标签不匹配："

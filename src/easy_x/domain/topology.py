@@ -19,12 +19,11 @@ class ProtocolId(str, Enum):
     REALITY = "reality"
     REALITY_CLOUDFRONT = "reality-cloudfront"
     REALITY_CLOUDFLARE = "reality-cloudflare"
-    REALITY_CLOUDFLARE_SINGBOX = "reality-cloudflare-singbox"
 
 
-ProxyCore = Literal["xray", "sing-box"]
+ProxyCore = Literal["sing-box"]
 CdnProvider = Literal["cloudflare", "cloudfront", "none"]
-CdnTransport = Literal["ws", "xhttp", "httpupgrade", "none"]
+CdnTransport = Literal["ws", "httpupgrade", "none"]
 EdgeGuard = Literal["origin_secret", "none"]
 CfRuleKind = Literal["none", "transform_rule_header"]
 CertTopology = Literal["single_le", "split_le"]
@@ -51,7 +50,7 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
     ProtocolId.REALITY: TopologySpec(
         protocol=ProtocolId.REALITY,
         mode_number=1,
-        proxy_core="xray",
+        proxy_core="sing-box",
         cdn_provider="none",
         direct_reality=True,
         cdn_transport="none",
@@ -64,7 +63,7 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
     ProtocolId.REALITY_CLOUDFRONT: TopologySpec(
         protocol=ProtocolId.REALITY_CLOUDFRONT,
         mode_number=2,
-        proxy_core="xray",
+        proxy_core="sing-box",
         cdn_provider="cloudfront",
         direct_reality=True,
         cdn_transport="ws",
@@ -77,19 +76,6 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
     ProtocolId.REALITY_CLOUDFLARE: TopologySpec(
         protocol=ProtocolId.REALITY_CLOUDFLARE,
         mode_number=3,
-        proxy_core="xray",
-        cdn_provider="cloudflare",
-        direct_reality=True,
-        cdn_transport="xhttp",
-        edge_guard="origin_secret",
-        cf_rule_kind="transform_rule_header",
-        cert_topology="split_le",
-        traffic_guard=False,
-        probe_log=True,
-    ),
-    ProtocolId.REALITY_CLOUDFLARE_SINGBOX: TopologySpec(
-        protocol=ProtocolId.REALITY_CLOUDFLARE_SINGBOX,
-        mode_number=4,
         proxy_core="sing-box",
         cdn_provider="cloudflare",
         direct_reality=True,

@@ -11,10 +11,7 @@ from easy_x.domain.constants import (
 from easy_x.domain.errors import EasyXError, StateError, ValidationError
 from easy_x.domain.models import InstallProgress
 from easy_x.domain.topology import ProtocolId
-from easy_x.workflows._common import (
-    read_camouflage_manifest,
-    remove_legacy_preferred_ip_state,
-)
+from easy_x.workflows._common import read_camouflage_manifest
 from easy_x.workflows.container import (
     CERT_RENEW_UNITS,
     CORE_UNITS,
@@ -147,7 +144,6 @@ def _revert_maintenance_timers(
         except (EasyXError, OSError) as exc:
             # One failing unit must not skip the remaining ones.
             warnings.append(("maintenance_timers", f"{unit}: {exc}"))
-    remove_legacy_preferred_ip_state(container)
     return tuple(warnings)
 
 
@@ -163,8 +159,6 @@ def _revert_core_services(
             warnings.append(("core_services", f"{unit}: {exc}"))
     paths = container.paths
     for path in (
-        paths.xray_bin,
-        paths.xray_config,
         paths.singbox_bin,
         paths.singbox_config,
         paths.caddy_bin,

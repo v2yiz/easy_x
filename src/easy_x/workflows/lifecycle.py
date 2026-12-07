@@ -31,14 +31,11 @@ from easy_x.ports.cloud import DnsRecord
 from easy_x.renderers import (
     build_singbox_cdn_uri,
     build_singbox_reality_uri,
-    build_xray_cdn_uri,
-    build_xray_reality_uri,
 )
 from easy_x.workflows._common import (
     converge_cloudfront_distribution,
     ensure_probe_log_ready,
     reload_caddy,
-    remove_legacy_preferred_ip_state,
     require_ssl_strict,
 )
 from easy_x.workflows.container import (
@@ -102,8 +99,6 @@ def apply_local(
     if blocked and unblock:
         raise UserInputError("--blocked 与 --unblock 不能同时指定")
     with container.lock.acquire(container.paths.runtime_write_lock):
-        # 0.23 → 0.24：优选链路已删，首次 apply 顺手清掉旧单元与凭据。
-        remove_legacy_preferred_ip_state(container)
         state = StateStore(container.fs, container.paths).load_state()
         spec = get_topology(state.protocol)
         if (blocked or unblock) and not spec.traffic_guard:
@@ -182,8 +177,7 @@ def apply_local(
                 install_skyline_setup_unit(container)
             notify("已完成：Skyline Speeder 调优")
         if spec.traffic_guard:
-            # 老版本没有这两个单元与 userinfo 文件：apply 负责补齐，
-            # 否则旧节点升级后本机熔断静默不生效。
+            # 幂等补齐采样单元与 userinfo 文件，避免手工误删后本机熔断静默失效。
             ensure_sampling_units(container)
             seed_userinfo(container, state)
             if not counters_ready:
@@ -258,7 +252,6 @@ def apply_cloud(
     aws_secret_access_key: SecretStr | None = None,
     confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
     retry_zone_setting: Callable[[str], None] | None = None,
-    on_warning: Callable[[str], None] | None = None,
 ) -> State:
     """Converge the cloud DNS, ruleset and distribution records onto the current host."""
     with container.lock.acquire(container.paths.runtime_write_lock):
@@ -378,14 +371,7 @@ def apply_cloud(
             )
         store.save_state(state)
         try:
-            # 仅当调用方提供告警通道（如 CLI apply-cloud）时将 403 降级告警，避免无 sink
-            # 时静默放过；405（Transform Rule 缺失）等明确故障始终硬失败。
-            verify_public_deployment(
-                container,
-                state,
-                retry_zone_setting=retry_zone_setting,
-                on_grpc_403_warning=on_warning,
-            )
+            verify_public_deployment(container, state)
         except VerificationError as exc:
             raise VerificationError(
                 f"{exc}；云端已收敛，本机服务未就绪时先执行 sudo easy_x apply 再重跑 apply-cloud"
@@ -404,9 +390,7 @@ def edit_subscription(
     """Validate a new subscription document and publish it under the write lock."""
     with container.lock.acquire(container.paths.runtime_write_lock):
         store = StateStore(container.fs, container.paths)
-        # 升级后新增内置节点/组名时允许 edit-sub 读出旧 state.json 以便改名自愈，
-        # 新写入的订阅配置仍在下方执行完整严格校验。
-        state = store.load_state(allow_legacy_node_name_conflicts=True)
+        state = store.load_state()
         if not state.deploy_subscription:
             raise ConfigError("本机未部署订阅：需重新安装并选择部署订阅后才能编辑订阅")
         spec = get_topology(state.protocol)
@@ -525,25 +509,17 @@ def update_cores(
     arch: str = "amd64",
     singbox_version: str | None = None,
 ) -> tuple[str, ...]:
-    """Install the pinned Caddy release and the topology's proxy core, then restart both."""
+    """Install the pinned Caddy release and sing-box core, then restart both."""
     with container.lock.acquire(container.paths.runtime_write_lock):
         state = StateStore(container.fs, container.paths).load_state()
-        spec = get_topology(state.protocol)
         requested_tag: str | None = None
         if singbox_version is not None:
-            if spec.proxy_core != "sing-box":
-                raise ValidationError(
-                    f"{state.protocol.value} 不使用 sing-box 核心，不能指定 --singbox-version"
-                )
             # 版本格式在建任何文件之前校验：输错版本不应先付一次 Caddy 下载安装。
             requested_tag = normalize_singbox_version(singbox_version)
-        versions = [container.core_installer.install_caddy(arch=arch).version]
-        if spec.proxy_core == "sing-box":
-            versions.append(
-                container.core_installer.install_singbox(arch=arch, version=requested_tag).version
-            )
-        else:
-            versions.append(container.core_installer.install_xray(arch=arch).version)
+        versions = [
+            container.core_installer.install_caddy(arch=arch).version,
+            container.core_installer.install_singbox(arch=arch, version=requested_tag).version,
+        ]
         # 两个单元都没有 ExecReload，所以这里真的是重启：新二进制的字节才会被进程加载。
         container.systemd.reload_or_restart(container.proxy_unit(state))
         container.systemd.reload_or_restart(CADDY_UNIT)
@@ -583,21 +559,18 @@ def get_show_info(container: ServiceContainer) -> ShowSummary:
             username: f"https://{host}/subscribe?token={secret.reveal()}"
             for username, secret in sorted(state.subscription_config.allowed_tokens.items())
         }
-    use_singbox = spec.proxy_core == "sing-box"
-    build_reality = build_singbox_reality_uri if use_singbox else build_xray_reality_uri
-    build_cdn = build_singbox_cdn_uri if use_singbox else build_xray_cdn_uri
     uris: list[str] = []
     if spec.direct_reality:
-        uris.append(build_reality(state))
+        uris.append(build_singbox_reality_uri(state))
     if spec.cdn_provider != "none":
-        uris.append(build_cdn(state))
+        uris.append(build_singbox_cdn_uri(state))
         if (
             spec.cdn_provider == "cloudflare"
             and state.deploy_subscription
             and state.cf_node_prefix is not None
         ):
             uris.extend(
-                build_cdn(state, server_override=domain, name_override=name)
+                build_singbox_cdn_uri(state, server_override=domain, name_override=name)
                 for name, domain in fixed_cdn_endpoints(state.cf_node_prefix)
             )
     return ShowSummary(protocol=state.protocol, subscription_urls=urls, node_uris=tuple(uris))

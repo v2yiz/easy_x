@@ -1,12 +1,11 @@
-"""Core installation: pinned Caddy, latest stable Xray/sing-box, digest check, self-check."""
+"""Core installation: pinned Caddy, latest stable sing-box, digest check, self-check."""
 
 import hashlib
 import io
 import json
 import re
 import tarfile
-import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -19,21 +18,17 @@ from easy_x.domain.constants import (
     SINGBOX_LATEST_RELEASE_API_URL,
     SINGBOX_RELEASE_API_BASE,
     SINGBOX_RELEASE_BASE,
-    XRAY_LATEST_RELEASE_URL,
-    XRAY_RELEASE_BASE,
 )
 from easy_x.domain.errors import ConfigError, ExternalCommandError, ValidationError
 from easy_x.paths import PathLayout
 from easy_x.ports.system import CommandRunner, FileStore, HttpClient
 
-CoreName = Literal["xray", "sing-box", "caddy"]
+CoreName = Literal["sing-box", "caddy"]
 ArchName = Literal["amd64", "arm64"]
 
 _SHA512_DIGEST_RE = re.compile(r"[0-9a-f]{128}")
-_SHA256_DIGEST_RE = re.compile(r"[0-9a-fA-F]{64}")
 _SHA256_FULL_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _STABLE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+\Z")
-_XRAY_ASSET_ARCH: Mapping[ArchName, str] = {"amd64": "64", "arm64": "arm64-v8a"}
 _GITHUB_API_HEADERS: Mapping[str, str] = {
     "Accept": "application/vnd.github+json",
     "User-Agent": "easy_x",
@@ -69,50 +64,31 @@ def resolve_local_arch(machine: str) -> ArchName:
         raise ConfigError(f"不支持的 CPU 架构：{machine}") from exc
 
 
-def _archive_member(archive: bytes, member: str, *, zipped: bool) -> bytes:
-    """Read exactly one regular, link-free archive member by its base name."""
+def _archive_member(archive: bytes, member: str) -> bytes:
+    """Read exactly one regular, link-free tar.gz archive member by its base name."""
     try:
-        if zipped:
-            with zipfile.ZipFile(io.BytesIO(archive)) as zip_bundle:
-                infos = zip_bundle.infolist()
-                entries = []
-                for info in infos:
-                    is_link = (info.external_attr >> 16) & 0o170000 == 0o120000
-                    entries.append((info.filename, not info.is_dir(), is_link))
-                index = _select_member(entries, member)
-                with zip_bundle.open(infos[index]) as zip_handle:
-                    return zip_handle.read()
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar_bundle:
             members = tar_bundle.getmembers()
-            entries = [
-                (info.name, info.isreg(), info.issym() or info.islnk()) for info in members
-            ]
-            index = _select_member(entries, member)
-            tar_handle = tar_bundle.extractfile(members[index])
+            found: int | None = None
+            for index, info in enumerate(members):
+                path = safe_archive_path(info.name, error=ConfigError)
+                if info.issym() or info.islnk():
+                    raise ConfigError(f"archive member is a link: {info.name}")
+                if path.name != member:
+                    continue
+                if not info.isreg():
+                    raise ConfigError(f"archive member is not a regular file: {info.name}")
+                if found is not None:
+                    raise ConfigError(f"archive contains duplicate members named {member}")
+                found = index
+            if found is None:
+                raise ConfigError(f"archive does not contain {member}")
+            tar_handle = tar_bundle.extractfile(members[found])
             if tar_handle is None:
-                raise ConfigError(f"archive member is unreadable: {members[index].name}")
+                raise ConfigError(f"archive member is unreadable: {members[found].name}")
             return tar_handle.read()
-    except (zipfile.BadZipFile, tarfile.TarError) as exc:
+    except tarfile.TarError as exc:
         raise ConfigError(f"download is not a readable archive: {exc}") from exc
-
-
-def _select_member(entries: Sequence[tuple[str, bool, bool]], member: str) -> int:
-    """Index of the single regular file named ``member`` inside one archive listing."""
-    found: int | None = None
-    for index, (name, regular, link) in enumerate(entries):
-        path = safe_archive_path(name, error=ConfigError)
-        if link:
-            raise ConfigError(f"archive member is a link: {name}")
-        if path.name != member:
-            continue
-        if not regular:
-            raise ConfigError(f"archive member is not a regular file: {name}")
-        if found is not None:
-            raise ConfigError(f"archive contains duplicate members named {member}")
-        found = index
-    if found is None:
-        raise ConfigError(f"archive does not contain {member}")
-    return found
 
 
 def normalize_singbox_version(value: str) -> str:
@@ -135,41 +111,6 @@ class CoreInstaller:
         self._fs = fs
         self._paths = paths
 
-    def install_xray(self, *, arch: str) -> CoreInstallResult:
-        """Install the newest published Xray release after checking its sha256 digest."""
-        resolved_arch = normalize_arch(arch)
-        response = self._http.request("GET", XRAY_LATEST_RELEASE_URL)
-        if response.status != 200:
-            raise ConfigError(f"xray latest release lookup failed with status {response.status}")
-        tag = response.final_url.rstrip("/").rsplit("/", 1)[-1]
-        if _STABLE_TAG_RE.fullmatch(tag) is None:
-            raise ConfigError("xray latest release lookup did not resolve to a version tag")
-        version = tag.removeprefix("v")
-        asset = f"Xray-linux-{_XRAY_ASSET_ARCH[resolved_arch]}.zip"
-        base = f"{XRAY_RELEASE_BASE}/{tag}"
-        published: set[str] = set()
-        for line in download_bytes(
-            self._http, f"{base}/{asset}.dgst", error=ConfigError
-        ).decode("utf-8", "replace").splitlines():
-            name, separator, value = line.partition("=")
-            if not separator:
-                name, separator, value = line.partition(":")
-            if not separator:
-                continue
-            fields = re.sub(r"[\s_]", "-", name.strip().upper())
-            match = _SHA256_DIGEST_RE.search(value)
-            if fields in {"SHA2-256", "SHA256"} and match is not None:
-                published.add(match.group(0).lower())
-        if len(published) != 1:
-            raise ConfigError("xray digest file must publish exactly one sha256 digest")
-        archive = download_bytes(self._http, f"{base}/{asset}", error=ConfigError)
-        if hashlib.sha256(archive).hexdigest() != published.pop():
-            raise ConfigError("xray archive does not match the published sha256")
-        binary = _archive_member(archive, "xray", zipped=True)
-        del archive
-        self._verify_version(binary, command="xray", expected_token=version)
-        self._fs.write_atomic(self._paths.xray_bin, binary, mode=0o755)
-        return CoreInstallResult("xray", version, self._paths.xray_bin, resolved_arch)
 
     def install_singbox(
         self, *, arch: str, version: str | None = None
@@ -233,7 +174,7 @@ class CoreInstaller:
         archive = download_bytes(self._http, url, error=ConfigError)
         if hashlib.sha256(archive).hexdigest() != expected_sha256:
             raise ConfigError("sing-box archive does not match the published sha256")
-        binary = _archive_member(archive, "sing-box", zipped=False)
+        binary = _archive_member(archive, "sing-box")
         del archive
         self._verify_version(
             binary,
@@ -268,9 +209,14 @@ class CoreInstaller:
         archive = download_bytes(self._http, f"{base}/{archive_name}", error=ConfigError)
         if hashlib.sha512(archive).hexdigest() != pinned:
             raise ConfigError("caddy archive does not match the pinned sha512")
-        binary = _archive_member(archive, "caddy", zipped=False)
+        binary = _archive_member(archive, "caddy")
         del archive
-        self._verify_version(binary, command="caddy", expected_token=f"v{version}")
+        self._verify_version(
+            binary,
+            command="caddy",
+            expected_token=f"v{version}",
+            parent_dir=self._paths.caddy_bin.parent,
+        )
         self._fs.write_atomic(self._paths.caddy_bin, binary, mode=0o755)
         return CoreInstallResult("caddy", version, self._paths.caddy_bin, resolved_arch)
 
@@ -283,7 +229,7 @@ class CoreInstaller:
         parent_dir: Path | None = None,
     ) -> None:
         """Run the candidate binary from the install directory, never from noexec /tmp."""
-        directory = self._paths.xray_bin.parent if parent_dir is None else parent_dir
+        directory = self._paths.singbox_bin.parent if parent_dir is None else parent_dir
         candidate = directory / f".{command}-self-check"
         try:
             self._fs.write_atomic(candidate, binary, mode=0o755)

@@ -79,7 +79,6 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
     assert "1. reality" in rendered
     assert "2. reality-cloudfront" in rendered
     assert "3. reality-cloudflare" in rendered
-    assert "4. reality-cloudflare-singbox" in rendered
     assert rendered.index("2. reality-cloudfront") < rendered.index(mode_prompt)
     # 加速模式属于主机基线：必须在部署字段与凭据之前问完。
     assert rendered.index("加速模式（1-3，默认 1）") < rendered.index(mode_prompt)
@@ -1481,24 +1480,25 @@ def test_edit_sub_pure_reality_skips_cdn_node_name_prompt(tmp_path: Path) -> Non
 def test_edit_sub_warns_about_node_name_collisions_before_the_json_prompt(
     tmp_path: Path,
 ) -> None:
-    """重名只提示不硬拦：旧配置的 nodes/cdnGroupName 得在同一轮 edit-sub 里改掉。"""
+    """重名只提示不硬拦：同一轮改本机节点名后，重名的 nodes/cdnGroupName 可在 JSON 里一并改掉。"""
     host = _Host(tmp_path / "root")
     state = _mode2_state()
-    # 旧 nodes 里带着升级前就存在的内置节点名（读取时放行，发布前必须收敛）；
-    # cdnGroupName 则在把直连节点名改成同名之后才变成重名，所以两处提示都得盖到。
-    stale_node = replace(state.subscription_config.nodes[0], name="edge-Visa-SG")
+    # 改名前完全合法（不与现有机名或彼此冲突），改名后外部节点与 cdnGroupName 同时触发重名提示。
+    colliding_node = replace(state.subscription_config.nodes[0], name="cdn-renamed")
     host.state_store.save_state(
         replace(
             state,
             subscription_config=replace(
                 state.subscription_config,
-                nodes=(stale_node,),
+                nodes=(colliding_node,),
                 cdn_group_name="direct-renamed",
             ),
         )
     )
     _seed_camouflage(host)
-    io = _FakeIO(tty=True, lines=["", "direct-renamed", "", _subscription_document("extra")])
+    io = _FakeIO(
+        tty=True, lines=["", "direct-renamed", "cdn-renamed", _subscription_document("extra")]
+    )
     out = StringIO()
     err = StringIO()
 
@@ -1513,7 +1513,7 @@ def test_edit_sub_warns_about_node_name_collisions_before_the_json_prompt(
 
     assert code == 0, err.getvalue() or out.getvalue()
     rendered = "".join(io.written)
-    assert "当前外部聚合节点与本机节点重名（edge-Visa-SG）" in rendered
+    assert "当前外部聚合节点与本机节点重名（cdn-renamed）" in rendered
     assert "当前 cdnGroupName（direct-renamed）与本机节点重名" in rendered
     # 提示必须出现在 JSON 问题之前，否则用户看不到就该决定怎么粘贴了。
     assert rendered.index("cdnGroupName（direct-renamed）") < rendered.index("订阅配置 JSON（")

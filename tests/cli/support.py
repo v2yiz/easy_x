@@ -77,9 +77,6 @@ _ORIGIN_SECRET = "origin-secret-qzxef-7"
 
 _VLESS_UUID = "0f0e0d0c-0b0a-4909-8807-060504030201"
 
-_REALITY_STDOUT = (
-    f"PrivateKey: {_REALITY_PRIVATE_KEY}\nPassword: {_REALITY_PUBLIC_KEY}\nHash32: {'c' * 8}\n"
-)
 _SINGBOX_KEYPAIR_STDOUT = (
     f"PrivateKey: {_REALITY_PRIVATE_KEY}\nPublicKey: {_REALITY_PUBLIC_KEY}\n"
 )
@@ -193,7 +190,6 @@ class _Runner:
         self.bootstrap_returncode = 0
         self.bootstrap_stdout = ""
         self.bootstrap_stderr = ""
-        self.grpc_probe_status = 404
 
     def run(
         self,
@@ -209,7 +205,7 @@ class _Runner:
         if args[:2] in {("ss", "-ltnH"), ("ss", "-ltnpH")}:
             listing = ""
             for port in sorted(self.listen_ports):
-                owner = "sshd" if port in self.sshd_owned_ports else "easy-x-xray"
+                owner = "sshd" if port in self.sshd_owned_ports else "easy-x-singbox"
                 suffix = f' users:(("{owner}",pid=1,fd=3))' if args[1] == "-ltnpH" else ""
                 listing += f"LISTEN 0 4096 0.0.0.0:{port} 0.0.0.0:*{suffix}\n"
             return CommandResult(0, listing, "")
@@ -221,12 +217,8 @@ class _Runner:
             )
         if args[:2] == ("sshd", "-T"):
             return CommandResult(0, "".join(f"port {port}\n" for port in self.sshd_ports), "")
-        if args[1:] == ("x25519",):
-            return CommandResult(0, _REALITY_STDOUT, "")
         if args[1:] == ("generate", "reality-keypair"):
             return CommandResult(0, _SINGBOX_KEYPAIR_STDOUT, "")
-        if args[0] == "curl" and "Content-Type: application/grpc" in args:
-            return CommandResult(0, str(self.grpc_probe_status), "")
         return CommandResult(0, "", "")
 
 class _Systemd:
@@ -484,10 +476,6 @@ class _Cores:
         return CoreInstallResult(
             core=core, version=version, binary_path=Path("/fake") / core, arch=resolved
         )
-
-    def install_xray(self, *, arch: str) -> CoreInstallResult:
-        self._calls.add(f"cores.xray:{arch}")
-        return self._result("xray", "25.9.11", arch)
 
     def install_singbox(self, *, arch: str, version: str | None = None) -> CoreInstallResult:
         suffix = "" if version is None else f":{version}"
@@ -1032,8 +1020,8 @@ def _checkpoint(host: _Host) -> tuple[bool, bool]:
     document = json.loads(host.paths.traffic_state_file.read_text(encoding="utf-8"))
     return bool(document["blocked"]), bool(document["enforced"])
 
-def _xray_tags(host: _Host) -> list[str]:
-    config = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
+def _singbox_tags(host: _Host) -> list[str]:
+    config = json.loads(host.paths.singbox_config.read_text(encoding="utf-8"))
     return [str(inbound["tag"]) for inbound in config["inbounds"]]
 
 def _run_capturing_prompts(

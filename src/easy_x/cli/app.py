@@ -67,7 +67,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.27.0"
+DEFAULT_VERSION = "0.28.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -683,7 +683,6 @@ def _cmd_apply_cloud(
         )
         if aws_key_id is None and aws_secret is not None:
             aws_key_id = prompt_text(io, "AWS Access Key ID")
-    warnings: list[str] = []
     state = lifecycle.apply_cloud(
         container,
         cf_token=_env_secret(io, CF_TOKEN_ENV),
@@ -691,7 +690,6 @@ def _cmd_apply_cloud(
         aws_secret_access_key=aws_secret,
         confirm_takeover=partial(_confirm_dns_takeover, io),
         retry_zone_setting=partial(prompt_zone_setting_retry, io) if io.is_tty() else None,
-        on_warning=warnings.append,
     )
     if args.json:
         _write_json(
@@ -701,7 +699,6 @@ def _cmd_apply_cloud(
                 "cloudflare_zone_id": state.cloudflare_zone_id,
                 "cf_node_domain": state.cf_node_domain,
                 "aws_cloudfront_distribution_id": state.aws_cloudfront_distribution_id,
-                "warnings": warnings,
             },
         )
         return 0
@@ -718,7 +715,6 @@ def _cmd_apply_cloud(
             f"云端已收敛：{state.protocol.value}",
             f"Cloudflare Zone：{state.cloudflare_zone_id}",
             *domains,
-            *(f"警告：{warning}" for warning in warnings),
         ],
     )
     return 0
@@ -732,9 +728,7 @@ def _cmd_edit_sub(
     if args.config_file is None:
         if not io.is_tty():
             raise UserInputError("edit-sub 需要 --config-file，或在交互终端中直接运行")
-        state = StateStore(container.fs, container.paths).load_state(
-            allow_legacy_node_name_conflicts=True
-        )
+        state = StateStore(container.fs, container.paths).load_state()
         if not state.deploy_subscription:
             # 未部署订阅时没有可编辑的订阅面：先拒绝，不要先问一遍再报错。
             raise ConfigError("本机未部署订阅：需重新安装并选择部署订阅后才能编辑订阅")
@@ -1209,13 +1203,13 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_json(sub.add_parser("probe-log-apply", help="恢复 GFW 探针日志规则（开机单元调用）"))
     update_parser = _add_json(
         sub.add_parser(
-            "update-core", help="更新核心（Xray / sing-box 最新稳定版 + 固定版 Caddy）"
+            "update-core", help="更新核心（sing-box 最新稳定版 + 固定版 Caddy）"
         )
     )
     update_parser.add_argument("--arch", choices=("amd64", "arm64"))
     update_parser.add_argument(
         "--singbox-version",
-        help="（模式 4）指定 sing-box 稳定版用于回退或固定，如 v1.14.8",
+        help="指定 sing-box 稳定版用于回退或固定，如 v1.14.8",
     )
 
     upgrade_parser = _add_json(

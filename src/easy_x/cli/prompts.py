@@ -495,17 +495,15 @@ AWS_KEY_ID_ENV = "EASY_X_AWS_ACCESS_KEY_ID"
 AWS_SECRET_ENV = "EASY_X_AWS_SECRET_ACCESS_KEY"
 
 _MODE_DESCRIPTIONS: Mapping[ProtocolId, str] = {
-    ProtocolId.REALITY: "VLESS Reality 直连（单 443，无 CDN、无 AWS），仅需 Cloudflare Token",
+    ProtocolId.REALITY: (
+        "VLESS Reality 直连（sing-box，单 443，无 CDN、无 AWS），仅需 Cloudflare Token"
+    ),
     ProtocolId.REALITY_CLOUDFRONT: (
-        "VLESS Reality 直连 + CloudFront (WebSocket)，需 Cloudflare Token + AWS 密钥"
+        "VLESS Reality 直连 + CloudFront (sing-box WebSocket)，需 Cloudflare Token + AWS 密钥"
     ),
     ProtocolId.REALITY_CLOUDFLARE: (
-        "VLESS Reality 直连 + CloudFlare (XHTTP)，需 Cloudflare Token；"
-        "订阅内置 6 个固定大厂边缘节点"
-    ),
-    ProtocolId.REALITY_CLOUDFLARE_SINGBOX: (
         "VLESS Reality 直连 + CloudFlare (sing-box HTTPUpgrade)，需 Cloudflare Token；"
-        "单 443、无需 gRPC 开关，同时支持 sing-box / Mihomo / Base64 订阅"
+        "单 443，订阅内置 6 个固定大厂边缘节点"
     ),
 }
 

@@ -44,8 +44,8 @@ from tests.cli.support import (
     _run,
     _run_capturing_prompts,
     _seed_camouflage,
+    _singbox_tags,
     _subscription_document,
-    _xray_tags,
 )
 
 
@@ -227,7 +227,7 @@ def test_apply_reports_one_progress_line_per_step(tmp_path: Path) -> None:
         "已完成：流量计数规则\n",
         "已完成：GFW 探针日志规则\n",
         "已完成：重建代理配置\n",
-        "已完成：重启 easy_x-xray.service\n",
+        "已完成：重启 easy_x-singbox.service\n",
         "已完成：发布订阅并验收\n",
     ]
     # 进度走 io（生产环境为 stderr），stdout 只留最终结果，--json 输出不被污染。
@@ -246,23 +246,6 @@ def test_apply_cloud_converges_the_zone(tmp_path: Path) -> None:
     assert json.loads(out)["cloudflare_zone_id"] == "zone-1"
 
 
-def test_apply_cloud_reports_a_grpc_403_as_a_warning_instead_of_failing(
-    tmp_path: Path,
-) -> None:
-    host = _Host(tmp_path / "root")
-    host.state_store.save_state(_mode2_state())
-    host.runner.grpc_probe_status = 403
-
-    code, out, err = _run(
-        ["apply-cloud", "--json"],
-        host=host,
-        env={"EASY_X_CF_TOKEN": _CF_TOKEN},
-    )
-
-    # 严格 WAF 或未开 gRPC 不打红云端已收敛的部署：降级为告警，但必须真的回给调用方。
-    assert code == 0, err
-    warnings = json.loads(out)["warnings"]
-    assert warnings and "Network → gRPC" in warnings[0]
 
 
 def test_apply_cloud_waits_for_the_deployment_and_repairs_the_certificate(tmp_path: Path) -> None:
@@ -442,7 +425,7 @@ def test_apply_blocked_and_unblock_round_trip(tmp_path: Path) -> None:
     assert blocked_code == 0, blocked_err
     assert json.loads(blocked_out)["written_files"]
     assert _checkpoint(host) == (True, True)
-    assert _xray_tags(host) == ["vless-reality-in"]
+    assert _singbox_tags(host) == ["vless-reality-in"]
     assert "respond 503" in host.paths.caddy_config.read_text(encoding="utf-8")
 
     unblocked_code, unblocked_out, unblocked_err = _run(
@@ -452,7 +435,7 @@ def test_apply_blocked_and_unblock_round_trip(tmp_path: Path) -> None:
     assert unblocked_code == 0, unblocked_err
     assert json.loads(unblocked_out)["written_files"]
     assert _checkpoint(host) == (False, True)
-    assert _xray_tags(host) == ["vless-reality-in", "vless-cdn-in"]
+    assert _singbox_tags(host) == ["vless-reality-in", "vless-cdn-in"]
     caddyfile = host.paths.caddy_config.read_text(encoding="utf-8")
     assert "respond 503" not in caddyfile
     assert f"reverse_proxy 127.0.0.1:{PORT_LOCAL_CDN_BACKEND}" in caddyfile
@@ -479,7 +462,7 @@ def test_apply_blocked_refuses_mode_two_without_side_effects(tmp_path: Path) -> 
     assert unblock_out == ""
     assert "不使用 CDN 流量保护" in unblock_err
     assert not host.paths.traffic_state_file.exists()
-    assert not host.paths.xray_config.exists()
+    assert not host.paths.singbox_config.exists()
     assert not any(
         entry.startswith(("cloudflare.", "cloudfront.", "certbot.issue:"))
         for entry in host.calls.entries
@@ -627,22 +610,22 @@ def test_cdn_traffic_sync_records_a_checkpoint(tmp_path: Path) -> None:
     assert pending["enforced"] is False
 
 
-def test_update_core_installs_the_latest_xray_and_pinned_caddy(tmp_path: Path) -> None:
+def test_update_core_installs_the_latest_singbox_and_pinned_caddy(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_mode1_state())
     code, out, err = _run(["update-core", "--arch", "amd64", "--json"], host=host)
     assert code == 0, err
-    assert json.loads(out)["versions"] == ["2.11.9", "25.9.11"]
+    assert json.loads(out)["versions"] == ["2.11.9", "1.14.4"]
 
 
-def test_update_core_rejects_singbox_version_on_a_non_singbox_topology(tmp_path: Path) -> None:
+def test_update_core_accepts_singbox_version_on_every_topology(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_mode1_state())
     code, out, err = _run(
         ["update-core", "--singbox-version", "v1.14.8", "--json"], host=host
     )
-    assert code == 2, err
-    assert "不能指定 --singbox-version" in json.loads(out)["error"]
+    assert code == 0, err
+    assert json.loads(out)["versions"] == ["2.11.9", "1.14.8"]
 
 
 def test_upgrade_runs_the_installed_bootstrap_and_points_at_apply(tmp_path: Path) -> None:

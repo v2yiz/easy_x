@@ -10,7 +10,6 @@ import json
 import stat
 import tarfile
 import urllib.request
-import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -26,8 +25,6 @@ from easy_x.domain.constants import (
     CADDY_VERSION,
     SINGBOX_LATEST_RELEASE_API_URL,
     SINGBOX_RELEASE_BASE,
-    XRAY_LATEST_RELEASE_URL,
-    XRAY_RELEASE_BASE,
 )
 from easy_x.paths import PathLayout
 from easy_x.ports.system import CommandResult, HttpResponse
@@ -58,14 +55,6 @@ _LOW_MEMORY = {Path("/proc/meminfo"): "MemTotal:         512000 kB\n"}
 _SWAPS_HEADER = "Filename\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
 
 _NO_SWAP = {Path("/proc/swaps"): _SWAPS_HEADER}
-
-_XRAY_TAG = "v25.9.11"
-
-_XRAY_VERSION = "25.9.11"
-
-_XRAY_ASSET = "Xray-linux-64.zip"
-
-_XRAY_BASE = f"{XRAY_RELEASE_BASE}/{_XRAY_TAG}"
 
 """End-to-end tests for the local and system adapters (fake ports, isolated files)."""
 
@@ -253,40 +242,7 @@ def _installer(
 def _version_runner(output: str) -> _RecordingRunner:
     return _RecordingRunner(lambda argv: CommandResult(0, output, ""))
 
-def _zip_bytes(files: Mapping[str, bytes]) -> bytes:
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as bundle:
-        for name, payload in files.items():
-            bundle.writestr(name, payload)
-    return buffer.getvalue()
 
-def _zip_with_symlink(name: str) -> bytes:
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as bundle:
-        info = zipfile.ZipInfo(name)
-        info.external_attr = (stat.S_IFLNK | 0o777) << 16
-        bundle.writestr(info, "/etc/passwd")
-    return buffer.getvalue()
-
-def _xray_responses(
-    archive: bytes, *, dgst: bytes | None = None
-) -> dict[str, HttpResponse]:
-    digest = hashlib.sha256(archive).hexdigest()
-    document = (
-        dgst
-        if dgst is not None
-        else f"SHA2-256= {digest}\nSHA2-512= {'a' * 128}\n".encode()
-    )
-    return {
-        XRAY_LATEST_RELEASE_URL: HttpResponse(
-            200,
-            {},
-            b"",
-            f"https://github.com/XTLS/Xray-core/releases/tag/{_XRAY_TAG}",
-        ),
-        f"{_XRAY_BASE}/{_XRAY_ASSET}.dgst": HttpResponse(200, {}, document),
-        f"{_XRAY_BASE}/{_XRAY_ASSET}": HttpResponse(200, {}, archive),
-    }
 
 def _caddy_urls(arch: str) -> tuple[str, str]:
     base = f"{CADDY_RELEASE_BASE}/v{CADDY_VERSION}"

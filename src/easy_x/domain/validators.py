@@ -332,7 +332,6 @@ def validate_subscription_config(
     local_node_names: Collection[str] = (),
     *,
     cdn_group_forbidden_names: Collection[str] = (),
-    allow_reserved_node_names: bool = False,
 ) -> SubscriptionConfig:
     """Validate an external subscription document and build its immutable model."""
     if not isinstance(raw, Mapping):
@@ -472,7 +471,7 @@ def validate_subscription_config(
         lowered_name = node.name.lower()
         if len(node.name) > _LOCAL_NODE_NAME_MAX_LENGTH:
             raise ValidationError(f"nodes[{index}] name must be at most 64 characters")
-        if not allow_reserved_node_names and lowered_name in reserved_names:
+        if lowered_name in reserved_names:
             raise ValidationError(f"nodes[{index}] name is reserved: {node.name}")
         if lowered_name in local_names:
             raise ValidationError(f"nodes[{index}] name collides with a local node: {node.name}")

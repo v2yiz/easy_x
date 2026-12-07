@@ -41,9 +41,7 @@ from easy_x.domain.validators import (
 from easy_x.ports.cloud import DnsRecord
 from easy_x.renderers import (
     CamouflageArchetype,
-    RealityKeypair,
     parse_singbox_reality_keypair_output,
-    parse_xray_x25519_output,
     render_camouflage_site,
 )
 from easy_x.workflows._common import (
@@ -373,28 +371,14 @@ def run_install(
                 compared.append(
                     ("cf_origin_domain", identity.cf_origin_domain, request.cf_origin_domain)
                 )
-            # 模式 1 的 identity 从一开始就带全字段：saved 为空只可能是上次选了不部署订阅，
-            # 这时续装改选部署会让订阅域名绕过比对（建出的 DNS 记录无人认领），按不一致处理。
-            strict = spec.cdn_provider == "none"
             mismatched = [
-                name
-                for name, saved, current in compared
-                if saved != current and (strict or saved is not None)
+                name for name, saved, current in compared if saved != current
             ]
             if mismatched:
                 raise StateError(
                     f"安装身份与本次域名不一致（{', '.join(mismatched)}）；"
                     "请先执行 sudo easy_x cleanup-partial 回滚本机残留"
                 )
-            if (
-                identity.subscription_domain is None or identity.cf_origin_domain is None
-            ) and spec.cdn_provider == "cloudfront":
-                identity = replace(
-                    identity,
-                    subscription_domain=request.subscription_domain,
-                    cf_origin_domain=request.cf_origin_domain,
-                )
-                store.save_identity(identity)
         packages = [
             "ca-certificates",
             "certbot",
@@ -567,31 +551,18 @@ def run_install(
             progress = journal.record_local_step(progress, "core_services")
             container.core_installer.install_caddy(arch=request.arch)
             notify("已完成：Caddy 安装")
-            if spec.proxy_core == "sing-box":
-                container.core_installer.install_singbox(arch=request.arch)
-                notify("已完成：sing-box 安装")
-            else:
-                container.core_installer.install_xray(arch=request.arch)
-                notify("已完成：Xray 安装")
+            container.core_installer.install_singbox(arch=request.arch)
+            notify("已完成：sing-box 安装")
             # --- state document ---------------------------------------------------
             private_key: SecretStr | None = None
             if spec.direct_reality:
-                key_bin = paths.singbox_bin if spec.proxy_core == "sing-box" else paths.xray_bin
-                key_cmd = (
-                    [str(key_bin), "generate", "reality-keypair"]
-                    if spec.proxy_core == "sing-box"
-                    else [str(key_bin), "x25519"]
-                )
-                key_result = container.runner.run(key_cmd)
+                key_bin = paths.singbox_bin
+                key_result = container.runner.run([str(key_bin), "generate", "reality-keypair"])
                 if key_result.returncode != 0:
                     raise ExternalCommandError(
                         f"{key_bin} 生成 Reality 密钥失败，退出码 {key_result.returncode}"
                     )
-                keypair: RealityKeypair = (
-                    parse_singbox_reality_keypair_output(key_result.stdout)
-                    if spec.proxy_core == "sing-box"
-                    else parse_xray_x25519_output(key_result.stdout)
-                )
+                keypair = parse_singbox_reality_keypair_output(key_result.stdout)
                 private_key = keypair.private_key
                 identity = replace(
                     identity,
@@ -750,12 +721,8 @@ def run_install(
                     (
                         container.proxy_unit(state),
                         container.systemd.render_service_unit(
-                            description=f"easy_x {spec.proxy_core}",
-                            exec_start=(
-                                f"{paths.singbox_bin} run -c {paths.singbox_config}"
-                                if spec.proxy_core == "sing-box"
-                                else f"{paths.xray_bin} run -c {paths.xray_config}"
-                            ),
+                            description="easy_x sing-box",
+                            exec_start=f"{paths.singbox_bin} run -c {paths.singbox_config}",
                         ),
                     ),
                     (
@@ -767,7 +734,7 @@ def run_install(
                                 "--adapter caddyfile"
                             ),
                             runtime_directory="easy_x-caddy",
-                            # Caddy 优雅关闭会等在途 ws/xhttp 长流，而 Caddyfile 为了让这些流
+                            # Caddy 优雅关闭会等在途长流，而 Caddyfile 为了让这些流
                             # 不被掐已关掉空闲超时：不给上限就得等 systemd 的 90 秒 SIGKILL。
                             timeout_stop_sec=15,
                         ),
@@ -858,9 +825,7 @@ def run_install(
             verify_local_deployment(container, state, blocked=blocked)
             notify("已完成：本地部署校验")
             if request.verify_public:
-                verify_public_deployment(
-                    container, state, retry_zone_setting=retry_zone_setting
-                )
+                verify_public_deployment(container, state)
                 notify("已完成：公网部署校验")
             store.save_cf_token(request.cf_token)
             store.save_state(state)

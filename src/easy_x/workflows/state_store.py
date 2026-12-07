@@ -26,11 +26,8 @@ class StateStore:
         self._fs = fs
         self._paths = paths
 
-    def load_state(self, *, allow_legacy_node_name_conflicts: bool = False) -> State:
-        return State.from_json_dict(
-            self._read_json(self._paths.state_file, "state.json"),
-            allow_legacy_node_name_conflicts=allow_legacy_node_name_conflicts,
-        )
+    def load_state(self) -> State:
+        return State.from_json_dict(self._read_json(self._paths.state_file, "state.json"))
 
     def save_state(self, state: State) -> None:
         self._write_json(self._paths.state_file, state.to_json_dict(include_secrets=True))

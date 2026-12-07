@@ -313,47 +313,34 @@ class State:
         return payload
 
     @classmethod
-    def from_json_dict(
-        cls,
-        raw: Mapping[str, object],
-        *,
-        allow_legacy_node_name_conflicts: bool = False,
-    ) -> "State":
+    def from_json_dict(cls, raw: Mapping[str, object]) -> "State":
         # Local import keeps this module free of a models <-> validators import cycle.
         from easy_x.domain import validators as v
 
-        # deploy_subscription 后加：旧文档没有这个键时按“已部署订阅”读，不必升 schema。
-        raw = {"deploy_subscription": True, **raw}
         try:
             v.reject_unknown_keys(
                 raw, {field.name for field in fields(cls)}, "state document", error=StateError
             )
             if not isinstance(config_raw := _require(raw, "subscription_config"), Mapping):
                 raise TypeError("state key must be an object: subscription_config")
-            local_names: list[str] = []
-            cdn_group_forbidden: list[str] = []
             cf_node_prefix = _as_optional_str(raw, "cf_node_prefix")
             raw_direct_node_name = _as_optional_str(raw, "direct_node_name")
-            # 仅用于 edit-sub 读取升级前留下的旧 state.json：同时放行与本机节点名、
-            # 保留组名的历史冲突，新配置写入前仍走完整严格校验。
-            if not allow_legacy_node_name_conflicts:
-                local_names = [
-                    name
-                    for name in (cf_node_prefix, raw_direct_node_name)
-                    if name is not None
-                ]
-                if raw_direct_node_name is not None:
-                    cdn_group_forbidden.append(raw_direct_node_name)
-                if (
-                    cf_node_prefix is not None
-                    and get_topology(_as_str(raw, "protocol")).cdn_provider == "cloudflare"
-                ):
-                    # 模式 3 还会渲染固定大厂域节点：加载时同步拦截重名。
-                    fixed = [
-                        name for name, _domain in fixed_cdn_endpoints(cf_node_prefix)
-                    ]
-                    local_names.extend(fixed)
-                    cdn_group_forbidden.extend(fixed)
+            local_names = [
+                name
+                for name in (cf_node_prefix, raw_direct_node_name)
+                if name is not None
+            ]
+            cdn_group_forbidden: list[str] = (
+                [raw_direct_node_name] if raw_direct_node_name is not None else []
+            )
+            if (
+                cf_node_prefix is not None
+                and get_topology(_as_str(raw, "protocol")).cdn_provider == "cloudflare"
+            ):
+                # 模式 3 还会渲染固定大厂域节点：加载时同步拦截重名。
+                fixed = [name for name, _domain in fixed_cdn_endpoints(cf_node_prefix)]
+                local_names.extend(fixed)
+                cdn_group_forbidden.extend(fixed)
             return cls(
                 schema_version=_as_schema_version(raw, STATE_SCHEMA_VERSION),
                 protocol=get_topology(_as_str(raw, "protocol")).protocol,
@@ -369,7 +356,6 @@ class State:
                     config_raw,
                     local_node_names=local_names,
                     cdn_group_forbidden_names=cdn_group_forbidden,
-                    allow_reserved_node_names=allow_legacy_node_name_conflicts,
                 ),
                 mihomo_template_snapshot=_as_str(raw, "mihomo_template_snapshot"),
                 scheduled_reboot_enabled=v.parse_bool(

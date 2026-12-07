@@ -256,7 +256,7 @@ class SkylineManager:
         self.ensure_physical_fq()
         notify("已完成：应用 Skyline TCP 调优与 fq qdisc")
         notify("开始：准备 Skyline Speeder release（下载、校验、解包）")
-        # 与 Xray Core 一致：始终跟上游 latest，/releases/latest 会重定向到版本标签。
+        # 与 sing-box 一致：始终跟上游 latest，/releases/latest 会重定向到版本标签。
         latest = self._http.request("GET", SKYLINE_LATEST_RELEASE_URL, timeout=30.0)
         tag = latest.final_url.rstrip("/").rsplit("/", 1)[-1]
         if latest.status != 200 or _TAG_RE.fullmatch(tag) is None:

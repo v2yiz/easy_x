@@ -49,10 +49,11 @@ def test_state_rejects_cross_mode_field() -> None:
         State.from_json_dict(payload)
 
 
-def test_state_reads_a_legacy_document_as_deploying_the_subscription() -> None:
+def test_state_rejects_missing_deploy_subscription() -> None:
     payload = _topology_payload("reality")
     del payload["deploy_subscription"]
-    assert State.from_json_dict(payload).deploy_subscription is True
+    with pytest.raises(StateError):
+        State.from_json_dict(payload)
 
 
 def test_state_drops_the_subscription_domain_only_when_nothing_serves_it() -> None:

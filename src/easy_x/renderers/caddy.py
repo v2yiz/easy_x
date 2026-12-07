@@ -48,7 +48,7 @@ _SUB_MATCHERS = (
 )
 
 # Caddy 2.11.6+ 默认启用 1 分钟 read_body_idle / write_idle 流空闲超时，
-# 会强杀 XHTTP stream-up 静默超过 60s 的长流，显式置 -1s 关闭（保留 read_header 与 idle）。
+# 会强杀静默超过 60s 的代理长流，显式置 -1s 关闭（保留 read_header 与 idle）。
 # grace_period 5s：SIGTERM 后最多等 5 秒排空在途连接（默认无限，长流会让 Caddy 一直
 # 不退场，只能等 systemd 的 TimeoutStopSec 兜底 SIGKILL）。
 _GLOBAL_OPTIONS = (
@@ -146,11 +146,6 @@ _SUB_ABSENT_SNIPPETS: tuple[tuple[str, str], ...] = (
     ),
 )
 
-_PROXY_TARGETS: Mapping[str, str] = {
-    "ws": "reverse_proxy @",
-    "httpupgrade": "reverse_proxy @",
-    "xhttp": "reverse_proxy h2c://@",
-}
 
 _FORBIDDEN_SNIPPETS: tuple[tuple[str, str], ...] = (
     ("/easy_x-health", "Caddyfile 不得暴露健康检查端点"),
@@ -246,7 +241,7 @@ def render_caddyfile(
         address=addresses[1],
         cert_file=cdn_cert,
         key_file=cdn_key,
-        upstream=f"h2c://{upstream}" if spec.cdn_transport == "xhttp" else upstream,
+        upstream=upstream,
     )
     return "\n".join(lines)
 
@@ -333,11 +328,10 @@ def _guarded_site(
             lines += _render_template(_SUB_ROUTE_UNAVAILABLE, values)
         else:
             lines += _render_template(_SUB_ROUTE_MATCHERS, values)
-            lines += _singbox_handler("@easy_x_sub_singbox_flag", state, spec, indent)
+            lines += _singbox_handler("@easy_x_sub_singbox_flag", state, indent)
             lines += _mihomo_handler("@easy_x_sub_yaml_flag", state, indent)
             lines += _base64_handler("@easy_x_sub_base64_flag", indent)
-            if spec.proxy_core == "sing-box":
-                lines += _singbox_handler("@easy_x_sub_singbox_ua", state, spec, indent)
+            lines += _singbox_handler("@easy_x_sub_singbox_ua", state, indent)
             lines += _mihomo_handler("@easy_x_sub_yaml_ua", state, indent)
             lines += _base64_handler(None, indent)
             lines += _render_template(_SUB_ROUTE_TAIL, values)
@@ -359,7 +353,9 @@ def _camouflage_routes(paths: CaddyPaths, indent: str) -> list[str]:
         f'{indent}header X-Content-Type-Options "nosniff"',
         f'{indent}header Referrer-Policy "same-origin"',
         f"{indent}@easy_x_camo_dotfiles path */.*",
-        f"{indent}respond @easy_x_camo_dotfiles 404",
+        f"{indent}handle @easy_x_camo_dotfiles {{",
+        f"{indent}\trespond 404",
+        f"{indent}}}",
         f"{indent}@easy_x_camo_auth {{",
         f"{indent}\tmethod POST",
         f"{indent}\tpath /login /api/auth/login",
@@ -381,9 +377,13 @@ def _camouflage_routes(paths: CaddyPaths, indent: str) -> list[str]:
         f"{indent}\tmethod GET HEAD",
         f"{indent}\tpath /favicon.ico",
         f"{indent}}}",
-        f"{indent}respond @easy_x_camo_favicon 204",
+        f"{indent}handle @easy_x_camo_favicon {{",
+        f"{indent}\trespond 204",
+        f"{indent}}}",
         f"{indent}@easy_x_camo_bad_method not method GET HEAD",
-        f"{indent}respond @easy_x_camo_bad_method 405",
+        f"{indent}handle @easy_x_camo_bad_method {{",
+        f"{indent}\trespond 405",
+        f"{indent}}}",
         f"{indent}handle {{",
         f"{indent}\trespond 404",
         f"{indent}}}",
@@ -394,16 +394,8 @@ def _cel_list(values: tuple[str, ...]) -> str:
     return ",".join(f"'{value}'" for value in values)
 
 
-def _singbox_handler(
-    matcher: str, state: State, spec: TopologySpec, indent: str
-) -> list[str]:
+def _singbox_handler(matcher: str, state: State, indent: str) -> list[str]:
     body = f"{indent}\t\t"
-    if spec.proxy_core != "sing-box":
-        return [
-            f"{body}handle {matcher} {{",
-            f"{body}\trespond 503",
-            f"{body}}}",
-        ]
     return [
         f"{body}handle {matcher} {{",
         f'{body}\theader Content-Type "application/json; charset=utf-8"',
@@ -501,22 +493,11 @@ def validate_caddyfile(
             normalized = " ".join(subscription.split())
             for snippet, message in (*_SUB_BLOCK_SNIPPETS, *_NORMALIZED_SUB_SNIPPETS):
                 _expect(snippet in subscription or snippet in normalized, message)
-            if spec.proxy_core == "sing-box":
-                for target in _SINGBOX_REWRITE_TARGETS:
-                    _expect(
-                        f"/{target}" in subscription,
-                        f"订阅处理器缺少 sing-box 重写目标：/{target}",
-                    )
-            else:
-                for target in _SINGBOX_REWRITE_TARGETS:
-                    _expect(
-                        f"/{target}" not in subscription,
-                        f"非 sing-box 模式不得暴露：/{target}",
-                    )
-            _expect(
-                "@easy_x_sub_ios" not in subscription and "mihomo-ios" not in subscription,
-                "Caddyfile 不得保留已移除的 iOS 订阅分支",
-            )
+            for target in _SINGBOX_REWRITE_TARGETS:
+                _expect(
+                    f"/{target}" in subscription,
+                    f"订阅处理器缺少 sing-box 重写目标：/{target}",
+                )
             for snippet, message in _SUB_ABSENT_SNIPPETS:
                 _expect(snippet not in normalized, message)
         else:
@@ -537,9 +518,7 @@ def validate_caddyfile(
             f"@easy_x_vless path {state.vless_path} {state.vless_path}/*" in origin,
             "Caddyfile 的 CDN 路径必须同时匹配基路径与子路径",
         )
-        proxy_target = _PROXY_TARGETS[spec.cdn_transport].replace(
-            "@", f"127.0.0.1:{PORT_LOCAL_CDN_BACKEND}"
-        )
+        proxy_target = f"reverse_proxy 127.0.0.1:{PORT_LOCAL_CDN_BACKEND}"
         _expect((proxy_target in origin) != blocked, "阻断状态与反向代理目标不一致")
         if blocked:
             _expect("respond 503" in origin, "阻断态缺少 503")
@@ -555,10 +534,25 @@ def validate_caddyfile(
         else 2
     )
     _expect(content.count("bind 127.0.0.1") == sites, "回环站点数量与拓扑不一致")
-    _expect(
-        ("h2c://" in content) == (spec.cdn_transport == "xhttp" and not blocked),
-        "h2c 反向代理与拓扑传输不一致",
+    _expect("h2c://" not in content, "Caddyfile 不得使用已下线的 h2c 反向代理")
+    # 伪装站各分支必须以互斥 handle 块排在兜底 404 之前，避免 Caddy 默认指令序吞掉 204/405。
+    camo_order = (
+        "handle @easy_x_camo_dotfiles { respond 404 }",
+        "handle @easy_x_camo_auth {",
+        "handle @easy_x_camo_page { file_server }",
+        "handle @easy_x_camo_favicon { respond 204 }",
+        "handle @easy_x_camo_bad_method { respond 405 }",
+        "handle { respond 404 }",
     )
+    # 按 matcher 定义切段：每个伪装站里 @easy_x_camo_dotfiles 出现两次（定义 + handle），
+    # 直接按标识符切会把每段拆成两半，段数与站点数永远对不上。
+    camo_sections = content.split("@easy_x_camo_dotfiles path */.*")[1:]
+    _expect(len(camo_sections) == sites, "Caddyfile 伪装站路由数量与站点数量不一致")
+    for section in camo_sections:
+        normalized_camo = " ".join(section.split())
+        positions = [normalized_camo.find(snippet) for snippet in camo_order]
+        _expect(all(pos >= 0 for pos in positions), "伪装站缺少必需的互斥 handle 分支")
+        _expect(positions == sorted(positions), "伪装站兜底 404 不得排在 204/405 守卫之前")
 
 
 def _block(content: str, marker: str) -> str:

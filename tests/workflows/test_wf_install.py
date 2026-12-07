@@ -63,8 +63,7 @@ def test_install_every_topology_end_to_end(tmp_path: Path, protocol: ProtocolId)
 
     assert host.paths.caddy_config.exists()
     assert host.container.proxy_config_path(result.state).exists()
-    expected_products = 6 if get_topology(protocol).proxy_core == "sing-box" else 4
-    assert len(_subscription_products(host)) == expected_products
+    assert len(_subscription_products(host)) == 6
     assert (host.paths.systemd_dir / "easy_x-caddy.service").exists()
     assert (host.paths.systemd_dir / host.container.proxy_unit(result.state)).exists()
     if protocol is ProtocolId.REALITY_CLOUDFRONT:
@@ -217,7 +216,7 @@ def test_install_rejects_unsafe_cloudflare_preflight(tmp_path: Path) -> None:
 
 def test_install_rolls_back_local_steps_without_touching_the_cloud(tmp_path: Path) -> None:
     host = _Host(tmp_path)
-    host.cores.fail_on.add("xray")
+    host.cores.fail_on.add("sing-box")
     with pytest.raises(ExternalCommandError):
         _install(host, ProtocolId.REALITY_CLOUDFRONT)
     assert not host.paths.state_file.exists()
@@ -317,6 +316,10 @@ def test_install_resumes_a_crashed_identity(tmp_path: Path) -> None:
             cf_node_domain="node.example.com",
             vless_uuid=_RESUME_UUID,
             vless_path="/resumed",
+            direct_domain="direct.example.com",
+            reality_short_id="abcd1234",
+            subscription_domain="sub.example.com",
+            cf_origin_domain="origin.example.com",
         )
     )
     host.state_store.save_progress(_progress(protocol, ()))
@@ -345,7 +348,7 @@ def test_install_enables_caddy_with_runtime_directory(tmp_path: Path) -> None:
     assert "RuntimeDirectory=easy_x-caddy" in caddy_unit
     # 优雅关闭等长流，不设上限就只能等 systemd 的 90 秒 SIGKILL。
     assert "TimeoutStopSec=15" in caddy_unit
-    assert ("systemctl", "enable", "--now", "easy_x-xray.service") in host.runner.calls
+    assert ("systemctl", "enable", "--now", "easy_x-singbox.service") in host.runner.calls
     assert ("systemctl", "enable", "--now", "easy_x-caddy.service") in host.runner.calls
 
 
@@ -413,27 +416,6 @@ def test_install_resume_rejects_changed_used_domains(tmp_path: Path) -> None:
     host.state_store.save_progress(_progress(protocol, ()))
     with pytest.raises(StateError, match="cleanup-partial"):
         _install(host, protocol, subscription_domain="other.example.com")
-
-
-def test_install_resume_accepts_a_legacy_identity_without_cloudfront_domains(
-    tmp_path: Path,
-) -> None:
-    host = _Host(tmp_path)
-    protocol = ProtocolId.REALITY_CLOUDFRONT
-    host.state_store.save_identity(
-        InstallIdentity(
-            protocol=protocol,
-            cf_zone="example.com",
-            cf_node_domain="node.example.com",
-            vless_uuid=_RESUME_UUID,
-            vless_path="/resumed",
-            direct_domain="direct.example.com",
-            reality_short_id="abcd1234",
-        )
-    )
-    host.state_store.save_progress(_progress(protocol, ()))
-    result = _install(host, protocol)
-    assert result.state.vless_uuid == _RESUME_UUID
 
 
 def test_install_resume_allows_a_mode_one_node_domain_change(tmp_path: Path) -> None:
@@ -524,7 +506,7 @@ def test_install_migrates_a_non_socket_ssh_port(tmp_path: Path) -> None:
 def test_install_rollback_keeps_the_initialized_host(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _init(host, ssh_port=22222)
-    host.cores.fail_on.add("xray")
+    host.cores.fail_on.add("sing-box")
 
     with pytest.raises(ExternalCommandError):
         _install(host, ProtocolId.REALITY_CLOUDFRONT)
@@ -661,7 +643,7 @@ def test_install_rejects_conflicting_init_options_on_initialized_host(tmp_path: 
     assert not host.paths.state_file.exists()
 
 
-def test_install_mode4_singbox_wires_unit_caddy_check_and_warnings(tmp_path: Path) -> None:
+def test_install_mode3_singbox_wires_unit_caddy_check_and_warnings(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     sub_cfg = SubscriptionConfig(
         allowed_tokens={"alice": SecretStr("alice-token-1234")},
@@ -677,7 +659,7 @@ def test_install_mode4_singbox_wires_unit_caddy_check_and_warnings(tmp_path: Pat
     )
     result = _install(
         host,
-        ProtocolId.REALITY_CLOUDFLARE_SINGBOX,
+        ProtocolId.REALITY_CLOUDFLARE,
         subscription_config=sub_cfg,
     )
 
@@ -685,7 +667,6 @@ def test_install_mode4_singbox_wires_unit_caddy_check_and_warnings(tmp_path: Pat
     assert unit_file.exists()
     unit_text = unit_file.read_text(encoding="utf-8")
     assert f"{host.paths.singbox_bin} run -c {host.paths.singbox_config}" in unit_text
-    assert not (host.paths.systemd_dir / "easy_x-xray.service").exists()
     assert _subscription_products(host) == [
         "base64-all.txt",
         "base64.txt",
@@ -709,12 +690,12 @@ def test_install_mode4_singbox_wires_unit_caddy_check_and_warnings(tmp_path: Pat
     assert any("ext-xhttp" in warning and "xhttp" in warning for warning in result.warnings)
 
 
-def test_install_mode4_singbox_check_failure_aborts_and_rolls_back(tmp_path: Path) -> None:
+def test_install_mode3_singbox_check_failure_aborts_and_rolls_back(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     host.runner.fail_matches.append("sing-box check -c")
 
     with pytest.raises(ConfigError, match="sing-box check"):
-        _install(host, ProtocolId.REALITY_CLOUDFLARE_SINGBOX)
+        _install(host, ProtocolId.REALITY_CLOUDFLARE)
 
     assert not host.paths.state_file.exists()
     assert not host.paths.singbox_config.exists()
