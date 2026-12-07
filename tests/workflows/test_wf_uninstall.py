@@ -23,11 +23,14 @@ from tests.workflows.support import (
 def test_uninstall_cleans_cloud_then_local(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.cloudfront.calls.clear()
     report = uninstall.run_uninstall(
         host.container,
         aws_access_key_id=_AWS_KEY,
         aws_secret_access_key=SecretStr(_AWS_SECRET),
     )
+    # uninstall 只保下限：不跟随最新，CLI 准备先于任何 AWS 业务调用。
+    assert host.cloudfront.calls[0] == "ensure_cli_version:False"
     assert report.cloud_errors == ()
     assert any(entry.startswith("cloudflare:dns:") for entry in report.cloud_deleted)
     assert any(entry.startswith("aws:cloudfront:") for entry in report.cloud_deleted)

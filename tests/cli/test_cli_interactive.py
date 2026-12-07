@@ -375,9 +375,10 @@ def test_install_interactive_cloudfront_accepts_all_defaults_and_autogenerates_o
     ]
     init_end = progress.index("已完成：服务器初始化\n")
     assert progress[init_end - 1] == "已完成：复核主机基线\n"
-    assert progress[init_end + 1 : init_end + 4] == [
+    assert progress[init_end + 1 : init_end + 5] == [
         "开始：系统依赖安装\n",
         "已完成：系统依赖安装\n",
+        "已完成：AWS CLI v2 就绪（aws-cli/2.36.12）\n",
         "已完成：Cloudflare 区域校验\n",
     ]
 

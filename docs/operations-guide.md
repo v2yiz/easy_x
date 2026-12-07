@@ -8,10 +8,10 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.30.1 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.31.0 # 锁定到指定发版 tag
 ```
 
-`upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐前，请先按 [前置准备手册](preparation-guide.md#3-aws-凭证准备模式-3) 安装官方 AWS CLI v2 ≥ `2.36.12` 并补齐 IAM 权限，再执行 `sudo easy_x apply-cloud`）。
+`upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐时，执行 `sudo easy_x apply-cloud` 会自动安装或跟随最新官方 AWS CLI v2 并校验版本，补齐 IAM 权限后即可收敛）。
 
 启动器缺失或需独立更新时，直接运行 `bootstrap.sh`：
 
@@ -149,7 +149,7 @@ sudo easy_x edit-sub --config-file sub.json     # 仅从 JSON 文件更新订阅
 
 - **计量口径**：通过 iptables `mangle` 统计回环 `127.0.0.1:10086` 下行字节。为与客户端 `subscription-userinfo` 的二进制显示口径一致，默认阈值设为 `100 GiB`（约 `107.4 GB`，略高于套餐十进制 `100 GB` 基准）；由于 Flat-Rate Free 套餐无超额计费，略微超过 `100 GB` 不会产生额外费用（按 UTC 自然月累计至 `/var/lib/easy_x/cdn-traffic.json`，请求次数由套餐 100 万次月度配额覆盖）。
 - **订阅流量头**：定时同步 `/etc/easy_x/caddy/subscription-userinfo`，客户端自动展示当月已用流量与下月 1 日重置时间。
-- **熔断与恢复**：达阈值后自动移除 sing-box CDN 入站并将 CDN 路径设为 `503`（直连与伪装站保持正常）；次月 UTC 零点自动清零恢复。存量节点升级后先安装官方 AWS CLI v2 ≥ `2.36.12` 并补齐 IAM 权限，再执行 `sudo easy_x apply-cloud` 将高于 `100 GiB` 的旧上限收敛至 `100 GiB` 并绑定 Flat-Rate Free 套餐（若当月已用超 `100 GiB` 会随即触发熔断，次月 UTC 零点自动恢复）。因瞬时计数异常触发熔断时，确认配额未满后执行 `sudo easy_x apply --unblock` 恢复。
+- **熔断与恢复**：达阈值后自动移除 sing-box CDN 入站并将 CDN 路径设为 `503`（直连与伪装站保持正常）；次月 UTC 零点自动清零恢复。存量节点升级后执行 `sudo easy_x apply-cloud`（自动安装或跟随最新官方 AWS CLI v2）并补齐 IAM 权限，即可将高于 `100 GiB` 的旧上限收敛至 `100 GiB` 并绑定 Flat-Rate Free 套餐（若当月已用超 `100 GiB` 会随即触发熔断，次月 UTC 零点自动恢复）。因瞬时计数异常触发熔断时，确认配额未满后执行 `sudo easy_x apply --unblock` 恢复。
 - **卸载与重装**：`uninstall` 保留 `/var/lib/easy_x/cdn-traffic.json` 以延续同月账本，同月重装若已达上限会直接按熔断态发布，跨月自动归零；确认配额未满却被旧账本拦住时，删除该文件后执行 `sudo easy_x apply`。
 - **状态查看**：执行 `sudo easy_x status` 查看 `traffic_usage`（`enforced: false` 时执行 `sudo easy_x cdn-traffic-sync` 或 `sudo easy_x apply` 收敛）。
 
@@ -163,11 +163,11 @@ sudo easy_x uninstall
 
 按「云端资源 → 本机节点组件」顺序幂等清理，并保留主机初始化基线（Swap、sysctl、Skyline、SSH 端口、Fail2ban、UFW 基线与 `host-init.json`）以及用户自定义伪装站文件，卸载后可直接重新安装。
 
-模式 3 需提供 AWS 凭据（环境变量或交互输入），且主机需装好 AWS CLI v2 ≥ `2.36.12`（取消订阅依赖 `pricing-plan-manager`；版本不足时会跳过云端清理并保留 `state.json`）。`uninstall` 会按序取消 Flat-Rate Free 订阅、解绑并删除分发，随后复核清理本节点作用域内的受管 WAF Web ACL（清理失败会保留 `state.json` 供重跑，避免遗留按量计费的孤儿 ACL）并删除 ACM 证书；无本地状态时的孤儿 ACL 由 `purge-cloud` 统一清理。
+模式 3 需提供 AWS 凭据（环境变量或交互输入），主机上的 AWS CLI v2 由 `easy_x` 自动准备：`uninstall` 复用已达标版本，缺失或低于 `2.36.12` 时自动安装（取消订阅依赖 `pricing-plan-manager`；准备失败时会跳过云端清理并保留 `state.json`）。`uninstall` 会按序取消 Flat-Rate Free 订阅、解绑并删除分发，随后复核清理本节点作用域内的受管 WAF Web ACL（清理失败会保留 `state.json` 供重跑，避免遗留按量计费的孤儿 ACL）并删除 ACM 证书；无本地状态时的孤儿 ACL 由 `purge-cloud` 统一清理。
 
 ### 7.2 独立云端清理（`purge-cloud`）
 
-VPS 已销毁或无本地状态时，清理归属 `easy_x` 的 Cloudflare 与作用域内 CloudFront / ACM / 孤儿受管 WAF Web ACL 资源（清理 AWS 资源同样需要 AWS CLI v2 ≥ `2.36.12`；`--zone` 会自动携带该 Zone 下命中分发的别名清理对应 WAF ACL，若分发已被手工删除仅剩孤儿 WAF ACL，请把 `--domain <订阅域名>` 与 `--zone` 一起用，或使用 `--all`）：
+VPS 已销毁或无本地状态时，清理归属 `easy_x` 的 Cloudflare 与作用域内 CloudFront / ACM / 孤儿受管 WAF Web ACL 资源（清理 AWS 资源共用同一套 AWS CLI v2 自动准备流程，下限 `2.36.12`；`--zone` 会自动携带该 Zone 下命中分发的别名清理对应 WAF ACL，若分发已被手工删除仅剩孤儿 WAF ACL，请把 `--domain <订阅域名>` 与 `--zone` 一起用，或使用 `--all`）：
 
 ```bash
 sudo easy_x purge-cloud --zone example.com --domain node.example.com --yes
@@ -203,4 +203,4 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 | **订阅返回 403 / 404** | 403 核对 Token，404 核对路径（`/subscribe` 或 `/sub`），执行 `sudo easy_x show` 获取正确链接。 |
 | **`apply-cloud` 公网验收失败** | 先执行 `sudo easy_x apply` 确认本机服务与证书正常，再重跑 `sudo easy_x apply-cloud`；未部署订阅时公网探针会请求 `POST /__easy_x_404_check__`（返回 `405` 说明 CDN 未注入源站头），若开启 Cloudflare WAF / Bot Fight Mode 请放行 `/__easy_x_404_check__`，部署订阅时请一并放行 `/subscribe`、`/sub`（避免 WAF 的 `403` 掩盖 Token 守卫校验）。 |
 | **CloudFront 部署等待超时** | AWS 边缘队列繁忙所致，稍后重跑 `sudo easy_x apply-cloud` 即可幂等继续。 |
-| **Flat-Rate Free 订阅或卸载/清理失败** | 确认远端主机已安装 AWS CLI v2 ≥ `2.36.12`（安装、更新、`uninstall` 与 `purge-cloud` 取消订阅均依赖 `pricing-plan-manager`），IAM 策略 `EasyXCloudFrontPolicy` 包含 `CloudFrontFlatRateWaf` 与 `CloudFrontFlatRateSubscription`，且账号已升级为标准付费计划并有可用 Free 套餐名额（单账号上限 3 个）；安装阶段订阅失败时本机改动会自动回滚，已建云资源保留（可直接重装续用或 `purge-cloud` 清理）；若仅卸载/清理时 WAF 删除失败，请核对 `cloudfront:ListDistributionsByWebACLId` 权限。 |
+| **Flat-Rate Free 订阅或卸载/清理失败** | 先确认 `aws --version` 输出 ≥ `2.36.12` 且 `/usr/local/bin/aws` 优先（自动安装日志会说明失败步骤，常见原因是 `awscli.amazonaws.com` 不可达、磁盘不足临时峰值约 400 MB 或 `PATH` 里 `/usr/bin/aws` 旧版抢先）；IAM 策略 `EasyXCloudFrontPolicy` 包含 `CloudFrontFlatRateWaf` 与 `CloudFrontFlatRateSubscription`，且账号已升级为标准付费计划并有可用 Free 套餐名额（单账号上限 3 个）；安装阶段订阅失败时本机改动会自动回滚，已建云资源保留（可直接重装续用或 `purge-cloud` 清理）；若仅卸载/清理时 WAF 删除失败，请核对 `cloudfront:ListDistributionsByWebACLId` 权限。 |

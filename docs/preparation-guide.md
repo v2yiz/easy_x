@@ -62,23 +62,26 @@
 
 ### 2.1 权限明细
 
-遵循最小权限原则，将作用域限定到目标 Zone（`Specific zone`）：
+遵循最小权限原则，只授权目标 Zone（Zone policy 的 `Include` + 指定域名）：
 
-| 权限项 | 适用模式 | 作用 |
+| 权限项（控制台名称） | 适用模式 | 作用 |
 | :--- | :--- | :--- |
-| `Zone / Zone / Read` | 全模式 (1–4) | 读取目标 Zone 状态与 ID |
-| `DNS / Zone / Edit` | 全模式 (1–4) | 管理 A、CNAME、NS 及证书验证记录 |
-| `Zone Settings / Zone / Read` | 模式 2 / 4 | 校验 Zone SSL/TLS 为 `Full (strict)` |
-| `Transform Rules / Zone / Edit` | 模式 2 / 4 | 配置 `X-Easy-X-Origin-Key` 请求头规则 |
+| `Zone Read` | 全模式 (1–4) | 读取目标 Zone 状态与 ID |
+| `DNS Edit` | 全模式 (1–4) | 管理 A、CNAME 及证书验证（TXT）记录 |
+| `Zone Settings Read` | 模式 2 / 4 | 校验 Zone SSL/TLS 为 `Full (strict)` |
+| `Transform Rules Edit` | 模式 2 / 4 | 配置 `X-Easy-X-Origin-Key` 请求头规则 |
+
+权限项名称取自 Cloudflare 官方 [API token permissions](https://developers.cloudflare.com/fundamentals/api/reference/permissions/)。在控制台权限选择框里直接搜索这些名称（如 `Transform Rules`）即可；分组标题（如 `DNS & Zones`、`Rules & Configuration`）随控制台版本变化，只影响归类，不影响勾选项。
 
 Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc/easy_x/cloudflare.token`。
 
 ### 2.2 创建步骤
 
-1. 登录 [Cloudflare 控制台](https://dash.cloudflare.com/)，进入 **My Profile → API Tokens → Create Token**。
-2. 选择 **Start with a Zone policy**（或 **Create Custom Token**）。
-3. **Zone Resources** 选择 `Include → Specific zone → 目标域名`。
-4. 按上表勾选对应模式的权限项，点击 **Continue to summary** 创建并妥善保存。
+1. 登录 [Cloudflare 控制台](https://dash.cloudflare.com/)，进入 **My Profile → API Tokens → Create token**（新版控制台路径为 **Manage account → Settings → User settings → API credentials → API tokens**）。
+2. 选择 **Start from scratch**，再选 **Start with a Zone policy**。
+3. 在 **Include** 下只选目标域名（旧版界面为 **Zone Resources → Specific zone**）；不要选 **All zones** 或 **All zones from an account**。
+4. 按上表搜索并勾选对应模式的权限项（可一次选中多个）。
+5. 点击 **Continue to summary** 核对目标 Zone 与权限，再点 **Create token**；token secret 只显示一次，立即复制妥善保存。
 
 ![Cloudflare Token Zone policy 配置示意图](img/cloudflare/cloudflare-api-token-easy-x.svg)
 
@@ -95,18 +98,9 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
 
 > [!IMPORTANT]
 > - **账号资格**：需使用具备 Flat-Rate 套餐资格的正式计费 AWS 账号（新号 AWS Free Tier 期间暂不支持开通 Flat-Rate 套餐），单账号支持最多 3 个 CloudFront Free 套餐。
-> - **主机 AWS CLI**：远端主机需提前安装官方 **AWS CLI v2 ≥ `2.36.12`**（内置 `pricing-plan-manager` 子命令），并确保 `/usr/local/bin/aws` 优先于系统自带的旧版 v1；安装与 `apply-cloud` 会前置校验版本。
+> - **主机 AWS CLI**：无需手工安装。`easy_x` 在模式 3 的 `install` 与 `apply-cloud` 中自动安装官方 **AWS CLI v2 ≥ `2.36.12`**（内置 `pricing-plan-manager` 子命令），按内嵌的固定指纹 AWS 公钥校验官方安装脚本签名，并跟随官方最新版；`uninstall` 与 `purge-cloud` 只要求不低于该下限。
 
-在远端主机安装官方 AWS CLI v2 并自检版本（`x86_64` 示例，`arm64` 将链接中的 `x86_64` 改为 `aarch64`）：
-
-```bash
-sudo apt-get update && sudo apt-get install -y curl ca-certificates unzip
-sudo apt-get remove -y awscli || true
-rm -rf /tmp/aws /tmp/awscliv2.zip
-curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
-unzip -oq /tmp/awscliv2.zip -d /tmp && sudo /tmp/aws/install --update
-hash -r && aws --version   # 确认输出 aws-cli/2.36.12 或更高版本
-```
+安装与升级均自动完成，不需要在主机上手动执行命令。需要自检时，安装完成后运行 `aws --version`，输出 `aws-cli/2.36.12` 或更高即可（`/usr/local/bin/aws` 应优先于系统自带的旧版 v1）。
 
 ### 3.1 注册与登录
 

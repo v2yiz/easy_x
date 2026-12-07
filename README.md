@@ -11,7 +11,7 @@
 
 ## 开始前准备
 
-- **主机环境**：全新 Debian 12/13 或 Ubuntu 22.04/24.04/26.04 LTS，具备公网 IPv4 与 `root` 权限；云安全组放行 SSH 与 TCP `443`；模式 3 需提前安装官方 **AWS CLI v2 ≥ `2.36.12`**（`aws --version` 自检，安装步骤见 [前置准备手册](docs/preparation-guide.md#3-aws-凭证准备模式-3)）。
+- **主机环境**：全新 Debian 12/13 或 Ubuntu 22.04/24.04/26.04 LTS，具备公网 IPv4 与 `root` 权限；云安全组放行 SSH 与 TCP `443`；模式 3 的官方 **AWS CLI v2 ≥ `2.36.12`** 由 `easy_x` 自动安装，无需手工准备（`install` 与 `apply-cloud` 跟随官方最新版，安装脚本经内嵌固定指纹公钥验签）。
 - **域名**：1 个托管于 Cloudflare 的根域名，部署时使用其一级子域名。
 - **云端凭据**：Cloudflare API Token（全模式）；AWS IAM 密钥（模式 3）。权限明细见 [前置准备手册](docs/preparation-guide.md)。
 

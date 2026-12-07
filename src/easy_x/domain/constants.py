@@ -76,6 +76,13 @@ CADDY_SHA512: Mapping[str, str] = {
     ),
 }
 
+# 模式 3 自动安装官方 AWS CLI v2：脚本与其签名同源，公钥钉死在仓库内嵌的 armored 公钥上。
+AWS_CLI_MIN_VERSION = (2, 36, 12)
+AWS_CLI_INSTALL_SCRIPT_URL = "https://awscli.amazonaws.com/v2/install.sh"
+AWS_CLI_INSTALL_SCRIPT_SIG_URL = f"{AWS_CLI_INSTALL_SCRIPT_URL}.sig"
+# 带空格写入：运行时去掉空格再与 gpg 报告的指纹比较，连续十六进制串在日志里会被改写。
+AWS_CLI_PGP_FINGERPRINT = "FB5D B77F D5C1 18B8 0511 ADA8 A631 0ACC 4672 475C"
+
 ZABBLY_KEY_URL = "https://pkgs.zabbly.com/key.asc"
 ZABBLY_KEY_FINGERPRINT = "4EFC590696CB15B87C73A3AD82CC8797C838DCFD"
 ZABBLY_REPOSITORY_URL = "https://pkgs.zabbly.com/kernel/stable"

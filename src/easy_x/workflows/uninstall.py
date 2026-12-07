@@ -111,9 +111,9 @@ def run_uninstall(
         aws_ok = spec.cdn_provider == "cloudfront" and credentials is not None
         if aws_ok:
             try:
-                container.cloudfront.verify_cli_version()
+                container.cloudfront.ensure_cli_version(follow_latest=False, on_step=on_step)
             except CloudApiError as exc:
-                errors.append(f"aws:cli 版本校验失败：{exc}")
+                errors.append(f"aws:cli 准备失败：{exc}")
                 aws_ok = False
         if aws_ok and credentials is not None and distribution_id is not None:
             notify(

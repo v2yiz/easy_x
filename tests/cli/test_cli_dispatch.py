@@ -273,7 +273,7 @@ def test_apply_cloud_waits_for_the_deployment_and_repairs_the_certificate(tmp_pa
     assert code == 0, err or out
     entries = host.calls.entries
     # 证书以云上现状为准：先校验 AWS CLI v2，旧 ARN 不存在时重领、写回验证记录并等签发。
-    assert entries.index("cloudfront.verify_cli_version") < entries.index("cloudfront.acm")
+    assert entries.index("cloudfront.ensure_cli_version") < entries.index("cloudfront.acm")
     assert "cloudflare.upsert:_validate.sub.example.com" in entries
     assert entries.index("cloudfront.wait_acm") < entries.index("cloudfront.ensure_distribution")
     # 收敛后必须等 CloudFront 部署完成，再绑定 Flat-Rate Free 套餐。
@@ -610,7 +610,7 @@ def test_purge_cloud_refuses_aws_cleanup_when_the_cli_is_too_old(tmp_path: Path)
 
     assert code == 6, err_stream.getvalue()
     payload = json.loads(out_stream.getvalue())
-    assert any("aws:cli 版本校验失败" in entry for entry in payload["errors"])
+    assert any("aws:cli 准备失败" in entry for entry in payload["errors"])
     assert "cloudfront.list" not in host.calls.entries
     assert "cloudfront.delete_orphan_web_acls" not in host.calls.entries
 

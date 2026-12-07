@@ -166,7 +166,7 @@ class ServiceContainer:
             lock=FlockLockProvider(),
             clock=clock,
             cloudflare=CloudflareAdapter(http),
-            cloudfront=AwsCloudFrontAdapter(runner, clock),
+            cloudfront=AwsCloudFrontAdapter(runner, clock, work_root=resolved_paths.var_lib_dir),
             certbot=CertbotAdapter(runner, fs, letsencrypt_dir=resolved_paths.letsencrypt_dir),
         )
 

@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -514,6 +515,57 @@ def test_aws_verify_cli_version_enforces_v2_minimum() -> None:
     missing_runner = _ScriptedRunner([ExternalCommandError("No such file: aws")])
     with pytest.raises(CloudApiError, match="未检测到"):
         AwsCloudFrontAdapter(missing_runner, _FakeClock()).verify_cli_version()
+
+
+def test_aws_verify_cli_version_truncates_a_noisy_failure_to_one_line() -> None:
+    noisy = "\n".join(
+        [
+            "HEADMARK Traceback (most recent call last):",
+            *(f'  File "/usr/local/bin/aws", line {line}, in <module>' for line in range(1, 12)),
+            "RuntimeError: TAILMARK broken wrapper",
+        ]
+    )
+    assert len(noisy) > 400
+
+    with pytest.raises(CloudApiError, match="退出码 2") as excinfo:
+        AwsCloudFrontAdapter(
+            _ScriptedRunner([CommandResult(2, noisy, "")]), _FakeClock()
+        ).verify_cli_version()
+
+    message = str(excinfo.value)
+    assert "\n" not in message
+    assert " | " in message
+    # _tail 只保留末尾 300 字符：尾部摘要仍在，头部细节已被截掉。
+    assert "TAILMARK" in message
+    assert "HEADMARK" not in message
+    assert len(message) < 400
+
+
+def test_aws_verify_cli_version_keeps_unrecognised_help_output_on_one_line() -> None:
+    help_text = "usage: aws [options] <command>\n\naws: error: unknown command\n"
+
+    with pytest.raises(CloudApiError, match="无法识别") as excinfo:
+        AwsCloudFrontAdapter(
+            _ScriptedRunner([CommandResult(0, help_text, "")]), _FakeClock()
+        ).verify_cli_version()
+
+    message = str(excinfo.value)
+    assert "\n" not in message
+    assert " | " in message
+    assert "unknown command" in message
+
+
+def test_aws_ensure_cli_version_delegates_to_the_installer(tmp_path: Path) -> None:
+    runner = _ScriptedRunner([CommandResult(0, "aws-cli/2.36.12 Python/3.12 Linux", "")])
+
+    version = AwsCloudFrontAdapter(runner, _FakeClock(), work_root=tmp_path).ensure_cli_version(
+        follow_latest=False
+    )
+
+    assert version == "aws-cli/2.36.12"
+    # 达标且不跟随最新：委托 aws_cli 后立即短路，不碰 apt/下载/验签/安装。
+    assert [call[0] for call in runner.calls] == [("aws", "--version")]
+    runner.assert_exhausted()
 
 
 def test_aws_ensure_distribution_preserves_price_class_and_attaches_missing_waf() -> None:

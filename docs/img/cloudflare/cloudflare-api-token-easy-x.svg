@@ -14,31 +14,31 @@
   <rect x="70" y="145" width="1460" height="125" rx="20" fill="#fff" filter="url(#shadow)"/>
   <circle cx="115" cy="195" r="24" fill="#f48120"/><text x="107" y="205" class="step white">1</text>
   <text x="165" y="190" class="step">创建 User API Token</text>
-  <text x="165" y="231" class="body">My Profile → API Tokens → Create Token → Start from scratch</text>
+  <text x="165" y="231" class="body">My Profile → API Tokens → Create token → Start from scratch → Start with a Zone policy</text>
 
   <rect x="70" y="300" width="1460" height="725" rx="20" fill="#fff" filter="url(#shadow)"/>
   <circle cx="115" cy="350" r="24" fill="#f48120"/><text x="107" y="360" class="step white">2</text>
-  <text x="165" y="345" class="step">添加 Zone policy，并选定单个 Zone</text>
+  <text x="165" y="345" class="step">选定单个目标 Zone，并按模式勾选权限</text>
 
   <rect x="135" y="375" width="1330" height="135" rx="14" fill="#fafbfc" stroke="#d8dee8" stroke-width="2"/>
   <text x="170" y="412" class="small muted">Policy type</text>
   <rect x="170" y="428" width="300" height="58" rx="9" fill="#fff" stroke="#aeb8c8" stroke-width="2"/>
   <text x="190" y="465" class="body">Zone policy</text>
-  <text x="510" y="412" class="small muted">Zone Resources</text>
+  <text x="510" y="412" class="small muted">Include / Exclude</text>
   <rect x="510" y="428" width="900" height="58" rx="9" fill="#fff" stroke="#aeb8c8" stroke-width="2"/>
-  <text x="530" y="465" class="body mono">Include  →  Specific zone  →  example.com</text>
+  <text x="530" y="465" class="body mono">Include  →  指定 Zone（example.com）</text>
 
   <text x="145" y="555" class="step">按模式从下表添加权限</text>
   <rect x="135" y="575" width="1330" height="355" rx="12" fill="#fafbfc" stroke="#d8dee8" stroke-width="2"/>
-  <text x="165" y="615" class="small muted">控制台分类 → 权限项</text>
+  <text x="165" y="615" class="small muted">权限项 → 级别</text>
   <text x="790" y="615" class="small muted">模式</text>
   <text x="1120" y="615" class="small muted">用途</text>
   <line x1="160" y1="632" x2="1440" y2="632" stroke="#d8dee8" stroke-width="2"/>
   <g class="small">
-    <text x="165" y="674">DNS &amp; Zones → Zone / Zone / <tspan class="blue">Read</tspan></text><text x="790" y="674">1-4</text><text x="1120" y="674" class="green">读取目标 Zone</text>
-    <text x="165" y="726">DNS &amp; Zones → DNS / Zone / <tspan class="orange">Edit</tspan></text><text x="790" y="726">1-4</text><text x="1120" y="726" class="green">管理 DNS 记录</text>
-    <text x="165" y="778">DNS &amp; Zones → Zone Settings / Zone / <tspan class="blue">Read</tspan></text><text x="790" y="778">2 / 4</text><text x="1120" y="778" class="green">校验 SSL/TLS 为 Full (strict)</text>
-    <text x="165" y="830">Rules &amp; Configuration → Transform Rules / Zone / <tspan class="orange">Edit</tspan></text><text x="790" y="830">2 / 4</text><text x="1120" y="830" class="green">写入回源请求头改写规则</text>
+    <text x="165" y="674">Zone → <tspan class="blue">Read</tspan></text><text x="790" y="674">1-4</text><text x="1120" y="674" class="green">读取目标 Zone</text>
+    <text x="165" y="726">DNS → <tspan class="orange">Edit</tspan></text><text x="790" y="726">1-4</text><text x="1120" y="726" class="green">管理 A / CNAME / TXT 记录</text>
+    <text x="165" y="778">Zone Settings → <tspan class="blue">Read</tspan></text><text x="790" y="778">2 / 4</text><text x="1120" y="778" class="green">校验 SSL/TLS 为 Full (strict)</text>
+    <text x="165" y="830">Transform Rules → <tspan class="orange">Edit</tspan></text><text x="790" y="830">2 / 4</text><text x="1120" y="830" class="green">配置 X-Easy-X-Origin-Key 规则</text>
   </g>
 
   <rect x="160" y="948" width="1280" height="54" rx="10" fill="#fff4e9" stroke="#f48120" stroke-width="2"/>
@@ -47,7 +47,7 @@
   <rect x="70" y="1055" width="1460" height="205" rx="20" fill="#fff" filter="url(#shadow)"/>
   <circle cx="115" cy="1105" r="24" fill="#f48120"/><text x="107" y="1115" class="step white">3</text>
   <text x="165" y="1100" class="step">核对并创建</text>
-  <text x="165" y="1144" class="body">Continue to summary → 确认目标 Zone 和权限 → Create Token</text>
+  <text x="165" y="1144" class="body">Continue to summary → 确认目标 Zone 和权限 → Create token</text>
   <text x="165" y="1185" class="small muted">Token secret 只显示一次；创建后立即复制并妥善保管。</text>
-  <text x="70" y="1300" class="tiny muted">Cloudflare 官方创建指南标注更新于 2026-11-06。图中 example.com 为占位域名。</text>
+  <text x="70" y="1300" class="tiny muted">权限项名称取自 Cloudflare 官方 API token permissions 文档；图中 example.com 为占位域名。</text>
 </svg>

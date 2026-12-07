@@ -67,7 +67,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.30.1"
+DEFAULT_VERSION = "0.31.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -690,6 +690,7 @@ def _cmd_apply_cloud(
         aws_secret_access_key=aws_secret,
         confirm_takeover=partial(_confirm_dns_takeover, io),
         retry_zone_setting=partial(prompt_zone_setting_retry, io) if io.is_tty() else None,
+        on_step=lambda message: io.write(f"{message}\n"),
     )
     if args.json:
         _write_json(

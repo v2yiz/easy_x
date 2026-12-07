@@ -31,7 +31,7 @@
 
 - **SSRF 防护**：服务端路由统一引用 `domain/constants.py` 中的 12 条 `PRIVATE_IPV4_CIDRS`（回环、私网、CGNAT、链路本地、多播与保留段）及 `ip_is_private` 进行出口阻断；外部聚合节点的 IPv4 字面量执行同一 CIDR 校验。
 - **密钥隔离**：内存密钥统一封装为 `SecretStr`；`easy_x status` 自动脱敏所有密钥、UUID 与路径；`install-identity.json` 仅存身份信息。Cloudflare Token 以 `0600` 存盘，AWS 密钥仅存于进程内存。
-- **二进制校验**：Caddy 锁定 `2.11.9` 并校验内置 SHA-512；sing-box 获取官方最新稳定版并校验 GitHub Release 资产 SHA-256 及 `sing-box version` 自检。
+- **二进制校验**：Caddy 锁定 `2.11.9` 并校验内置 SHA-512；sing-box 获取官方最新稳定版并校验 GitHub Release 资产 SHA-256 及 `sing-box version` 自检；模式 3 的官方 AWS CLI v2 安装脚本下载后先用内嵌 AWS 公钥（固定指纹）验签再执行。
 - **云资源归属**：Cloudflare DNS 记录以 `easy_x` 注释前缀标识归属，CloudFront 分发以 `Comment=easy_x-managed` 标识，ACM 证书与受管 AWS WAF Web ACL 均以 `easy_x-managed=true` 标签标识，确保管理、Flat-Rate Free 套餐绑定与清理仅作用于受管资源。
 - **原子锁与回滚**：写操作通过 `/var/lib/easy_x/runtime-write.lock`（`flock`）串行化；安装进度记录于 `/var/lib/easy_x/install-progress.json`，异常时按步骤逆序回滚本机改动。
 - **探测持久化**：`easy_x-probe-log.service`（`After=ufw.service`）在开机时自动重建 `GFW_CHK:` iptables `LOG` 规则。
@@ -58,7 +58,7 @@
 ## 5. `apply-cloud` 收敛顺序
 
 1. 校验 Cloudflare Token 与目标 Zone。
-2. 模式 3 校验 AWS CLI v2 ≥ `2.36.12` 后，以云端现状收敛 ACM 证书、专属受管 AWS WAF Web ACL 与 CloudFront 分发（新建分发使用 `PriceClass_All`，收敛时不改动现有 `PriceClass` 并保留已绑定的 `WebACLId`），立即落盘 `state.json`（同时将存量高于 `100 GiB` 的流量保护阈值收敛至 `100 GiB`）。因 AWS 要求分发先关联 Web ACL 并达到 `Status=Deployed` 才允许绑定 Flat-Rate 套餐，流程会先等待部署完成（上限 900 秒），再幂等绑定 CloudFront Flat-Rate Free 套餐。
+2. 模式 3 自动安装或跟随最新 AWS CLI v2（下限 `2.36.12`），随后以云端现状收敛 ACM 证书、专属受管 AWS WAF Web ACL 与 CloudFront 分发（新建分发使用 `PriceClass_All`，收敛时不改动现有 `PriceClass` 并保留已绑定的 `WebACLId`），立即落盘 `state.json`（同时将存量高于 `100 GiB` 的流量保护阈值收敛至 `100 GiB`）。因 AWS 要求分发先关联 Web ACL 并达到 `Status=Deployed` 才允许绑定 Flat-Rate 套餐，流程会先等待部署完成（上限 900 秒），再幂等绑定 CloudFront Flat-Rate Free 套餐。
 3. 同步各模式 DNS 记录与模式 2/4 的 Transform Rule，落盘 `state.json`。
 4. 执行公网入口探活验收。
 
@@ -93,7 +93,7 @@ easy_x/
 │   ├── domain/           # 纯领域层（constants, topology, models, validators, errors, cdn_edges）
 │   ├── ports/            # 抽象端口协议（system, cloud）
 │   ├── renderers/        # 纯函数渲染器（singbox_server, caddy, subscription, camouflage）
-│   ├── adapters/         # 外部系统与云端适配器
+│   ├── adapters/         # 外部系统与云端适配器（含 aws_cli*.py：AWS CLI v2 自动安装与验签）
 │   ├── workflows/        # 用例编排与事务状态机
 │   └── cli/              # CLI 命令与交互提示
 └── tests/                # 架构门禁、单元测试与端到端契约测试

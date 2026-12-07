@@ -47,6 +47,7 @@ def test_purge_cloud_only_deletes_owned_records(tmp_path: Path) -> None:
         comment="user owned",
     )
     host.state_store.remove_state()
+    host.cloudfront.calls.clear()
     report = cloud_purge.run_purge_cloud(
         host.container,
         zone_name="example.com",
@@ -61,6 +62,8 @@ def test_purge_cloud_only_deletes_owned_records(tmp_path: Path) -> None:
     assert "cloudflare:dns:manual.example.com" not in report.deleted
     assert any(entry.startswith("aws:cloudfront:") for entry in report.deleted)
     assert host.cloudflare.calls[0] == "verify:example.com"
+    # purge-cloud 同样只保下限，CLI 准备先于任何 AWS 业务调用。
+    assert host.cloudfront.calls[0] == "ensure_cli_version:False"
 
 
 def test_purge_cloud_ignores_other_distributions_in_the_zone(tmp_path: Path) -> None:
@@ -298,7 +301,7 @@ def test_purge_cloud_skips_aws_cleanup_when_the_cli_is_too_old(tmp_path: Path) -
         aws_secret_access_key=SecretStr(_AWS_SECRET),
     )
 
-    assert any(entry.startswith("aws:cli 版本校验失败") for entry in report.errors)
+    assert any(entry.startswith("aws:cli 准备失败") for entry in report.errors)
     assert report.deleted == ()
     assert "list_distributions" not in host.cloudfront.calls
     assert "delete_orphan_web_acls" not in host.cloudfront.calls
@@ -384,7 +387,7 @@ def test_uninstall_keeps_state_when_orphan_waf_cleanup_fails(tmp_path: Path) -> 
         aws_access_key_id=_AWS_KEY,
         aws_secret_access_key=SecretStr(_AWS_SECRET),
     )
-    assert any(entry.startswith("aws:cli 版本校验失败") for entry in stale.cloud_errors)
+    assert any(entry.startswith("aws:cli 准备失败") for entry in stale.cloud_errors)
     assert host.paths.state_file.exists()
 
 

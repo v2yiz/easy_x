@@ -454,6 +454,7 @@ def test_apply_cloud_persists_the_distribution_before_waiting_for_deployment(
         replace(host.state_store.load_state(), aws_cloudfront_distribution_id="dist-stale")
     )
     host.cloudfront.failures.add("deploy")
+    host.cloudfront.calls.clear()
 
     with pytest.raises(CloudApiError):
         lifecycle.apply_cloud(
@@ -462,6 +463,8 @@ def test_apply_cloud_persists_the_distribution_before_waiting_for_deployment(
             aws_secret_access_key=SecretStr(_AWS_SECRET),
         )
 
+    # apply-cloud 跟随最新：CLI 准备先于任何 AWS 业务调用。
+    assert host.cloudfront.calls[0] == "ensure_cli_version:True"
     # 部署等待失败不能丢掉已收敛的分发：否则 uninstall 只按 state 里的旧 id 删除。
     converged = next(iter(host.cloudfront.distributions.values()))
     assert (

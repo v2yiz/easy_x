@@ -180,7 +180,12 @@ class AwsCloudFrontGateway(Protocol):
         timeout_seconds: float = 900.0,
     ) -> None: ...
 
-    def verify_cli_version(self) -> str: ...
+    def ensure_cli_version(
+        self,
+        *,
+        follow_latest: bool = False,
+        on_step: Callable[[str], None] | None = None,
+    ) -> str: ...
 
     def ensure_free_plan_subscription(
         self,

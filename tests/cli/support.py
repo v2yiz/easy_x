@@ -704,10 +704,14 @@ class _CloudFront:
     ) -> None:
         self._calls.add(f"cloudfront.wait_deployed:{distribution_id}")
 
-    def verify_cli_version(self) -> str:
+    def ensure_cli_version(
+        self, *, follow_latest: bool = False, on_step: Callable[[str], None] | None = None
+    ) -> str:
         if self.cli_version_error:
             raise CloudApiError("模式 3 需要 AWS CLI v2 >= 2.36.12，当前为 aws-cli/1.29.10")
-        self._calls.add("cloudfront.verify_cli_version")
+        self._calls.add("cloudfront.ensure_cli_version")
+        if on_step is not None:
+            on_step("已完成：AWS CLI v2 就绪（aws-cli/2.36.12）")
         return "aws-cli/2.36.12"
 
     def ensure_free_plan_subscription(

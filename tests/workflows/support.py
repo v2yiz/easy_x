@@ -639,10 +639,14 @@ class _CloudFront:
             raise CloudApiError("injected deployment failure")
         self.calls.append(f"wait_deployed:{distribution_id}")
 
-    def verify_cli_version(self) -> str:
+    def ensure_cli_version(
+        self, *, follow_latest: bool = False, on_step: Callable[[str], None] | None = None
+    ) -> str:
         if "cli_version" in self.failures:
             raise CloudApiError("injected cli version failure")
-        self.calls.append("verify_cli_version")
+        self.calls.append(f"ensure_cli_version:{follow_latest}")
+        if on_step is not None:
+            on_step("已完成：AWS CLI v2 就绪（aws-cli/2.36.12）")
         return "aws-cli/2.36.12"
 
     def ensure_free_plan_subscription(

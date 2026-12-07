@@ -112,9 +112,9 @@ def run_purge_cloud(
             aws_key = aws_access_key_id.strip()
             cli_ok = True
             try:
-                container.cloudfront.verify_cli_version()
+                container.cloudfront.ensure_cli_version(follow_latest=False, on_step=on_step)
             except CloudApiError as exc:
-                errors.append(f"aws:cli 版本校验失败：{exc}")
+                errors.append(f"aws:cli 准备失败：{exc}")
                 cli_ok = False
         else:
             aws_key = ""

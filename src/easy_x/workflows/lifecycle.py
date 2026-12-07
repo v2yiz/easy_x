@@ -253,6 +253,7 @@ def apply_cloud(
     aws_secret_access_key: SecretStr | None = None,
     confirm_takeover: Callable[[DnsRecord, str], bool] | None = None,
     retry_zone_setting: Callable[[str], None] | None = None,
+    on_step: Callable[[str], None] | None = None,
 ) -> State:
     """Converge the cloud DNS, ruleset and distribution records onto the current host."""
     with container.lock.acquire(container.paths.runtime_write_lock):
@@ -279,7 +280,7 @@ def apply_cloud(
             )
             if key_id is None or aws_secret_access_key is None:
                 raise ValidationError(f"{state.protocol.value} 需要 AWS 凭据")
-            container.cloudfront.verify_cli_version()
+            container.cloudfront.ensure_cli_version(follow_latest=True, on_step=on_step)
             # 证书以云上现状为准：state 里的 ARN 被删掉或换掉时在这里自愈。
             cert_arn, validation = container.cloudfront.ensure_acm_certificate(
                 key_id, aws_secret_access_key, subscription_domain

@@ -331,8 +331,6 @@ def run_install(
         store = StateStore(container.fs, paths)
         if store.state_exists():
             raise StateError("已存在 state.json，拒绝覆盖已安装节点")
-        if spec.cdn_provider == "cloudfront":
-            container.cloudfront.verify_cli_version()
         notify("开始：服务器初始化")
         init_result = run_init(
             container,
@@ -400,6 +398,9 @@ def run_install(
             "certbot",
             "python3-certbot-dns-cloudflare",
         ]
+        if spec.cdn_provider == "cloudfront":
+            # 自动安装 AWS CLI v2 要用 gnupg 验签、unzip 解包（curl 已在基础清单内）。
+            packages.extend(["gnupg", "unzip"])
         local_warnings: list[str] = []
         try:
             notify("开始：系统依赖安装")
@@ -409,6 +410,9 @@ def run_install(
                 )
             )
             notify("已完成：系统依赖安装")
+            if spec.cdn_provider == "cloudfront":
+                # 自动安装会改 apt 与 /usr/local，放在 run_init() 之后可复用修好的 dpkg 与已校时。
+                container.cloudfront.ensure_cli_version(follow_latest=True, on_step=on_step)
             # --- cloud provisioning ------------------------------------------------
             progress = journal.record_stage(progress, "cloud")
             token = request.cf_token

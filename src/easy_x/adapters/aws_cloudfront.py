@@ -3,12 +3,14 @@
 import copy
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from easy_x.adapters._common import failure_message, json_string_field
+from easy_x.adapters.aws_cli import ensure_aws_cli, verify_aws_cli_version
 from easy_x.domain.constants import CF_MANAGED_COMMENT, CF_MANAGED_TAG_VALUE
 from easy_x.domain.errors import CloudApiError, ExternalCommandError, ValidationError
 from easy_x.domain.models import SecretStr
@@ -32,8 +34,6 @@ _PENDING_VALIDATION_MAX_AGE = timedelta(hours=24)
 _WAF_SCOPE = "CLOUDFRONT"
 _WAF_NAME_SANITIZE_RE = re.compile(r"[^A-Za-z0-9-_]+")
 _WAF_SUFFIX_RE = re.compile(r"-\d+$")
-_AWS_CLI_VERSION_RE = re.compile(r"aws-cli/(\d+)\.(\d+)\.(\d+)")
-_AWS_CLI_MIN_VERSION = (2, 36, 12)
 _FLAT_RATE_PLAN_FAMILY = "CloudFront"
 _FLAT_RATE_PLAN_TIER = "FREE"
 _FLAT_RATE_APPROVAL_MODE = "IMMEDIATE"
@@ -265,11 +265,17 @@ class AwsCloudFrontAdapter:
     """AwsCloudFrontGateway implementation built on the AWS CLI and an injected runner."""
 
     def __init__(
-        self, runner: CommandRunner, clock: Clock, *, poll_interval_seconds: float = 10.0
+        self,
+        runner: CommandRunner,
+        clock: Clock,
+        *,
+        poll_interval_seconds: float = 10.0,
+        work_root: Path = Path("/var/lib/easy_x"),
     ) -> None:
         self._runner = runner
         self._clock = clock
         self._poll_interval = poll_interval_seconds
+        self._work_root = work_root
 
     def _run_aws_json(
         self,
@@ -620,27 +626,21 @@ class AwsCloudFrontAdapter:
 
     def verify_cli_version(self) -> str:
         """Verify AWS CLI v2 >= 2.36.12 is installed (required for pricing-plan-manager)."""
-        try:
-            result = self._runner.run(["aws", "--version"])
-        except ExternalCommandError as exc:
-            raise CloudApiError(
-                f"未检测到可用的 AWS CLI v2（需要 >= 2.36.12）：{exc}"
-            ) from None
-        output = f"{result.stdout} {result.stderr}".strip()
-        if result.returncode != 0:
-            raise CloudApiError(
-                f"aws --version 执行失败（退出码 {result.returncode}）：{output}"
-            )
-        match = _AWS_CLI_VERSION_RE.search(output)
-        if match is None:
-            raise CloudApiError(f"无法识别 AWS CLI 版本（需要 v2 >= 2.36.12）：{output}")
-        version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        if version < _AWS_CLI_MIN_VERSION:
-            raise CloudApiError(
-                f"模式 3 Flat-Rate Free 套餐需要 AWS CLI v2 >= 2.36.12，当前为 "
-                f"{match.group(0)}，请按 docs/preparation-guide.md 第 3 节安装官方 CLI v2"
-            )
-        return match.group(0)
+        return verify_aws_cli_version(self._runner)
+
+    def ensure_cli_version(
+        self,
+        *,
+        follow_latest: bool = False,
+        on_step: Callable[[str], None] | None = None,
+    ) -> str:
+        """Install or upgrade the official AWS CLI v2, then report the version in use."""
+        return ensure_aws_cli(
+            self._runner,
+            follow_latest=follow_latest,
+            work_root=self._work_root,
+            on_step=on_step,
+        )
 
     def _list_waf_web_acls(
         self, access_key_id: str, secret_access_key: SecretStr

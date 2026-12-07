@@ -85,8 +85,12 @@ def test_install_every_topology_end_to_end(tmp_path: Path, protocol: ProtocolId)
     assert "openvpn" not in application
     assert "awscli" not in application
     if protocol is ProtocolId.REALITY_CLOUDFRONT:
+        # 自动安装 AWS CLI v2 要用 gnupg 验签、unzip 解包（curl 已在基线清单内）。
+        assert {"gnupg", "unzip"} <= set(application)
+        assert {"gnupg", "unzip"}.isdisjoint(baseline)
+    if protocol is ProtocolId.REALITY_CLOUDFRONT:
         calls = host.cloudfront.calls
-        assert calls[0] == "verify_cli_version"
+        assert calls[0] == "ensure_cli_version:True"
         wait_idx = next(i for i, item in enumerate(calls) if item.startswith("wait_deployed:"))
         plan_idx = next(i for i, item in enumerate(calls) if item.startswith("free_plan:"))
         assert wait_idx < plan_idx
@@ -766,17 +770,19 @@ def test_install_reloads_already_active_units_on_resume(tmp_path: Path) -> None:
     assert ("systemctl", "enable", "--now", "easy_x-caddy.service") not in host.runner.calls
 
 
-def test_install_cloudfront_fails_on_cli_version_before_apt_and_surfaces_free_plan_error(
+def test_install_cloudfront_prepares_the_cli_after_host_init_and_surfaces_free_plan_error(
     tmp_path: Path,
 ) -> None:
     from easy_x.domain.errors import CloudApiError
 
-    stale_host = _Host(tmp_path / "stale")
-    stale_host.cloudfront.failures.add("cli_version")
+    cli_host = _Host(tmp_path / "stale")
+    cli_host.cloudfront.failures.add("cli_version")
     with pytest.raises(CloudApiError, match="cli version"):
-        install.run_install(stale_host.container, _request(ProtocolId.REALITY_CLOUDFRONT))
-    assert not stale_host.paths.host_init_marker_file.exists()
-    assert not any(call[:1] == ("apt-get",) for call in stale_host.runner.calls)
+        _install(cli_host, ProtocolId.REALITY_CLOUDFRONT)
+    # 自动安装要改 apt 与 /usr/local，只能放在主机初始化之后、任何云端动作之前。
+    assert cli_host.paths.host_init_marker_file.exists()
+    assert any(call[:1] == ("apt-get",) for call in cli_host.runner.calls)
+    assert not cli_host.paths.state_file.exists()
 
     plan_host = _Host(tmp_path / "plan")
     plan_host.cloudfront.failures.add("free_plan")
