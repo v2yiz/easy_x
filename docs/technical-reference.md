@@ -15,24 +15,24 @@
 | **本机监听端口** | `443`、`127.0.0.1:9443` | `443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` |
 | **源站守卫** | Token 鉴权 | `X-Easy-X-Origin-Key`（Transform Rule） | `X-Easy-X-Origin-Key`（CloudFront 源站头） | `X-Easy-X-Origin-Key`（Transform Rule） |
 | **证书拓扑** | 双 lineage (`split_le`) | 单 lineage (`single_le`) | 单 lineage (`single_le`) + ACM | 双 lineage (`split_le`) |
-| **本机流量熔断** | — | — | 985 GiB | — |
+| **本机流量熔断** | — | — | 100 GiB（约 107 GB；Flat-Rate Free 基准 100 GB / 100 万次请求、无超额费） | — |
 | **客户端优选** | — | 同模式 4（6 固定大厂域均载 / `urltest`） | `cdnEdgeAddress` | Mihomo 隐藏均载组（6 个固定大厂域）；sing-box JSON 内置 6 域 `urltest` 组（`3m` / `30ms` 容差 / `14m` 空闲超时）；Base64 平铺（单 CDN 节点亦支持 `cdnEdgeAddress`） |
 | **443 探测日志** | 启用 | 启用 | 启用 | 启用 |
 
 ### 流量分流链路
 
 - **模式 1（纯 Reality）**：sing-box 监听 `443`，合法 Reality 握手走直连；其余流量回落 `127.0.0.1:9443` 的 Caddy，按 SNI 分流伪装站（`easy_x` 证书）与订阅站（`easy_x-cdn` 证书）。
-- **模式 2（纯 CloudFlare）**：无直连 Reality，Caddy 直接监听公网 `443` 并以单张 `easy_x` 证书终结 Cloudflare `Full (strict)` 回源 TLS；校验 `X-Easy-X-Origin-Key` 后反代至 `127.0.0.1:10086` 的 VLESS HTTPUpgrade 入站（同时提供订阅路由），无源站头的探测流量回落伪装站。客户端订阅结构复用模式 4 的 6 个固定大厂边缘域。
-- **模式 3（Reality + CloudFront）**：sing-box 监听 `443`，非 Reality 握手回落 `127.0.0.1:9443` 的 Caddy；校验 `X-Easy-X-Origin-Key` 后以标准 HTTP/1.1 反代至 `127.0.0.1:10086` 的 VLESS WebSocket 入站（AWS CloudFront 文档要求 WebSocket 请求遵循 RFC 6455，`adapters/aws_cloudfront.py` 固定使用 `AllViewerExceptHostHeader` 透传 `Sec-WebSocket-Key`/`Upgrade`/`Connection`，社区实测 WebSocket 稳定而 HTTPUpgrade 无法通过，因此保持 WebSocket），其余流量展示伪装站。
-- **模式 4（Reality + CloudFlare）**：单 `443` + 双证书 + Transform Rule 架构，Caddy 校验源站头后以标准 HTTP/1.1 反代至 `127.0.0.1:10086` 的 VLESS HTTPUpgrade 入站，仅需 Cloudflare `Full (strict)`（免开 gRPC）。内置 6 个固定大厂 Cloudflare 边缘接入域（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`），Mihomo 收进隐藏 `round-robin` 均载组，sing-box JSON 聚合进 `urltest` 组，Base64 平铺输出。
-- **DNS 分层解耦（全模式）**：服务端（`singbox_server.py`）上游 DNS 固定为单源 `udp/8.8.8.8`（海外出口解析与 ECS 就近调度），客户端 `route.default_domain_resolver` 固定为 `dns-cn`（阿里纯 IP DoH `https://223.5.5.5`，确保国内引导解析可达），Fake-IP 段 `198.19.128.0/17` 与 TUN 网段隔离，两端刻意区分、互不混用。
+- **模式 2（纯 CloudFlare）**：Caddy 直接监听公网 `443` 并以单张 `easy_x` 证书终结 Cloudflare `Full (strict)` 回源 TLS；校验 `X-Easy-X-Origin-Key` 后反代至 `127.0.0.1:10086` 的 VLESS HTTPUpgrade 入站并提供订阅路由，其余探测流量展示伪装站。客户端订阅结构复用模式 4 的 6 个固定大厂边缘域。
+- **模式 3（Reality + CloudFront）**：sing-box 监听 `443`，其余流量回落 `127.0.0.1:9443` 的 Caddy；校验 `X-Easy-X-Origin-Key` 后以标准 HTTP/1.1 反代至 `127.0.0.1:10086` 的 VLESS WebSocket 入站（`adapters/aws_cloudfront.py` 使用 `AllViewerExceptHostHeader` 透传 RFC 6455 握手头），其余流量展示伪装站。
+- **模式 4（Reality + CloudFlare）**：单 `443` + 双证书 + Transform Rule 架构，Caddy 校验源站头后以标准 HTTP/1.1 反代至 `127.0.0.1:10086` 的 VLESS HTTPUpgrade 入站，Zone 设为 Cloudflare `Full (strict)`。内置 6 个固定大厂 Cloudflare 边缘接入域（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`），Mihomo 收进隐藏 `round-robin` 均载组，sing-box JSON 聚合进 `urltest` 组，Base64 平铺输出。
+- **DNS 分层解耦（全模式）**：服务端（`singbox_server.py`）使用单源 `udp/8.8.8.8`（海外出口解析与 ECS 就近调度），客户端 `route.default_domain_resolver` 使用 `dns-cn`（阿里纯 IP DoH `https://223.5.5.5`，保障国内引导解析可达），Fake-IP 段 `198.19.128.0/17` 与 TUN 网段隔离。
 
 ## 2. 安全边界与资源归属
 
 - **SSRF 防护**：服务端路由统一引用 `domain/constants.py` 中的 12 条 `PRIVATE_IPV4_CIDRS`（回环、私网、CGNAT、链路本地、多播与保留段）及 `ip_is_private` 进行出口阻断；外部聚合节点的 IPv4 字面量执行同一 CIDR 校验。
 - **密钥隔离**：内存密钥统一封装为 `SecretStr`；`easy_x status` 自动脱敏所有密钥、UUID 与路径；`install-identity.json` 仅存身份信息。Cloudflare Token 以 `0600` 存盘，AWS 密钥仅存于进程内存。
 - **二进制校验**：Caddy 锁定 `2.11.9` 并校验内置 SHA-512；sing-box 获取官方最新稳定版并校验 GitHub Release 资产 SHA-256 及 `sing-box version` 自检。
-- **云资源归属**：Cloudflare DNS 记录以 `easy_x` 注释前缀标识归属，CloudFront 分发以 `Comment=easy_x-managed` 标识，ACM 证书以 `easy_x-managed=true` 标签标识，确保管理与清理仅作用于受管资源。
+- **云资源归属**：Cloudflare DNS 记录以 `easy_x` 注释前缀标识归属，CloudFront 分发以 `Comment=easy_x-managed` 标识，ACM 证书与受管 AWS WAF Web ACL 均以 `easy_x-managed=true` 标签标识，确保管理、Flat-Rate Free 套餐绑定与清理仅作用于受管资源。
 - **原子锁与回滚**：写操作通过 `/var/lib/easy_x/runtime-write.lock`（`flock`）串行化；安装进度记录于 `/var/lib/easy_x/install-progress.json`，异常时按步骤逆序回滚本机改动。
 - **探测持久化**：`easy_x-probe-log.service`（`After=ufw.service`）在开机时自动重建 `GFW_CHK:` iptables `LOG` 规则。
 
@@ -58,7 +58,7 @@
 ## 5. `apply-cloud` 收敛顺序
 
 1. 校验 Cloudflare Token 与目标 Zone。
-2. 模式 3 以云端现状收敛 ACM 证书与 CloudFront 分发，立即落盘 `state.json` 并等待 `Status=Deployed`（上限 900 秒）。
+2. 模式 3 校验 AWS CLI v2 ≥ `2.36.12` 后，以云端现状收敛 ACM 证书、专属受管 AWS WAF Web ACL 与 CloudFront 分发（新建分发使用 `PriceClass_All`，收敛时不改动现有 `PriceClass` 并保留已绑定的 `WebACLId`），立即落盘 `state.json`（同时将存量高于 `100 GiB` 的流量保护阈值收敛至 `100 GiB`）。因 AWS 要求分发先关联 Web ACL 并达到 `Status=Deployed` 才允许绑定 Flat-Rate 套餐，流程会先等待部署完成（上限 900 秒），再幂等绑定 CloudFront Flat-Rate Free 套餐。
 3. 同步各模式 DNS 记录与模式 2/4 的 Transform Rule，落盘 `state.json`。
 4. 执行公网入口探活验收。
 

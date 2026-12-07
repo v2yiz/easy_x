@@ -46,6 +46,8 @@ class CloudFrontDistribution:
     acm_certificate_arn: str
     etag: str = ""
     comment: str = ""
+    arn: str = ""
+    web_acl_arn: str = ""
 
 
 @dataclass(frozen=True)
@@ -130,7 +132,7 @@ class CloudflareGateway(Protocol):
 
 
 class AwsCloudFrontGateway(Protocol):
-    """AWS CLI surface for ACM certificates and CloudFront distributions."""
+    """AWS CLI surface for ACM, WAFv2 Web ACLs, CloudFront and Flat-Rate plans."""
 
     def ensure_acm_certificate(
         self, access_key_id: str, secret_access_key: SecretStr, domain_name: str
@@ -178,9 +180,28 @@ class AwsCloudFrontGateway(Protocol):
         timeout_seconds: float = 900.0,
     ) -> None: ...
 
+    def verify_cli_version(self) -> str: ...
+
+    def ensure_free_plan_subscription(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        *,
+        distribution_arn: str,
+        web_acl_arn: str,
+    ) -> None: ...
+
     def delete_distribution(
         self, access_key_id: str, secret_access_key: SecretStr, distribution_id: str
     ) -> None: ...
+
+    def delete_orphan_web_acls(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        *,
+        scope: Sequence[str] | None = None,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]: ...
 
 
 class CertbotGateway(Protocol):

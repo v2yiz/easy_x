@@ -104,15 +104,18 @@ def run_uninstall(
         certificate_arn = state.aws_acm_certificate_arn
         if spec.cdn_provider == "cloudfront" and credentials is None:
             errors.append(
-                "缺少 AWS 凭据，跳过 CloudFront 分发与 ACM 清理；"
+                "缺少 AWS 凭据，跳过 CloudFront、ACM 与 WAF 清理；"
                 "设置 EASY_X_AWS_ACCESS_KEY_ID / EASY_X_AWS_SECRET_ACCESS_KEY 后重跑 uninstall"
             )
-            notify("已跳过：缺少 AWS 凭据，未清理 CloudFront 与 ACM")
-        if (
-            spec.cdn_provider == "cloudfront"
-            and credentials is not None
-            and distribution_id is not None
-        ):
+            notify("已跳过：缺少 AWS 凭据，未清理 CloudFront、ACM 与 WAF")
+        aws_ok = spec.cdn_provider == "cloudfront" and credentials is not None
+        if aws_ok:
+            try:
+                container.cloudfront.verify_cli_version()
+            except CloudApiError as exc:
+                errors.append(f"aws:cli 版本校验失败：{exc}")
+                aws_ok = False
+        if aws_ok and credentials is not None and distribution_id is not None:
             notify(
                 f"开始：禁用并删除 CloudFront 分发 {distribution_id}"
                 "（先禁用、等部署完再删，AWS 侧通常要 5-15 分钟）"
@@ -125,11 +128,30 @@ def run_uninstall(
                 notify(f"已完成：CloudFront 分发 {distribution_id} 删除")
             except CloudApiError as exc:
                 errors.append(f"aws:cloudfront:{distribution_id} 删除失败：{exc}")
-        if (
-            spec.cdn_provider == "cloudfront"
-            and credentials is not None
-            and certificate_arn is not None
-        ):
+        if aws_ok and credentials is not None:
+            # 受管 ACL 按分发别名（订阅域名）命名，作用域只收敛这一个域名。
+            subscription_domain = state.subscription_domain
+            if subscription_domain is None:
+                raise StateError(f"{state.protocol.value} 缺少订阅域名")
+            notify("开始：清理受管 WAF Web ACL")
+            try:
+                removed_acls, acl_errors = container.cloudfront.delete_orphan_web_acls(
+                    credentials[0], credentials[1], scope=(subscription_domain,)
+                )
+            except CloudApiError as exc:
+                # 旧 IAM 缺 wafv2 权限时不让卸载永远卡在退出码 6：孤儿 ACL 可事后用
+                # purge-cloud 清理（它不需要本地 state）。
+                if "AccessDenied" in str(exc):
+                    notify("已跳过：缺少 wafv2 权限，未清理受管 WAF Web ACL")
+                else:
+                    errors.append(f"aws:wafv2 清理失败：{exc}")
+            else:
+                for acl_arn in removed_acls:
+                    deleted.append(f"aws:wafv2:{acl_arn}")
+                errors.extend(acl_errors)
+                if not acl_errors:
+                    notify("已完成：受管 WAF Web ACL 清理")
+        if aws_ok and credentials is not None and certificate_arn is not None:
             # 分发删失败也照样试证书：真的仍被占用时 AWS 会以 ResourceInUseException 拒绝，
             # 那是可重试的报错；反过来跳过证书就把残留留到下一轮，反而更难收拾。
             notify(f"开始：删除 ACM 证书 {certificate_arn}")

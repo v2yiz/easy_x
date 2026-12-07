@@ -110,6 +110,16 @@ def run_purge_cloud(
             notify(f"已完成：Zone {zone}")
         if aws_access_key_id is not None and aws_secret_access_key is not None:
             aws_key = aws_access_key_id.strip()
+            cli_ok = True
+            try:
+                container.cloudfront.verify_cli_version()
+            except CloudApiError as exc:
+                errors.append(f"aws:cli 版本校验失败：{exc}")
+                cli_ok = False
+        else:
+            aws_key = ""
+            cli_ok = False
+        if cli_ok and aws_secret_access_key is not None:
             notify("开始：列出 CloudFront 分发")
             try:
                 distributions = container.cloudfront.list_distributions(
@@ -121,6 +131,7 @@ def run_purge_cloud(
             notify(f"已完成：CloudFront 分发列举（{len(distributions)} 个）")
             deleted_ids: set[str] = set()
             orphan_arns: list[str] = []
+            collected_aliases: list[str] = []
             for distribution in distributions:
                 managed = distribution.comment == CF_MANAGED_COMMENT and (
                     aws_scope is None
@@ -131,6 +142,7 @@ def run_purge_cloud(
                 )
                 if not managed:
                     continue
+                collected_aliases.extend(distribution.aliases)
                 notify(
                     f"开始：禁用并删除 CloudFront 分发 {distribution.distribution_id}"
                     "（AWS 侧通常要 5-15 分钟）"
@@ -186,9 +198,41 @@ def run_purge_cloud(
                     notify("已完成：ACM 证书删除")
                 except CloudApiError as exc:
                     errors.append(f"aws:acm:{certificate.arn} 删除失败：{exc}")
-        else:
-            skipped.append("aws:cloudfront/acm 未清理（缺 AWS 凭据）")
-            notify("已跳过：缺少 AWS 凭据，未清理 CloudFront 与 ACM")
+            notify("开始：清理孤儿受管 WAF Web ACL")
+            waf_scope = (
+                None
+                if aws_scope is None
+                else tuple(dict.fromkeys((*aws_scope, *collected_aliases)))
+            )
+            try:
+                removed_acls, acl_errors = container.cloudfront.delete_orphan_web_acls(
+                    aws_key, aws_secret_access_key, scope=waf_scope
+                )
+                for acl_arn in removed_acls:
+                    deleted.append(f"aws:wafv2:{acl_arn}")
+                errors.extend(acl_errors)
+                if (
+                    aws_scope is not None
+                    and not collected_aliases
+                    and not removed_acls
+                    and not acl_errors
+                ):
+                    skipped.append(
+                        "aws:wafv2 未匹配到分发别名"
+                        "（孤儿 ACL 请指定 --domain <订阅域名> 或 --all）"
+                    )
+                if not acl_errors:
+                    notify("已完成：受管 WAF Web ACL 清理")
+            except CloudApiError as exc:
+                if "AccessDenied" in str(exc):
+                    # 旧 IAM 缺 wafv2 权限：记为跳过而不是失败，避免每次清理都退出码 6。
+                    skipped.append("aws:wafv2 未清理（IAM 缺少 wafv2 权限）")
+                    notify("已跳过：缺少 wafv2 权限，未清理受管 WAF Web ACL")
+                else:
+                    errors.append(f"aws:wafv2 清理失败：{exc}")
+        elif aws_access_key_id is None or aws_secret_access_key is None:
+            skipped.append("aws:cloudfront/acm/wafv2 未清理（缺 AWS 凭据）")
+            notify("已跳过：缺少 AWS 凭据，未清理 CloudFront、ACM 与 WAF")
     return PurgeReport(
         deleted=tuple(deleted),
         skipped=tuple(dict.fromkeys(skipped)),

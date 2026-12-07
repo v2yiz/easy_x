@@ -272,17 +272,21 @@ def test_apply_cloud_waits_for_the_deployment_and_repairs_the_certificate(tmp_pa
 
     assert code == 0, err or out
     entries = host.calls.entries
-    # 证书以云上现状为准：旧 ARN 不存在时重领、写回验证记录并等签发。
-    assert "cloudfront.acm" in entries
+    # 证书以云上现状为准：先校验 AWS CLI v2，旧 ARN 不存在时重领、写回验证记录并等签发。
+    assert entries.index("cloudfront.verify_cli_version") < entries.index("cloudfront.acm")
     assert "cloudflare.upsert:_validate.sub.example.com" in entries
     assert entries.index("cloudfront.wait_acm") < entries.index("cloudfront.ensure_distribution")
-    # 收敛后必须等 CloudFront 部署完成，再对外宣布成功。
+    # 收敛后必须等 CloudFront 部署完成，再绑定 Flat-Rate Free 套餐。
     assert entries.index("cloudfront.ensure_distribution") < entries.index(
         "cloudfront.wait_deployed:dist-1"
+    )
+    assert entries.index("cloudfront.wait_deployed:dist-1") < entries.index(
+        "cloudfront.free_plan:arn:aws:cloudfront::123456789012:distribution/dist-1"
     )
     state = host.state_store.load_state()
     assert state.aws_acm_certificate_arn == "arn:aws:acm:us-east-1:1:certificate/cert-new"
     assert state.aws_cloudfront_distribution_id == "dist-1"
+    assert state.cdn_traffic_protection_gb == 100
 
 
 def test_apply_cloud_keeps_the_converged_distribution_when_a_later_step_fails(
@@ -536,7 +540,7 @@ def test_purge_cloud_reports_that_aws_resources_were_skipped(tmp_path: Path) -> 
     )
 
     assert code == 0, err.getvalue() or out.getvalue()
-    assert "已跳过：缺少 AWS 凭据，未清理 CloudFront 与 ACM\n" in io.written
+    assert "已跳过：缺少 AWS 凭据，未清理 CloudFront、ACM 与 WAF\n" in io.written
 
 
 def test_purge_cloud_passes_aws_credentials_to_both_listings(tmp_path: Path) -> None:
@@ -580,6 +584,35 @@ def test_purge_cloud_passes_aws_credentials_to_both_listings(tmp_path: Path) -> 
     assert _AWS_KEY not in out
     assert _AWS_SECRET not in out
     assert _AWS_SECRET not in err
+
+
+def test_purge_cloud_refuses_aws_cleanup_when_the_cli_is_too_old(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.cloudfront.cli_version_error = True
+    io = _FakeIO(
+        tty=False,
+        env={
+            "EASY_X_CF_TOKEN": _CF_TOKEN,
+            "EASY_X_AWS_ACCESS_KEY_ID": _AWS_KEY,
+            "EASY_X_AWS_SECRET_ACCESS_KEY": _AWS_SECRET,
+        },
+    )
+    out_stream, err_stream = StringIO(), StringIO()
+
+    code = main(
+        ["purge-cloud", "--zone", "example.com", "--yes", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out_stream,
+        stderr=err_stream,
+    )
+
+    assert code == 6, err_stream.getvalue()
+    payload = json.loads(out_stream.getvalue())
+    assert any("aws:cli 版本校验失败" in entry for entry in payload["errors"])
+    assert "cloudfront.list" not in host.calls.entries
+    assert "cloudfront.delete_orphan_web_acls" not in host.calls.entries
 
 
 def test_cdn_traffic_sync_records_a_checkpoint(tmp_path: Path) -> None:

@@ -7,7 +7,7 @@ import pytest
 
 from easy_x.adapters.aws_cloudfront import AwsCloudFrontAdapter
 from easy_x.domain.constants import CF_MANAGED_COMMENT, CF_MANAGED_TAG_VALUE
-from easy_x.domain.errors import CloudApiError
+from easy_x.domain.errors import CloudApiError, ExternalCommandError, ValidationError
 from easy_x.domain.models import SecretStr
 from easy_x.ports.system import CommandResult
 from tests.cloud.support import (
@@ -15,6 +15,7 @@ from tests.cloud.support import (
     _ACM_ARN,
     _MANAGED_DRIFT_PATHS,
     _SECRET_KEY,
+    _WAF_ARN,
     _aws_result,
     _created_config,
     _distribution_description,
@@ -74,6 +75,8 @@ def test_aws_ensure_distribution_creates_with_a_stdin_config() -> None:
     runner = _ScriptedRunner(
         [
             _aws_result({"DistributionList": {"Items": [], "IsTruncated": False}}),
+            _aws_result({"WebACLs": []}),
+            _aws_result({"Summary": {"ARN": _WAF_ARN}}),
             _aws_result(
                 {
                     "Distribution": _distribution_description(
@@ -95,8 +98,16 @@ def test_aws_ensure_distribution_creates_with_a_stdin_config() -> None:
         origin_header_secret=header_secret,
     )
     assert distribution.distribution_id == "dist-9"
+    assert distribution.arn == "arn:aws:cloudfront::123456789012:distribution/dist-9"
     assert distribution.etag == "E1"
-    command, _, stdin, _ = runner.calls[1]
+    assert distribution.web_acl_arn == _WAF_ARN
+    waf_create_cmd = runner.calls[2][0]
+    assert "create-web-acl" in waf_create_cmd
+    assert waf_create_cmd[waf_create_cmd.index("--name") + 1] == "easy-x-cdn-example-com"
+    assert waf_create_cmd[waf_create_cmd.index("--scope") + 1] == "CLOUDFRONT"
+    assert waf_create_cmd[waf_create_cmd.index("--default-action") + 1] == '{"Allow":{}}'
+    assert f"Key={CF_MANAGED_COMMENT},Value={CF_MANAGED_TAG_VALUE}" in waf_create_cmd
+    command, _, stdin, _ = runner.calls[3]
     assert command[-2:] == ("--output", "json")
     assert "file:///dev/stdin" in command
     assert all(header_secret.reveal() not in argument for argument in command)
@@ -114,7 +125,8 @@ def test_aws_ensure_distribution_creates_with_a_stdin_config() -> None:
         == "b689b0a8-53d0-40ab-baf2-68738e2966ac"
     )
     assert config["DefaultCacheBehavior"]["TargetOriginId"] == "easy-x-origin"
-    assert config["PriceClass"] == "PriceClass_100"
+    assert config["PriceClass"] == "PriceClass_All"
+    assert config["WebACLId"] == _WAF_ARN
     assert config["Enabled"] is True
 
 
@@ -209,7 +221,8 @@ def test_aws_ensure_distribution_converges_drifted_policy_and_secret() -> None:
     )
     assert updated_config["HttpVersion"] == "http2"
     assert updated_config["IsIPV6Enabled"] is False
-    assert updated_config["PriceClass"] == "PriceClass_100"
+    assert updated_config["PriceClass"] == "PriceClass_All"
+    assert updated_config["WebACLId"] == _WAF_ARN
     assert updated_config["DefaultCacheBehavior"]["CachePolicyId"] == (
         "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"
     )
@@ -243,6 +256,7 @@ def test_aws_delete_distribution_redacts_the_origin_header_in_failures() -> None
                     "ETag": "E1",
                 }
             ),
+            _aws_result({"subscriptionSummaries": []}),
             CommandResult(1, "", "validation failed for header-secret-value"),
         ]
     )
@@ -347,6 +361,7 @@ def test_aws_delete_distribution_disables_waits_and_deletes() -> None:
     runner = _ScriptedRunner(
         [
             _aws_result({"DistributionConfig": {"Enabled": True}, "ETag": "E1"}),
+            _aws_result({"subscriptionSummaries": []}),
             _aws_result(
                 {"Distribution": _distribution_description("dist-1"), "ETag": "E2"}
             ),
@@ -360,15 +375,312 @@ def test_aws_delete_distribution_disables_waits_and_deletes() -> None:
         _ACCESS_KEY, _SECRET_KEY, "dist-1", timeout_seconds=60.0
     )
     commands = [call[0] for call in runner.calls]
-    assert "update-distribution" in commands[1]
-    disabled = json.loads(runner.calls[1][2] or b"{}")
+    assert "list-subscriptions" in commands[1]
+    assert "update-distribution" in commands[2]
+    disabled = json.loads(runner.calls[2][2] or b"{}")
     assert disabled == {"Enabled": False}
-    assert "E1" in commands[1]
-    assert "get-distribution" in commands[2]
+    assert "E1" in commands[2]
     assert "get-distribution" in commands[3]
-    assert "delete-distribution" in commands[4]
-    assert "E2" in commands[4]
+    assert "get-distribution" in commands[4]
+    assert "delete-distribution" in commands[5]
+    assert "E2" in commands[5]
     assert clock.sleeps == [10.0]
+
+
+def test_aws_delete_distribution_cancels_free_plan_and_cleans_managed_waf() -> None:
+    clock = _FakeClock()
+    dist_arn = "arn:aws:cloudfront::123456789012:distribution/dist-1"
+    sub_arn = "arn:aws:pricingplanmanager:us-east-1:123456789012:subscription/sub-1"
+    runner = _ScriptedRunner(
+        [
+            _aws_result(
+                {"DistributionConfig": {"Enabled": True, "WebACLId": _WAF_ARN}, "ETag": "E1"}
+            ),
+            _aws_result(
+                {
+                    "subscriptionSummaries": [
+                        {
+                            "arn": sub_arn,
+                            "eTag": "S1",
+                            "status": "ACTIVE",
+                            "resourceArns": [dist_arn, _WAF_ARN],
+                        }
+                    ]
+                }
+            ),
+            _aws_result({"subscription": {"arn": sub_arn, "status": "CANCELED"}}),
+            _aws_result(
+                {"Distribution": _distribution_description("dist-1"), "ETag": "E2"}
+            ),
+            _aws_result({"Distribution": {"Status": "Deployed"}, "ETag": "E2"}),
+            CommandResult(0, "", ""),
+            _aws_result(
+                {
+                    "TagInfoForResource": {
+                        "TagList": [{"Key": CF_MANAGED_COMMENT, "Value": CF_MANAGED_TAG_VALUE}]
+                    }
+                }
+            ),
+            _aws_result({"DistributionList": {"Quantity": 0, "Items": []}}),
+            _aws_result({"LockToken": "L1"}),
+            CommandResult(0, "", ""),
+        ]
+    )
+    AwsCloudFrontAdapter(runner, clock).delete_distribution(
+        _ACCESS_KEY, _SECRET_KEY, "dist-1", timeout_seconds=60.0
+    )
+    commands = [call[0] for call in runner.calls]
+    assert "cancel-subscription" in commands[2]
+    assert sub_arn in commands[2]
+    assert "S1" in commands[2]
+    disabled = json.loads(runner.calls[3][2] or b"{}")
+    assert disabled == {"Enabled": False, "WebACLId": ""}
+    assert "delete-distribution" in commands[5]
+    assert "list-distributions-by-web-acl-id" in commands[7]
+    assert "delete-web-acl" in commands[-1]
+    assert "L1" in commands[-1]
+
+
+def test_aws_ensure_free_plan_subscription_creates_immediate_and_is_idempotent() -> None:
+    dist_arn = "arn:aws:cloudfront::123456789012:distribution/dist-1"
+    runner = _ScriptedRunner(
+        [
+            _aws_result(
+                {
+                    "subscriptionSummaries": [
+                        {
+                            "arn": "sub-failed",
+                            "eTag": "S0",
+                            "planFamily": "CloudFront",
+                            "planTier": "FREE",
+                            "status": "FAILED",
+                            "resourceArns": [dist_arn, _WAF_ARN],
+                        }
+                    ]
+                }
+            ),
+            _aws_result({"subscription": {"arn": "sub-1", "status": "ACTIVE"}, "eTag": "S1"}),
+            _aws_result(
+                {
+                    "subscriptionSummaries": [
+                        {
+                            "arn": "sub-1",
+                            "eTag": "S1",
+                            "planFamily": " cloudfront ",
+                            "planTier": " free ",
+                            "status": " ACTIVE ",
+                            "resourceArns": [dist_arn, _WAF_ARN],
+                        }
+                    ]
+                }
+            ),
+        ]
+    )
+    adapter = AwsCloudFrontAdapter(runner, _FakeClock())
+    adapter.ensure_free_plan_subscription(
+        _ACCESS_KEY, _SECRET_KEY, distribution_arn=dist_arn, web_acl_arn=_WAF_ARN
+    )
+    adapter.ensure_free_plan_subscription(
+        _ACCESS_KEY, _SECRET_KEY, distribution_arn=dist_arn, web_acl_arn=_WAF_ARN
+    )
+    assert len(runner.calls) == 3
+    runner.assert_exhausted()
+    create_cmd = runner.calls[1][0]
+    assert "create-subscription" in create_cmd
+    assert create_cmd[create_cmd.index("--plan-family") + 1] == "CloudFront"
+    assert create_cmd[create_cmd.index("--plan-tier") + 1] == "FREE"
+    assert create_cmd[create_cmd.index("--approval-mode") + 1] == "IMMEDIATE"
+    arns_idx = create_cmd.index("--resource-arns")
+    assert create_cmd[arns_idx + 1 : arns_idx + 3] == (dist_arn, _WAF_ARN)
+
+
+def test_aws_verify_cli_version_enforces_v2_minimum() -> None:
+    for valid in ("aws-cli/2.36.12", "aws-cli/2.100.3"):
+        ok_runner = _ScriptedRunner([CommandResult(0, f"{valid} Python/3.12 Linux", "")])
+        assert AwsCloudFrontAdapter(ok_runner, _FakeClock()).verify_cli_version() == valid
+    for stale, pattern in (
+        ("aws-cli/1.29.10 Python/3.11 Linux", r"当前为 aws-cli/1\.29\.10"),
+        ("aws-cli/2.36.11 Python/3.12 Linux", r"当前为 aws-cli/2\.36\.11"),
+    ):
+        stale_runner = _ScriptedRunner([CommandResult(0, stale, "")])
+        with pytest.raises(CloudApiError, match=pattern):
+            AwsCloudFrontAdapter(stale_runner, _FakeClock()).verify_cli_version()
+    failed_runner = _ScriptedRunner([CommandResult(2, "", "permission denied")])
+    with pytest.raises(CloudApiError, match="退出码 2"):
+        AwsCloudFrontAdapter(failed_runner, _FakeClock()).verify_cli_version()
+    unknown_runner = _ScriptedRunner([CommandResult(0, "custom-wrapper 1.0", "")])
+    with pytest.raises(CloudApiError, match="无法识别"):
+        AwsCloudFrontAdapter(unknown_runner, _FakeClock()).verify_cli_version()
+    missing_runner = _ScriptedRunner([ExternalCommandError("No such file: aws")])
+    with pytest.raises(CloudApiError, match="未检测到"):
+        AwsCloudFrontAdapter(missing_runner, _FakeClock()).verify_cli_version()
+
+
+def test_aws_ensure_distribution_preserves_price_class_and_attaches_missing_waf() -> None:
+    legacy = _managed_distribution_config(PriceClass="PriceClass_100", WebACLId="")
+    updated_dist = _distribution_description("dist-1", aliases=["cdn.example.com"])
+    runner = _ScriptedRunner(
+        [
+            _aws_result(
+                {
+                    "DistributionList": {
+                        "Items": [_distribution_summary("dist-1", aliases=["cdn.example.com"])],
+                        "IsTruncated": False,
+                    }
+                }
+            ),
+            _aws_result({"ETag": "E1", "DistributionConfig": legacy}),
+            _aws_result(
+                {
+                    "WebACLs": [{"Name": "easy-x-cdn-example-com", "ARN": "arn:unmanaged"}],
+                    "NextMarker": "m2",
+                }
+            ),
+            _aws_result({"WebACLs": [{"Name": "easy-x-cdn-example-com-2", "ARN": _WAF_ARN}]}),
+            _aws_result({"TagInfoForResource": {"TagList": []}}),
+            _aws_result(
+                {
+                    "TagInfoForResource": {
+                        "TagList": [{"Key": CF_MANAGED_COMMENT, "Value": CF_MANAGED_TAG_VALUE}]
+                    }
+                }
+            ),
+            _aws_result({"Distribution": updated_dist, "ETag": "E2"}),
+        ]
+    )
+    AwsCloudFrontAdapter(runner, _FakeClock()).ensure_distribution(
+        _ACCESS_KEY,
+        _SECRET_KEY,
+        alias="cdn.example.com",
+        origin_domain="origin.example.com",
+        acm_certificate_arn=_ACM_ARN,
+        origin_header_name="X-Easy-X-Origin-Key",
+        origin_header_secret=SecretStr("origin-header-secret"),
+    )
+    assert "--next-marker" in runner.calls[3][0]
+    assert "m2" in runner.calls[3][0]
+    assert not any("create-web-acl" in call[0] for call in runner.calls)
+    written = json.loads(runner.calls[6][2] or b"{}")
+    assert written["PriceClass"] == "PriceClass_100"
+    assert written["WebACLId"] == _WAF_ARN
+    runner.assert_exhausted()
+
+
+def test_aws_delete_orphan_web_acls_respects_scope_and_skips_attached() -> None:
+    in_scope_free = "arn:aws:wafv2:us-east-1:1:global/webacl/easy-x-sub-a-com-2/id-1"
+    in_scope_busy = "arn:aws:wafv2:us-east-1:1:global/webacl/easy-x-cdn-a-com/id-2"
+    in_scope_fail = "arn:aws:wafv2:us-east-1:1:global/webacl/easy-x-api-a-com/id-4"
+    long_domain = f"{'a' * 60}.{'b' * 60}.com"
+    long_acl_name = f"easy-x-{long_domain.replace('.', '-')}"[:126] + "-2"
+    in_scope_long = f"arn:aws:wafv2:us-east-1:1:global/webacl/{long_acl_name}/id-5"
+    sibling_domain = "arn:aws:wafv2:us-east-1:1:global/webacl/easy-x-my-a-com/id-3"
+    managed_tags = _aws_result(
+        {
+            "TagInfoForResource": {
+                "TagList": [{"Key": CF_MANAGED_COMMENT, "Value": CF_MANAGED_TAG_VALUE}]
+            }
+        }
+    )
+    runner = _ScriptedRunner(
+        [
+            _aws_result(
+                {
+                    "WebACLs": [
+                        {"Name": "easy-x-sub-a-com-2", "ARN": in_scope_free},
+                        {"Name": "easy-x-cdn-a-com", "ARN": in_scope_busy},
+                        {"Name": "easy-x-api-a-com", "ARN": in_scope_fail},
+                        {"Name": long_acl_name, "ARN": in_scope_long},
+                        {"Name": "easy-x-my-a-com", "ARN": sibling_domain},
+                    ]
+                }
+            ),
+            managed_tags,
+            _aws_result({"DistributionList": {"Quantity": 0, "Items": []}}),
+            _aws_result({"LockToken": "L1"}),
+            CommandResult(0, "", ""),
+            managed_tags,
+            _aws_result({"DistributionList": {"Quantity": 1, "Items": [{"Id": "dist-busy"}]}}),
+            CommandResult(1, "", "An error occurred (AccessDeniedException)"),
+            managed_tags,
+            _aws_result({"DistributionList": {"Quantity": 0, "Items": [], "IsTruncated": False}}),
+            _aws_result({"LockToken": "L5"}),
+            CommandResult(0, "", ""),
+        ]
+    )
+    adapter = AwsCloudFrontAdapter(runner, _FakeClock())
+    with pytest.raises(ValidationError):
+        adapter.delete_orphan_web_acls(_ACCESS_KEY, _SECRET_KEY, scope="sub.a.com")
+    removed, errors = adapter.delete_orphan_web_acls(
+        _ACCESS_KEY, _SECRET_KEY, scope=("sub.a.com", "cdn.a.com", "api.a.com", long_domain)
+    )
+    assert removed == (in_scope_free, in_scope_long)
+    assert len(errors) == 1
+    assert errors[0].startswith(f"aws:wafv2:{in_scope_fail}")
+    runner.assert_exhausted()
+
+
+def test_aws_delete_distribution_pages_subscriptions_and_fetches_missing_etag() -> None:
+    dist_arn = "arn:aws:cloudfront::123456789012:distribution/dist-1"
+    sub_arn = "arn:aws:pricingplanmanager:us-east-1:123456789012:subscription/sub-2"
+    runner = _ScriptedRunner(
+        [
+            _aws_result({"DistributionConfig": {"Enabled": False}, "ETag": "E1"}),
+            _aws_result(
+                {
+                    "subscriptionSummaries": [
+                        {"arn": "sub-failed", "status": "FAILED", "resourceArns": [dist_arn]}
+                    ],
+                    "NextToken": "tok-2",
+                }
+            ),
+            _aws_result(
+                {
+                    "subscriptionSummaries": [
+                        {"arn": sub_arn, "status": " ACTIVE ", "resourceArns": [dist_arn]}
+                    ]
+                }
+            ),
+            _aws_result({"arn": sub_arn, "eTag": "ETAG-GET"}),
+            _aws_result({"status": "CANCELED"}),
+            _aws_result({"Distribution": {"Status": "Deployed"}, "ETag": "E1"}),
+            CommandResult(0, "", ""),
+        ]
+    )
+    AwsCloudFrontAdapter(runner, _FakeClock()).delete_distribution(
+        _ACCESS_KEY, _SECRET_KEY, "dist-1"
+    )
+    assert "--starting-token" in runner.calls[2][0]
+    assert "tok-2" in runner.calls[2][0]
+    assert "get-subscription" in runner.calls[3][0]
+    assert "ETAG-GET" in runner.calls[4][0]
+    runner.assert_exhausted()
+
+
+def test_aws_delete_distribution_tolerates_long_v1_usage_and_waf_failure() -> None:
+    long_v1_usage = (
+        "usage: aws [options] <command> <subcommand> [<subcommand> ...] [parameters]\n"
+        + "x" * 220
+        + "\naws: error: argument command: Invalid choice, valid choices are: acm | cloudfront"
+    )
+    runner = _ScriptedRunner(
+        [
+            _aws_result(
+                {"DistributionConfig": {"Enabled": True, "WebACLId": _WAF_ARN}, "ETag": "E1"}
+            ),
+            CommandResult(2, "", long_v1_usage),
+            _aws_result({"Distribution": _distribution_description("dist-1"), "ETag": "E2"}),
+            _aws_result({"Distribution": {"Status": "Deployed"}, "ETag": "E2"}),
+            CommandResult(0, "", ""),
+            CommandResult(1, "", "An error occurred (AccessDeniedException) on wafv2"),
+        ]
+    )
+    AwsCloudFrontAdapter(runner, _FakeClock()).delete_distribution(
+        _ACCESS_KEY, _SECRET_KEY, "dist-1"
+    )
+    assert "update-distribution" in runner.calls[2][0]
+    assert json.loads(runner.calls[2][2] or b"{}") == {"Enabled": False, "WebACLId": ""}
+    assert "delete-distribution" in runner.calls[4][0]
+    runner.assert_exhausted()
 
 
 def test_aws_delete_distribution_times_out_waiting_for_deployment() -> None:
@@ -377,6 +689,7 @@ def test_aws_delete_distribution_times_out_waiting_for_deployment() -> None:
     runner = _ScriptedRunner(
         [
             _aws_result({"DistributionConfig": {"Enabled": True}, "ETag": "E1"}),
+            _aws_result({"subscriptionSummaries": []}),
             _aws_result(
                 {"Distribution": _distribution_description("dist-1"), "ETag": "E2"}
             ),
@@ -395,6 +708,7 @@ def test_aws_delete_distribution_does_not_swallow_failures() -> None:
     runner = _ScriptedRunner(
         [
             _aws_result({"DistributionConfig": {"Enabled": False}, "ETag": "E1"}),
+            _aws_result({"subscriptionSummaries": []}),
             CommandResult(1, "", "distribution in use"),
         ]
     )
@@ -409,6 +723,7 @@ def test_aws_delete_distribution_waits_when_already_disabled() -> None:
     runner = _ScriptedRunner(
         [
             _aws_result({"DistributionConfig": {"Enabled": False}, "ETag": "E1"}),
+            _aws_result({"subscriptionSummaries": []}),
             _aws_result({"Distribution": {"Status": "InProgress"}, "ETag": "E1"}),
             _aws_result({"Distribution": {"Status": "Deployed"}, "ETag": "E1"}),
             CommandResult(0, "", ""),
@@ -419,8 +734,8 @@ def test_aws_delete_distribution_waits_when_already_disabled() -> None:
     )
     commands = [call[0] for call in runner.calls]
     assert not any("update-distribution" in command for command in commands)
-    assert "get-distribution" in commands[1]
-    assert "delete-distribution" in commands[3]
+    assert "get-distribution" in commands[2]
+    assert "delete-distribution" in commands[4]
     assert clock.sleeps == [10.0]
 
 
@@ -562,6 +877,8 @@ def test_aws_list_distributions_parses_a_flat_distribution_summary() -> None:
         _ACCESS_KEY, _SECRET_KEY
     )
     assert distribution.distribution_id == "dist-1"
+    assert distribution.arn == "arn:aws:cloudfront::123456789012:distribution/dist-1"
+    assert distribution.web_acl_arn == _WAF_ARN
     assert distribution.aliases == ("a.example.com",)
     assert distribution.origin_domain == "origin.example.com"
     assert distribution.acm_certificate_arn == _ACM_ARN

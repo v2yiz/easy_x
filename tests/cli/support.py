@@ -626,6 +626,10 @@ class _CloudFront:
         self.distributions: dict[str, CloudFrontDistribution] = {}
         self.credentials: list[tuple[str, str]] = []
         self.acm_arn = "arn:aws:acm:us-east-1:1:certificate/cert-1"
+        self.orphan_web_acls: tuple[str, ...] = ()
+        self.orphan_web_acl_errors: tuple[str, ...] = ()
+        self.orphan_waf_scopes: list[tuple[str, ...] | None] = []
+        self.cli_version_error = False
 
     def ensure_acm_certificate(
         self, access_key_id: str, secret_access_key: SecretStr, domain_name: str
@@ -686,6 +690,8 @@ class _CloudFront:
             origin_domain=origin_domain,
             acm_certificate_arn=acm_certificate_arn,
             etag="etag-1",
+            arn="arn:aws:cloudfront::123456789012:distribution/dist-1",
+            web_acl_arn="arn:aws:wafv2:us-east-1:123456789012:global/webacl/easy-x-sub/waf-1",
         )
 
     def wait_distribution_deployed(
@@ -698,10 +704,38 @@ class _CloudFront:
     ) -> None:
         self._calls.add(f"cloudfront.wait_deployed:{distribution_id}")
 
+    def verify_cli_version(self) -> str:
+        if self.cli_version_error:
+            raise CloudApiError("模式 3 需要 AWS CLI v2 >= 2.36.12，当前为 aws-cli/1.29.10")
+        self._calls.add("cloudfront.verify_cli_version")
+        return "aws-cli/2.36.12"
+
+    def ensure_free_plan_subscription(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        *,
+        distribution_arn: str,
+        web_acl_arn: str,
+    ) -> None:
+        assert distribution_arn and web_acl_arn
+        self._calls.add(f"cloudfront.free_plan:{distribution_arn}")
+
     def delete_distribution(
         self, access_key_id: str, secret_access_key: SecretStr, distribution_id: str
     ) -> None:
         self._calls.add(f"cloudfront.delete:{distribution_id}")
+
+    def delete_orphan_web_acls(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        *,
+        scope: Sequence[str] | None = None,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        self._calls.add("cloudfront.delete_orphan_web_acls")
+        self.orphan_waf_scopes.append(None if scope is None else tuple(scope))
+        return self.orphan_web_acls, self.orphan_web_acl_errors
 
 class _Certbot:
     def __init__(self, calls: _Calls) -> None:

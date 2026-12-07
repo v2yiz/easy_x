@@ -84,19 +84,34 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
 
 ### 2.3 Cloudflare 控制台必选项（模式 2 / 模式 4）
 
-模式 2 / 模式 4 经 Cloudflare 橙云代理流量，安装前请在目标 Zone 控制台确认以下设置（`easy_x` 不修改 Zone 级开关）：
+安装前请在目标 Zone 控制台确认以下设置（`easy_x` 仅校验配置，由操作者在控制台维护 Zone 级开关）：
 
-1. **SSL/TLS → Overview**（必选）：将加密模式设为 **Full (strict)**（安装与 `apply-cloud` 会自动校验）。模式 2 / 模式 4 采用 HTTPUpgrade，无需开启 **Network → gRPC**。
-2. **Security → WAF / Bot Fight Mode**（如已开启）：未部署订阅时公网验收会向 `/__easy_x_404_check__` 发送 `POST` 探活，请放行该路径以免造成安装期或 `apply-cloud` 误报失败；部署订阅时请一并放行 `/subscribe`、`/sub`，避免 WAF 拦截返回的 `403` 掩盖 Token 守卫校验。
+1. **SSL/TLS → Overview**：加密模式设为 **Full (strict)**。
+2. **Security → WAF / Bot Fight Mode**（如已开启）：放行 `/__easy_x_404_check__`、`/subscribe` 与 `/sub`，确保公网探活与订阅鉴权正常。
 
 ## 3. AWS 凭证准备（模式 3）
 
-模式 3 使用 AWS CloudFront 与 AWS Certificate Manager (ACM) 证书。AWS 密钥仅在当前进程内存中使用，安装后本机内置 985 GiB 月度流量熔断保护。
+模式 3 使用 **AWS CloudFront Flat-Rate Free 套餐（`$0/月`，每月 100 GB 基准流量 + 100 万次请求、无超额计费）**，由 `easy_x` 自动编排 ACM 证书、专属受管 AWS WAF Web ACL（默认 `Allow`、无拦截规则，仅满足套餐绑定前置条件）与 CloudFront 分发。AWS 密钥仅存于进程内存，本机内置 100 GiB（约 107 GB）月度下行字节保护。
+
+> [!IMPORTANT]
+> - **账号资格**：需使用具备 Flat-Rate 套餐资格的正式计费 AWS 账号（新号 AWS Free Tier 期间暂不支持开通 Flat-Rate 套餐），单账号支持最多 3 个 CloudFront Free 套餐。
+> - **主机 AWS CLI**：远端主机需提前安装官方 **AWS CLI v2 ≥ `2.36.12`**（内置 `pricing-plan-manager` 子命令），并确保 `/usr/local/bin/aws` 优先于系统自带的旧版 v1；安装与 `apply-cloud` 会前置校验版本。
+
+在远端主机安装官方 AWS CLI v2 并自检版本（`x86_64` 示例，`arm64` 将链接中的 `x86_64` 改为 `aarch64`）：
+
+```bash
+sudo apt-get update && sudo apt-get install -y curl ca-certificates unzip
+sudo apt-get remove -y awscli || true
+rm -rf /tmp/aws /tmp/awscliv2.zip
+curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+unzip -oq /tmp/awscliv2.zip -d /tmp && sudo /tmp/aws/install --update
+hash -r && aws --version   # 确认输出 aws-cli/2.36.12 或更高版本
+```
 
 ### 3.1 注册与登录
 
 1. 通过 [AWS 国际区注册入口](https://signin.aws.amazon.com/signup?request_type=register) 完成账号注册。
-2. 使用根用户邮箱登录 [AWS 管理控制台](https://console.aws.amazon.com/)。
+2. 使用根用户邮箱登录 [AWS 管理控制台](https://console.aws.amazon.com/)；若为新注册的 Free Tier 账号，需在账单控制台将账号升级为标准付费计划以解锁 Flat-Rate 套餐资格。
 
 ### 3.2 创建最小权限策略与 IAM 用户
 
@@ -127,12 +142,6 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
       }
     },
     {
-      "Sid": "CallerIdentity",
-      "Effect": "Allow",
-      "Action": ["sts:GetCallerIdentity"],
-      "Resource": "*"
-    },
-    {
       "Sid": "CloudFrontDistributionManagement",
       "Effect": "Allow",
       "Action": [
@@ -141,7 +150,32 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
         "cloudfront:GetDistributionConfig",
         "cloudfront:UpdateDistribution",
         "cloudfront:ListDistributions",
+        "cloudfront:ListDistributionsByWebACLId",
         "cloudfront:DeleteDistribution"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CloudFrontFlatRateWaf",
+      "Effect": "Allow",
+      "Action": [
+        "wafv2:CreateWebACL",
+        "wafv2:GetWebACL",
+        "wafv2:ListWebACLs",
+        "wafv2:DeleteWebACL",
+        "wafv2:TagResource",
+        "wafv2:ListTagsForResource"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CloudFrontFlatRateSubscription",
+      "Effect": "Allow",
+      "Action": [
+        "pricingplanmanager:CreateSubscription",
+        "pricingplanmanager:GetSubscription",
+        "pricingplanmanager:ListSubscriptions",
+        "pricingplanmanager:CancelSubscription"
       ],
       "Resource": "*"
     }

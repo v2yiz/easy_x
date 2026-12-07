@@ -284,3 +284,125 @@ def test_purge_cloud_requires_exactly_one_scope(tmp_path: Path) -> None:
             all_zones=True,
             target_domains=("sub.example.com",),
         )
+
+
+def test_purge_cloud_skips_aws_cleanup_when_the_cli_is_too_old(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.cloudfront.failures.add("cli_version")
+
+    report = cloud_purge.run_purge_cloud(
+        host.container,
+        cf_token=SecretStr(_CF_TOKEN),
+        zone_name="example.com",
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+
+    assert any(entry.startswith("aws:cli 版本校验失败") for entry in report.errors)
+    assert report.deleted == ()
+    assert "list_distributions" not in host.cloudfront.calls
+    assert "delete_orphan_web_acls" not in host.cloudfront.calls
+
+
+def test_purge_cloud_treats_a_denied_waf_listing_as_skipped(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.cloudfront.failures.add("waf_denied")
+    steps: list[str] = []
+
+    report = cloud_purge.run_purge_cloud(
+        host.container,
+        cf_token=SecretStr(_CF_TOKEN),
+        zone_name="example.com",
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+        on_step=steps.append,
+    )
+
+    assert report.errors == ()
+    assert any("wafv2" in entry for entry in report.skipped)
+    assert "已跳过：缺少 wafv2 权限，未清理受管 WAF Web ACL" in steps
+
+
+def test_purge_cloud_records_orphan_web_acls_and_partial_errors(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    acl_ok = "arn:aws:wafv2:us-east-1:1:global/webacl/easy-x-sub-example-com/id-1"
+    acl_err = "aws:wafv2:arn:aws:wafv2:us-east-1:1:global/webacl/easy-x-sub/id-2 清理失败：denied"
+    host.cloudfront.orphan_web_acls = (acl_ok,)
+    host.cloudfront.orphan_web_acl_errors = (acl_err,)
+    steps: list[str] = []
+
+    report = cloud_purge.run_purge_cloud(
+        host.container,
+        zone_name="example.com",
+        target_domains=("sub.example.com",),
+        cf_token=SecretStr(_CF_TOKEN),
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+        on_step=steps.append,
+    )
+
+    assert host.cloudfront.orphan_waf_scopes == [("sub.example.com",)]
+    assert f"aws:wafv2:{acl_ok}" in report.deleted
+    assert report.errors == (acl_err,)
+    assert "已完成：受管 WAF Web ACL 清理" not in steps
+
+
+def test_uninstall_keeps_state_when_orphan_waf_cleanup_fails(tmp_path: Path) -> None:
+    from easy_x.workflows import uninstall
+
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    acl_err = "aws:wafv2:arn:aws:wafv2:us-east-1:1:global/webacl/easy-x-sub/id-1 清理失败：denied"
+    host.cloudfront.orphan_web_acl_errors = (acl_err,)
+
+    report = uninstall.run_uninstall(
+        host.container,
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+
+    assert host.cloudfront.orphan_waf_scopes == [("sub.example.com",)]
+    assert acl_err in report.cloud_errors
+    assert host.paths.state_file.exists()
+
+    # 顶层 delete_orphan_web_acls 抛错同样会记录 aws:wafv2 失败并保留 state.json。
+    host.cloudfront.orphan_web_acl_errors = ()
+    host.cloudfront.failures.add("waf")
+    failed = uninstall.run_uninstall(
+        host.container,
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+    assert any(entry.startswith("aws:wafv2 清理失败") for entry in failed.cloud_errors)
+    assert host.paths.state_file.exists()
+
+    # AWS CLI 版本不足时跳过 AWS 资源清理并保留 state.json 供补齐后重试。
+    host.cloudfront.failures.clear()
+    host.cloudfront.failures.add("cli_version")
+    stale = uninstall.run_uninstall(
+        host.container,
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+    assert any(entry.startswith("aws:cli 版本校验失败") for entry in stale.cloud_errors)
+    assert host.paths.state_file.exists()
+
+
+def test_uninstall_treats_a_denied_waf_listing_as_skipped(tmp_path: Path) -> None:
+    from easy_x.workflows import uninstall
+
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.cloudfront.failures.add("waf_denied")
+
+    report = uninstall.run_uninstall(
+        host.container,
+        aws_access_key_id=_AWS_KEY,
+        aws_secret_access_key=SecretStr(_AWS_SECRET),
+    )
+
+    # 缺 wafv2 权限不得阻塞卸载：不记 error、state.json 正常删除，事后用 purge-cloud 清。
+    assert report.cloud_errors == ()
+    assert not host.paths.state_file.exists()
+    assert "delete_orphan_web_acls" in host.cloudfront.calls
+    assert any(entry.startswith("aws:cloudfront:") for entry in report.cloud_deleted)

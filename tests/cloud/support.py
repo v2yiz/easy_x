@@ -29,6 +29,8 @@ _SECRET_KEY = SecretStr("test-secret-access-key")
 
 _ACM_ARN = "arn:aws:acm:us-east-1:123456789012:certificate/abc"
 
+_WAF_ARN = "arn:aws:wafv2:us-east-1:123456789012:global/webacl/easy-x-cdn-example-com/waf-1"
+
 _OPENSSL_X509_OUTPUT = (
     "notAfter=Jun  1 00:00:00 2030 GMT\n"
     f"SHA256 Fingerprint={':'.join(['AB'] * 32)}\n"
@@ -54,7 +56,6 @@ _MANAGED_DRIFT_PATHS: tuple[tuple[str, object], ...] = (
     ("DefaultCacheBehavior.OriginRequestPolicyId", "216adef6-5c7f-47e4-b989-5492eafa07d3"),
     ("HttpVersion", "http1.1"),
     ("IsIPV6Enabled", True),
-    ("PriceClass", "PriceClass_All"),
     ("Origins.Items.0.CustomOriginConfig.OriginProtocolPolicy", "http-only"),
     (
         "Origins.Items.0.CustomOriginConfig.OriginSslProtocols",
@@ -122,7 +123,7 @@ class _ScriptedHttpClient:
 class _ScriptedRunner:
     """CommandRunner double answering from an ordered script of results."""
 
-    def __init__(self, results: Sequence[CommandResult]) -> None:
+    def __init__(self, results: Sequence[CommandResult | Exception]) -> None:
         self._results = list(results)
         self.calls: list[
             tuple[tuple[str, ...], Mapping[str, str] | None, bytes | None, float | None]
@@ -141,7 +142,13 @@ class _ScriptedRunner:
         self.calls.append((command, env, input_data, timeout))
         if not self._results:
             raise AssertionError(f"unexpected command: {command}")
-        return self._results.pop(0)
+        nxt = self._results.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    def assert_exhausted(self) -> None:
+        assert not self._results, f"unconsumed scripted results: {self._results}"
 
 class _RespondingRunner:
     """CommandRunner double that answers every call through one callback."""
@@ -259,10 +266,12 @@ def _distribution_summary(
     """One list-distributions item: a flat DistributionSummary without DistributionConfig."""
     return {
         "Id": distribution_id,
+        "ARN": f"arn:aws:cloudfront::123456789012:distribution/{distribution_id}",
         "DomainName": f"{distribution_id}.cloudfront.net",
         "Status": "Deployed",
         "Comment": comment,
         "Enabled": True,
+        "WebACLId": _WAF_ARN,
         "Aliases": {"Quantity": len(aliases), "Items": list(aliases)},
         "Origins": {
             "Quantity": 1,
@@ -282,11 +291,13 @@ def _distribution_description(
     """One get/create/update-distribution payload: the config nested under DistributionConfig."""
     return {
         "Id": distribution_id,
+        "ARN": f"arn:aws:cloudfront::123456789012:distribution/{distribution_id}",
         "DomainName": f"{distribution_id}.cloudfront.net",
         "Status": "Deployed",
         "DistributionConfig": {
             "Comment": comment,
             "Enabled": True,
+            "WebACLId": _WAF_ARN,
             "Aliases": {"Quantity": len(aliases), "Items": list(aliases)},
             "Origins": {"Quantity": 1, "Items": [{"DomainName": origin_domain}]},
             "ViewerCertificate": {"ACMCertificateArn": _ACM_ARN},
@@ -355,7 +366,8 @@ def _managed_distribution_config(**overrides: object) -> dict[str, object]:
         },
         "HttpVersion": "http2",
         "IsIPV6Enabled": False,
-        "PriceClass": "PriceClass_100",
+        "PriceClass": "PriceClass_All",
+        "WebACLId": _WAF_ARN,
     }
     config.update(overrides)
     return config

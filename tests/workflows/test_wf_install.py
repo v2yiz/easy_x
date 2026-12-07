@@ -83,7 +83,14 @@ def test_install_every_topology_end_to_end(tmp_path: Path, protocol: ProtocolId)
     assert {"curl", "openssl", "ufw", "iptables", "iproute2", "fail2ban"} <= set(baseline)
     assert "certbot" in application
     assert "openvpn" not in application
-    assert ("awscli" in application) is (protocol is ProtocolId.REALITY_CLOUDFRONT)
+    assert "awscli" not in application
+    if protocol is ProtocolId.REALITY_CLOUDFRONT:
+        calls = host.cloudfront.calls
+        assert calls[0] == "verify_cli_version"
+        wait_idx = next(i for i, item in enumerate(calls) if item.startswith("wait_deployed:"))
+        plan_idx = next(i for i, item in enumerate(calls) if item.startswith("free_plan:"))
+        assert wait_idx < plan_idx
+        assert any(item.startswith("aws:wafv2:") for item in result.retained_cloud_inventory)
     assert host.paths.host_init_marker_file.exists()
 
     fstab = (host.paths.etc_dir.parent / "fstab").read_text(encoding="utf-8")
@@ -757,3 +764,23 @@ def test_install_reloads_already_active_units_on_resume(tmp_path: Path) -> None:
     assert ("systemctl", "reload-or-restart", "easy_x-caddy.service") in host.runner.calls
     assert ("systemctl", "enable", "--now", "easy_x-singbox.service") not in host.runner.calls
     assert ("systemctl", "enable", "--now", "easy_x-caddy.service") not in host.runner.calls
+
+
+def test_install_cloudfront_fails_on_cli_version_before_apt_and_surfaces_free_plan_error(
+    tmp_path: Path,
+) -> None:
+    from easy_x.domain.errors import CloudApiError
+
+    stale_host = _Host(tmp_path / "stale")
+    stale_host.cloudfront.failures.add("cli_version")
+    with pytest.raises(CloudApiError, match="cli version"):
+        install.run_install(stale_host.container, _request(ProtocolId.REALITY_CLOUDFRONT))
+    assert not stale_host.paths.host_init_marker_file.exists()
+    assert not any(call[:1] == ("apt-get",) for call in stale_host.runner.calls)
+
+    plan_host = _Host(tmp_path / "plan")
+    plan_host.cloudfront.failures.add("free_plan")
+    with pytest.raises(CloudApiError, match="free plan") as excinfo:
+        _install(plan_host, ProtocolId.REALITY_CLOUDFRONT)
+    assert "aws:cloudfront:" in str(excinfo.value)
+    assert not plan_host.paths.state_file.exists()

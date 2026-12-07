@@ -9,6 +9,7 @@ from easy_x.domain.cdn_edges import fixed_cdn_endpoints
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
     CERTBOT_LINEAGE_DIRECT,
+    DEFAULT_CDN_TRAFFIC_PROTECTION_GB,
     ORIGIN_KEY_HEADER,
 )
 from easy_x.domain.errors import (
@@ -278,6 +279,7 @@ def apply_cloud(
             )
             if key_id is None or aws_secret_access_key is None:
                 raise ValidationError(f"{state.protocol.value} 需要 AWS 凭据")
+            container.cloudfront.verify_cli_version()
             # 证书以云上现状为准：state 里的 ARN 被删掉或换掉时在这里自愈。
             cert_arn, validation = container.cloudfront.ensure_acm_certificate(
                 key_id, aws_secret_access_key, subscription_domain
@@ -307,16 +309,26 @@ def apply_cloud(
                 origin_header_name=ORIGIN_KEY_HEADER,
                 confirm_takeover=confirm_takeover,
             )
+            protection_gb = state.cdn_traffic_protection_gb
+            if protection_gb is None or protection_gb > DEFAULT_CDN_TRAFFIC_PROTECTION_GB:
+                protection_gb = DEFAULT_CDN_TRAFFIC_PROTECTION_GB
             state = replace(
                 state,
                 aws_acm_certificate_arn=cert_arn,
                 aws_cloudfront_distribution_id=distribution.distribution_id,
                 aws_cloudfront_domain=distribution.domain_name,
+                cdn_traffic_protection_gb=protection_gb,
             )
             # 先落盘再等部署：900s 超时或后续 DNS/规则失败时，state 仍指向本次收敛的分发。
             store.save_state(state)
             container.cloudfront.wait_distribution_deployed(
                 key_id, aws_secret_access_key, distribution.distribution_id
+            )
+            container.cloudfront.ensure_free_plan_subscription(
+                key_id,
+                aws_secret_access_key,
+                distribution_arn=distribution.arn,
+                web_acl_arn=distribution.web_acl_arn,
             )
         if spec.cdn_provider != "cloudfront":
             if spec.cdn_provider == "cloudflare":

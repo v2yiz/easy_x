@@ -67,7 +67,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.29.1"
+DEFAULT_VERSION = "0.30.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -989,7 +989,8 @@ def _cmd_cleanup_partial(
             *(
                 [
                     "修复本地问题后重跑 sudo easy_x cleanup-partial；确需放弃续装可用 "
-                    "sudo easy_x purge-cloud 清理云端残留（缺 AWS 凭据时不会清理 CloudFront/ACM）"
+                    "sudo easy_x purge-cloud 清理云端残留"
+                    "（缺 AWS 凭据时不会清理 CloudFront/ACM/WAF）"
                 ]
                 if report.non_critical_errors or report.retained_cloud_inventory
                 else []
@@ -1048,7 +1049,7 @@ def _cmd_purge_cloud(
     _require_confirmation(
         io,
         args,
-        "将删除 Token 可见的所有 Zone 与 AWS 账号下归属 easy_x 的 CloudFront/ACM 资源"
+        "将删除 Token 可见的所有 Zone 与 AWS 账号下归属 easy_x 的 CloudFront/ACM/WAF 资源"
         "（不按域名收敛），确认继续"
         if all_zones
         else "将删除 easy_x 拥有的云资源，确认继续",
@@ -1102,7 +1103,7 @@ def _cmd_uninstall(
         and spec.cdn_provider == "cloudfront"
     ):
         aws_key_id = aws_key_id or prompt_text(
-            io, "AWS Access Key ID（留空跳过 CloudFront 与 ACM 清理）", default=""
+            io, "AWS Access Key ID（留空跳过 CloudFront、ACM 与 WAF 清理）", default=""
         )
         if aws_key_id:
             aws_password = aws_password or prompt_secret(

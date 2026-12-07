@@ -331,6 +331,8 @@ def run_install(
         store = StateStore(container.fs, paths)
         if store.state_exists():
             raise StateError("已存在 state.json，拒绝覆盖已安装节点")
+        if spec.cdn_provider == "cloudfront":
+            container.cloudfront.verify_cli_version()
         notify("开始：服务器初始化")
         init_result = run_init(
             container,
@@ -398,8 +400,6 @@ def run_install(
             "certbot",
             "python3-certbot-dns-cloudflare",
         ]
-        if spec.cdn_provider == "cloudfront":
-            packages.append("awscli")
         local_warnings: list[str] = []
         try:
             notify("开始：系统依赖安装")
@@ -460,11 +460,14 @@ def run_install(
                     origin_header_name=ORIGIN_KEY_HEADER,
                     confirm_takeover=confirm_takeover,
                 )
-                for resource in (
+                resources = [
                     f"cloudflare:dns:{request.cf_origin_domain}",
                     f"aws:cloudfront:{distribution.distribution_id}",
                     f"cloudflare:dns:{request.subscription_domain}",
-                ):
+                ]
+                if distribution.web_acl_arn:
+                    resources.append(f"aws:wafv2:{distribution.web_acl_arn}")
+                for resource in resources:
                     progress = journal.record_cloud_resource(progress, resource)
                 cloud = replace(
                     cloud,
@@ -473,6 +476,17 @@ def run_install(
                     aws_cloudfront_domain=distribution.domain_name,
                 )
                 notify("已完成：CloudFront 分配与回源/订阅 DNS 记录")
+                # 绑定 Flat-Rate Free 套餐前必须先等带 WebACLId 的分发部署完成。
+                container.cloudfront.wait_distribution_deployed(
+                    key_id, aws_secret, distribution.distribution_id
+                )
+                container.cloudfront.ensure_free_plan_subscription(
+                    key_id,
+                    aws_secret,
+                    distribution_arn=distribution.arn,
+                    web_acl_arn=distribution.web_acl_arn,
+                )
+                notify("已完成：CloudFront Flat-Rate Free 套餐绑定")
             elif spec.cdn_provider == "cloudflare":
                 assert cf_node_domain is not None  # 入口已校验 CDN 拓扑必需
                 container.cloudflare.upsert_dns_record(

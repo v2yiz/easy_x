@@ -186,7 +186,8 @@ def test_apply_local_unblock_rolls_over_a_finished_billing_period(tmp_path: Path
     assert usage.used_bytes == 0
     assert not usage.blocked and usage.enforced
     limit_bytes = (
-        host.state_store.load_state().cdn_traffic_protection_gb or 985
+        host.state_store.load_state().cdn_traffic_protection_gb
+        or DEFAULT_CDN_TRAFFIC_PROTECTION_GB
     ) * (1024**3)
     assert host.container.userinfo_file().read_text(encoding="utf-8") == (
         f"upload=0; download=0; total={limit_bytes}; expire=1780272000"
@@ -489,7 +490,8 @@ def test_install_seeds_the_userinfo_header_with_a_month_end_expiry(tmp_path: Pat
     _install(host, ProtocolId.REALITY_CLOUDFRONT)
     # 到期日不需要安装问答：由计费周期推出「下月 1 日 UTC 零点」（假时钟是 2026-05）。
     assert host.container.userinfo_file().read_text(encoding="utf-8") == (
-        f"upload=0; download=0; total={985 * (1024**3)}; expire=1780272000"
+        f"upload=0; download=0; total={DEFAULT_CDN_TRAFFIC_PROTECTION_GB * (1024**3)}; "
+        "expire=1780272000"
     )
 
 
@@ -497,6 +499,7 @@ def test_traffic_guard_on_cloudfront_blocks_the_cdn_inbound_and_rolls_over(tmp_p
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFRONT)
     state = host.state_store.load_state()
+    assert state.cdn_traffic_protection_gb == 100
     assert state.cdn_traffic_protection_gb == DEFAULT_CDN_TRAFFIC_PROTECTION_GB
     assert (host.paths.systemd_dir / "easy_x-cdn-traffic-guard.timer").exists()
     assert host.container.userinfo_file().read_text(encoding="utf-8") == (

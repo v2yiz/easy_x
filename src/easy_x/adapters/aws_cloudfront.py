@@ -1,8 +1,10 @@
-"""AWS CLI adapter: ACM certificates and CloudFront distributions."""
+"""AWS CLI adapter: ACM certificates, WAFv2 Web ACLs and CloudFront Flat-Rate Free."""
 
 import copy
 import json
+import re
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
@@ -22,16 +24,28 @@ _ORIGIN_REQUEST_POLICY_ID = "b689b0a8-53d0-40ab-baf2-68738e2966ac"
 _VIEWER_PROTOCOL_POLICY = "https-only"
 _HTTP_VERSION = "http2"
 _IPV6_ENABLED = False
-_PRICE_CLASS = "PriceClass_100"
+# Flat-Rate Free 套餐覆盖全球边缘节点，不按 PriceClass 分档计费；新建时用默认值，收敛时不覆盖。
+_DEFAULT_PRICE_CLASS = "PriceClass_All"
 _SSL_SUPPORT_METHOD = "sni-only"
 _MINIMUM_PROTOCOL_VERSION = "TLSv1.2_2021"
 _PENDING_VALIDATION_MAX_AGE = timedelta(hours=24)
+_WAF_SCOPE = "CLOUDFRONT"
+_WAF_NAME_SANITIZE_RE = re.compile(r"[^A-Za-z0-9-_]+")
+_WAF_SUFFIX_RE = re.compile(r"-\d+$")
+_AWS_CLI_VERSION_RE = re.compile(r"aws-cli/(\d+)\.(\d+)\.(\d+)")
+_AWS_CLI_MIN_VERSION = (2, 36, 12)
+_FLAT_RATE_PLAN_FAMILY = "CloudFront"
+_FLAT_RATE_PLAN_TIER = "FREE"
+_FLAT_RATE_APPROVAL_MODE = "IMMEDIATE"
+_ACTIVE_FREE_SUBSCRIPTION_STATUSES = frozenset({"ACTIVE", "SYNC_IN_PROGRESS"})
+_CANCELABLE_SUBSCRIPTION_STATUSES = frozenset(
+    {"ACTIVE", "SYNC_IN_PROGRESS", "PENDING_APPROVAL"}
+)
 _MANAGED_TOP: Mapping[str, object] = {
     "Comment": CF_MANAGED_COMMENT,
     "Enabled": True,
     "HttpVersion": _HTTP_VERSION,
     "IsIPV6Enabled": _IPV6_ENABLED,
-    "PriceClass": _PRICE_CLASS,
 }
 _EASY_X_TAG_KEY = CF_MANAGED_COMMENT
 _EASY_X_TAG_VALUE = CF_MANAGED_TAG_VALUE
@@ -217,6 +231,8 @@ def _distribution_document(value: object) -> CloudFrontDistribution:
     certificate = viewer.get("ACMCertificateArn") if isinstance(viewer, Mapping) else None
     etag = value.get("ETag")
     comment = config.get("Comment")
+    arn = value.get("ARN")
+    web_acl = config.get("WebACLId")
     return CloudFrontDistribution(
         distribution_id=json_string_field(value, "Id", "cloudfront distribution"),
         domain_name=json_string_field(value, "DomainName", "cloudfront distribution"),
@@ -227,6 +243,8 @@ def _distribution_document(value: object) -> CloudFrontDistribution:
         acm_certificate_arn=certificate if isinstance(certificate, str) else "",
         etag=etag if isinstance(etag, str) else "",
         comment=comment if isinstance(comment, str) else "",
+        arn=arn if isinstance(arn, str) else "",
+        web_acl_arn=web_acl if isinstance(web_acl, str) else "",
     )
 
 
@@ -576,6 +594,169 @@ class AwsCloudFrontAdapter:
                 raise CloudApiError("cloudfront pagination is missing NextMarker")
             marker = next_marker
 
+    def _waf_tags(
+        self, access_key_id: str, secret_access_key: SecretStr, resource_arn: str
+    ) -> dict[str, str]:
+        """The tag map of one WAFv2 Web ACL, keyed by tag key."""
+        payload = self._run_aws_json(
+            access_key_id,
+            secret_access_key,
+            [
+                "wafv2",
+                "list-tags-for-resource",
+                "--region",
+                _AWS_REGION,
+                "--resource-arn",
+                resource_arn,
+            ],
+        )
+        info = payload.get("TagInfoForResource") if isinstance(payload, Mapping) else None
+        entries = info.get("TagList") if isinstance(info, Mapping) else None
+        tags: dict[str, str] = {}
+        for entry in entries if isinstance(entries, list) else []:
+            if isinstance(entry, Mapping) and isinstance(entry.get("Key"), str):
+                tags[entry["Key"]] = str(entry.get("Value", ""))
+        return tags
+
+    def verify_cli_version(self) -> str:
+        """Verify AWS CLI v2 >= 2.36.12 is installed (required for pricing-plan-manager)."""
+        try:
+            result = self._runner.run(["aws", "--version"])
+        except ExternalCommandError as exc:
+            raise CloudApiError(
+                f"未检测到可用的 AWS CLI v2（需要 >= 2.36.12）：{exc}"
+            ) from None
+        output = f"{result.stdout} {result.stderr}".strip()
+        if result.returncode != 0:
+            raise CloudApiError(
+                f"aws --version 执行失败（退出码 {result.returncode}）：{output}"
+            )
+        match = _AWS_CLI_VERSION_RE.search(output)
+        if match is None:
+            raise CloudApiError(f"无法识别 AWS CLI 版本（需要 v2 >= 2.36.12）：{output}")
+        version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        if version < _AWS_CLI_MIN_VERSION:
+            raise CloudApiError(
+                f"模式 3 Flat-Rate Free 套餐需要 AWS CLI v2 >= 2.36.12，当前为 "
+                f"{match.group(0)}，请按 docs/preparation-guide.md 第 3 节安装官方 CLI v2"
+            )
+        return match.group(0)
+
+    def _list_waf_web_acls(
+        self, access_key_id: str, secret_access_key: SecretStr
+    ) -> list[Mapping[str, object]]:
+        """Every CLOUDFRONT-scoped WAFv2 Web ACL summary, following NextMarker."""
+        acls: list[Mapping[str, object]] = []
+        next_marker: str | None = None
+        while True:
+            args = ["wafv2", "list-web-acls", "--region", _AWS_REGION, "--scope", _WAF_SCOPE]
+            if next_marker is not None:
+                args.extend(["--next-marker", next_marker])
+            payload = self._run_aws_json(access_key_id, secret_access_key, args)
+            if not isinstance(payload, Mapping):
+                raise CloudApiError("wafv2 list-web-acls returned a malformed document")
+            items = payload.get("WebACLs", [])
+            if not isinstance(items, list):
+                raise CloudApiError("wafv2 list-web-acls returned malformed WebACLs")
+            acls.extend(item for item in items if isinstance(item, Mapping))
+            marker = payload.get("NextMarker")
+            if not isinstance(marker, str) or not marker:
+                return acls
+            next_marker = marker
+
+    def _ensure_waf_web_acl(
+        self, access_key_id: str, secret_access_key: SecretStr, alias_host: str
+    ) -> str:
+        """Reuse an easy_x-managed CLOUDFRONT Web ACL for this alias, or create one."""
+        sanitized = _WAF_NAME_SANITIZE_RE.sub("-", alias_host).strip("-") or "default"
+        base_name = f"easy-x-{sanitized}"[:128]
+        taken_names: set[str] = set()
+        candidates: list[tuple[str, str]] = []
+        for item in self._list_waf_web_acls(access_key_id, secret_access_key):
+            item_name = item.get("Name")
+            if not isinstance(item_name, str):
+                continue
+            taken_names.add(item_name)
+            suffix_match = _WAF_SUFFIX_RE.search(item_name)
+            is_candidate = item_name == base_name or (
+                suffix_match is not None
+                and item_name[: suffix_match.start()]
+                == base_name[: 128 - len(suffix_match.group(0))]
+            )
+            arn = item.get("ARN")
+            if is_candidate and isinstance(arn, str) and arn:
+                candidates.append((item_name, arn))
+        ordered = sorted(
+            candidates, key=lambda pair: (pair[0] != base_name, pair[0], pair[1])
+        )
+        for _, arn in ordered:
+            if (
+                self._waf_tags(access_key_id, secret_access_key, arn).get(_EASY_X_TAG_KEY)
+                == _EASY_X_TAG_VALUE
+            ):
+                return arn
+        name = base_name
+        suffix = 2
+        while name in taken_names:
+            tag = f"-{suffix}"
+            name = f"{base_name[: 128 - len(tag)]}{tag}"
+            suffix += 1
+        metric_name = re.sub(r"[^A-Za-z0-9]", "", name)[:128] or "easyx"
+        created = self._run_aws_json(
+            access_key_id,
+            secret_access_key,
+            [
+                "wafv2",
+                "create-web-acl",
+                "--region",
+                _AWS_REGION,
+                "--scope",
+                _WAF_SCOPE,
+                "--name",
+                name,
+                "--default-action",
+                '{"Allow":{}}',
+                "--visibility-config",
+                json.dumps(
+                    {
+                        "SampledRequestsEnabled": True,
+                        "CloudWatchMetricsEnabled": True,
+                        "MetricName": metric_name,
+                    }
+                ),
+                "--tags",
+                f"Key={_EASY_X_TAG_KEY},Value={_EASY_X_TAG_VALUE}",
+            ],
+        )
+        summary = _mapping_field(created, "Summary", "wafv2 create-web-acl")
+        return json_string_field(summary, "ARN", "wafv2 create-web-acl")
+
+    def _list_flat_rate_subscriptions(
+        self, access_key_id: str, secret_access_key: SecretStr
+    ) -> list[Mapping[str, object]]:
+        """Every pricing plan subscription summary in the account."""
+        subscriptions: list[Mapping[str, object]] = []
+        starting_token: str | None = None
+        while True:
+            args = ["pricing-plan-manager", "list-subscriptions", "--region", _AWS_REGION]
+            if starting_token is not None:
+                args.extend(["--starting-token", starting_token])
+            payload = self._run_aws_json(access_key_id, secret_access_key, args)
+            if not isinstance(payload, Mapping):
+                raise CloudApiError(
+                    "pricing-plan-manager list-subscriptions returned a malformed document"
+                )
+            items = payload.get("subscriptionSummaries", [])
+            if not isinstance(items, list):
+                raise CloudApiError(
+                    "pricing-plan-manager list-subscriptions returned malformed summaries"
+                )
+            subscriptions.extend(item for item in items if isinstance(item, Mapping))
+            token = payload.get("NextToken") or payload.get("nextToken")
+            if not isinstance(token, str) or not token:
+                return subscriptions
+            starting_token = token
+
     def ensure_distribution(
         self,
         access_key_id: str,
@@ -605,6 +786,7 @@ class AwsCloudFrontAdapter:
         for distribution in self.list_distributions(access_key_id, secret_access_key):
             if alias_host in distribution.aliases:
                 return self._converge_distribution(distribution, request)
+        web_acl_arn = self._ensure_waf_web_acl(access_key_id, secret_access_key, alias_host)
         config: dict[str, object] = {
             "CallerReference": f"easy-x-{alias_host}-{int(self._clock.now_utc().timestamp())}",
             "Comment": CF_MANAGED_COMMENT,
@@ -625,13 +807,26 @@ class AwsCloudFrontAdapter:
             "ViewerCertificate": _managed_viewer(acm_certificate_arn),
             "HttpVersion": _HTTP_VERSION,
             "IsIPV6Enabled": _IPV6_ENABLED,
-            "PriceClass": _PRICE_CLASS,
+            "PriceClass": _DEFAULT_PRICE_CLASS,
+            "WebACLId": web_acl_arn,
         }
-        created = self._run_aws_json(
-            access_key_id, secret_access_key,
-            ["cloudfront", "create-distribution", "--distribution-config", "file:///dev/stdin"],
-            input_data=json.dumps(config).encode("utf-8"), redact=(header_value,),
-        )
+        try:
+            created = self._run_aws_json(
+                access_key_id,
+                secret_access_key,
+                [
+                    "cloudfront",
+                    "create-distribution",
+                    "--distribution-config",
+                    "file:///dev/stdin",
+                ],
+                input_data=json.dumps(config).encode("utf-8"),
+                redact=(header_value,),
+            )
+        except CloudApiError:
+            with suppress(CloudApiError):
+                self._delete_managed_waf_web_acl(access_key_id, secret_access_key, web_acl_arn)
+            raise
         payload = dict(_mapping_field(created, "Distribution", "cloudfront create-distribution"))
         payload["ETag"] = created.get("ETag") if isinstance(created, Mapping) else ""
         return self._converge_distribution(_distribution_document(payload), request)
@@ -714,6 +909,8 @@ class AwsCloudFrontAdapter:
         expected_behavior = _managed_behavior()
         expected_viewer = _managed_viewer(request.acm_certificate_arn)
         expected_origin = _custom_origin_config()
+        existing_web_acl = config.get("WebACLId")
+        has_web_acl = isinstance(existing_web_acl, str) and bool(existing_web_acl)
         drifted = (
             _differs(config, managed)
             or _differs(behavior, expected_behavior)
@@ -721,10 +918,19 @@ class AwsCloudFrontAdapter:
             or _differs(custom, expected_origin)
             or origin.get("CustomHeaders") != expected_headers
             or "CloudFrontDefaultCertificate" in viewer
+            or not has_web_acl
         )
         if not drifted:
-            return replace(distribution, etag=etag)
+            return replace(
+                distribution,
+                etag=etag,
+                web_acl_arn=existing_web_acl if isinstance(existing_web_acl, str) else "",
+            )
         config.update(managed)
+        if not has_web_acl:
+            config["WebACLId"] = self._ensure_waf_web_acl(
+                access_key_id, secret_access_key, request.alias_host
+            )
         behavior.update(expected_behavior)
         viewer.update(expected_viewer)
         custom.update(expected_origin)
@@ -768,6 +974,172 @@ class AwsCloudFrontAdapter:
                 )
             self._clock.sleep(self._poll_interval)
 
+    def ensure_free_plan_subscription(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        *,
+        distribution_arn: str,
+        web_acl_arn: str,
+    ) -> None:
+        """Idempotently attach the CloudFront Flat-Rate Free plan to this distribution."""
+        if not distribution_arn or not web_acl_arn:
+            raise ValidationError("distribution arn and web acl arn must not be empty")
+        for subscription in self._list_flat_rate_subscriptions(access_key_id, secret_access_key):
+            status = str(subscription.get("status", "")).strip().upper()
+            if status not in _ACTIVE_FREE_SUBSCRIPTION_STATUSES:
+                continue
+            if (
+                str(subscription.get("planFamily", "")).strip().lower()
+                != _FLAT_RATE_PLAN_FAMILY.lower()
+                or str(subscription.get("planTier", "")).strip().lower()
+                != _FLAT_RATE_PLAN_TIER.lower()
+            ):
+                continue
+            arns = subscription.get("resourceArns", [])
+            if isinstance(arns, list) and distribution_arn in arns and web_acl_arn in arns:
+                return
+        self._run_aws_json(
+            access_key_id,
+            secret_access_key,
+            [
+                "pricing-plan-manager",
+                "create-subscription",
+                "--region",
+                _AWS_REGION,
+                "--plan-family",
+                _FLAT_RATE_PLAN_FAMILY,
+                "--plan-tier",
+                _FLAT_RATE_PLAN_TIER,
+                "--resource-arns",
+                distribution_arn,
+                web_acl_arn,
+                "--approval-mode",
+                _FLAT_RATE_APPROVAL_MODE,
+            ],
+        )
+
+    def _delete_managed_waf_web_acl(
+        self, access_key_id: str, secret_access_key: SecretStr, web_acl_arn: str
+    ) -> bool:
+        """Delete an unattached easy_x-managed CLOUDFRONT WAFv2 Web ACL."""
+        if not web_acl_arn or ":global/webacl/" not in web_acl_arn:
+            return False
+        try:
+            tags = self._waf_tags(access_key_id, secret_access_key, web_acl_arn)
+        except CloudApiError as exc:
+            if _is_not_found(exc, "WAFNonexistentItemException"):
+                return False
+            raise
+        if tags.get(_EASY_X_TAG_KEY) != _EASY_X_TAG_VALUE:
+            return False
+        marker: str | None = None
+        while True:
+            args = ["cloudfront", "list-distributions-by-web-acl-id", "--web-acl-id", web_acl_arn]
+            if marker is not None:
+                args.extend(["--marker", marker])
+            attached_payload = self._run_aws_json(access_key_id, secret_access_key, args)
+            dist_list = _mapping_field(
+                attached_payload,
+                "DistributionList",
+                "cloudfront list-distributions-by-web-acl-id",
+            )
+            attached_items = dist_list.get("Items", [])
+            if not isinstance(attached_items, list):
+                raise CloudApiError(
+                    "cloudfront list-distributions-by-web-acl-id returned malformed items"
+                )
+            if attached_items:
+                return False
+            if dist_list.get("IsTruncated") is not True:
+                break
+            next_marker = dist_list.get("NextMarker")
+            if not isinstance(next_marker, str) or not next_marker:
+                raise CloudApiError("cloudfront pagination is missing NextMarker")
+            marker = next_marker
+        acl_name, _, acl_id = web_acl_arn.split(":global/webacl/", 1)[1].partition("/")
+        if not acl_name or not acl_id:
+            return False
+        try:
+            described = self._run_aws_json(
+                access_key_id,
+                secret_access_key,
+                [
+                    "wafv2",
+                    "get-web-acl",
+                    "--region",
+                    _AWS_REGION,
+                    "--scope",
+                    _WAF_SCOPE,
+                    "--name",
+                    acl_name,
+                    "--id",
+                    acl_id,
+                ],
+            )
+            lock_token = json_string_field(described, "LockToken", "wafv2 get-web-acl")
+            self._run_aws_json(
+                access_key_id,
+                secret_access_key,
+                [
+                    "wafv2",
+                    "delete-web-acl",
+                    "--region",
+                    _AWS_REGION,
+                    "--scope",
+                    _WAF_SCOPE,
+                    "--name",
+                    acl_name,
+                    "--id",
+                    acl_id,
+                    "--lock-token",
+                    lock_token,
+                ],
+            )
+            return True
+        except CloudApiError as exc:
+            if _is_not_found(exc, "WAFNonexistentItemException"):
+                return False
+            raise
+
+    def delete_orphan_web_acls(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        *,
+        scope: Sequence[str] | None = None,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Delete unattached easy_x-managed CLOUDFRONT WAFv2 Web ACLs within scope."""
+        if isinstance(scope, str):
+            raise ValidationError("scope must be a sequence of domains, not a string")
+        sanitized_scope = tuple(
+            _WAF_NAME_SANITIZE_RE.sub("-", domain).strip("-")
+            for domain in (scope or ())
+            if domain
+        )
+        removed: list[str] = []
+        errors: list[str] = []
+        for item in self._list_waf_web_acls(access_key_id, secret_access_key):
+            name = item.get("Name")
+            arn = item.get("ARN")
+            if not isinstance(name, str) or not isinstance(arn, str):
+                continue
+            if scope is not None:
+                suffix_match = _WAF_SUFFIX_RE.search(name)
+                prefix = name[: suffix_match.start()] if suffix_match else name
+                limit = 128 - len(suffix_match.group(0)) if suffix_match else 128
+                in_scope = any(
+                    prefix == f"easy-x-{suffix}"[:limit] for suffix in sanitized_scope
+                )
+                if not in_scope:
+                    continue
+            try:
+                if self._delete_managed_waf_web_acl(access_key_id, secret_access_key, arn):
+                    removed.append(arn)
+            except CloudApiError as exc:
+                errors.append(f"aws:wafv2:{arn} 清理失败：{exc}")
+        return tuple(removed), tuple(errors)
+
     def delete_distribution(
         self,
         access_key_id: str,
@@ -776,15 +1148,83 @@ class AwsCloudFrontAdapter:
         *,
         timeout_seconds: float = 900.0,
     ) -> None:
-        """Disable, wait for the deployment, then delete, tolerating a vanished one."""
+        """Cancel Flat-Rate plan, disable, wait, delete distribution, then clean managed WAF."""
         if not distribution_id:
             raise ValidationError("cloudfront distribution id must not be empty")
         try:
             etag, config = self._distribution_config(
                 access_key_id, secret_access_key, distribution_id
             )
-            if config.get("Enabled") is True:
+        except CloudApiError as exc:
+            if _is_not_found(exc, "NoSuchDistribution"):
+                return
+            raise
+        raw_web_acl = config.get("WebACLId")
+        web_acl_arn = raw_web_acl if isinstance(raw_web_acl, str) and raw_web_acl else ""
+        # 绑定了 Flat-Rate 套餐的分发无法直接删除，需先取消订阅（Free 套餐立即生效）。
+        # 存量旧权限/旧 CLI 无法 list-subscriptions 时放行到后续删除流程。
+        subscriptions: list[Mapping[str, object]] = []
+        with suppress(CloudApiError):
+            subscriptions = self._list_flat_rate_subscriptions(
+                access_key_id, secret_access_key
+            )
+        dist_suffix = f"/{distribution_id}"
+        for subscription in subscriptions:
+            status = str(subscription.get("status", "")).strip().upper()
+            arns = subscription.get("resourceArns", [])
+            if status not in _CANCELABLE_SUBSCRIPTION_STATUSES or not isinstance(arns, list):
+                continue
+            if not any(isinstance(item, str) and item.endswith(dist_suffix) for item in arns):
+                continue
+            sub_arn = json_string_field(subscription, "arn", "pricing-plan-manager subscription")
+            sub_etag = subscription.get("eTag")
+            if not isinstance(sub_etag, str) or not sub_etag:
+                detail = self._run_aws_json(
+                    access_key_id,
+                    secret_access_key,
+                    [
+                        "pricing-plan-manager",
+                        "get-subscription",
+                        "--region",
+                        _AWS_REGION,
+                        "--arn",
+                        sub_arn,
+                    ],
+                )
+                sub_etag = (
+                    detail.get("eTag")
+                    if isinstance(detail, Mapping) and isinstance(detail.get("eTag"), str)
+                    else None
+                )
+                if not sub_etag:
+                    sub_doc = (
+                        detail.get("subscription")
+                        if isinstance(detail, Mapping)
+                        and isinstance(detail.get("subscription"), Mapping)
+                        else detail
+                    )
+                    sub_etag = json_string_field(
+                        sub_doc, "eTag", "pricing-plan-manager get-subscription"
+                    )
+            self._run_aws_json(
+                access_key_id,
+                secret_access_key,
+                [
+                    "pricing-plan-manager",
+                    "cancel-subscription",
+                    "--region",
+                    _AWS_REGION,
+                    "--arn",
+                    sub_arn,
+                    "--if-match",
+                    sub_etag,
+                ],
+            )
+        try:
+            if config.get("Enabled") is True or web_acl_arn:
                 config["Enabled"] = False
+                if web_acl_arn:
+                    config["WebACLId"] = ""
                 self._update_distribution(
                     access_key_id,
                     secret_access_key,
@@ -833,3 +1273,6 @@ class AwsCloudFrontAdapter:
         except CloudApiError as exc:
             if not _is_not_found(exc, "NoSuchDistribution"):
                 raise
+        # 分发已删除成功后，WAF 清理失败不再把整次删除标为失败，避免连带跳过 ACM 清理。
+        with suppress(CloudApiError):
+            self._delete_managed_waf_web_acl(access_key_id, secret_access_key, web_acl_arn)

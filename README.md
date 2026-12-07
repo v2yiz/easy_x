@@ -11,7 +11,7 @@
 
 ## 开始前准备
 
-- **主机环境**：全新 Debian 12/13 或 Ubuntu 22.04/24.04/26.04 LTS，具备公网 IPv4 与 `root` 权限；云安全组放行 SSH 与 TCP `443`。
+- **主机环境**：全新 Debian 12/13 或 Ubuntu 22.04/24.04/26.04 LTS，具备公网 IPv4 与 `root` 权限；云安全组放行 SSH 与 TCP `443`；模式 3 需提前安装官方 **AWS CLI v2 ≥ `2.36.12`**（`aws --version` 自检，安装步骤见 [前置准备手册](docs/preparation-guide.md#3-aws-凭证准备模式-3)）。
 - **域名**：1 个托管于 Cloudflare 的根域名，部署时使用其一级子域名。
 - **云端凭据**：Cloudflare API Token（全模式）；AWS IAM 密钥（模式 3）。权限明细见 [前置准备手册](docs/preparation-guide.md)。
 
@@ -33,13 +33,13 @@ Host *
 | 模式 | 选项 | 核心与链路协议 | 所需凭据 |
 | :--- | :--- | :--- | :--- |
 | **1. 纯 Reality** | `1` | sing-box · VLESS Reality | Cloudflare Token |
-| **2. 纯 CloudFlare** | `2` | sing-box · VLESS HTTPUpgrade（无直连 Reality） | Cloudflare Token |
+| **2. 纯 CloudFlare** | `2` | sing-box · VLESS HTTPUpgrade | Cloudflare Token |
 | **3. Reality + CloudFront** | `3` | sing-box · VLESS Reality + WebSocket | Cloudflare Token + AWS 密钥 |
 | **4. Reality + CloudFlare** | `4` | sing-box · VLESS Reality + HTTPUpgrade | Cloudflare Token |
 
 > [!NOTE]
-> - **模式 2 / 模式 4**：通过 Cloudflare 橙云转发 `VLESS + HTTPUpgrade`，Zone 仅需设为 `Full (strict)`（无需开启 `Network → gRPC`），内置 6 个固定大厂边缘节点；模式 2 不部署直连 Reality，仅需 1 个一级子域名，由 Caddy 直接监听公网 `443`。
-> - **模式 3**：AWS CloudFront 分发配置为 `PriceClass_100`（约束订阅域名等默认 DNS 解析），代理节点默认通过 `*.cloudfront.182682.xyz` 优选域名接入；CDN 链路采用标准 RFC 6455 `WebSocket`（已配 `AllViewerExceptHostHeader` 透传握手头），内置 985 GiB 月度下行流量熔断保护，对齐免费额度。
+> - **模式 2 / 模式 4**：通过 Cloudflare 橙云转发 `VLESS + HTTPUpgrade`，Zone 设为 `Full (strict)`，内置 6 个固定大厂边缘节点；模式 2 仅需 1 个一级子域名，由 Caddy 直接监听公网 `443`。
+> - **模式 3**：使用 AWS CloudFront **Flat-Rate Free 套餐（`$0/月`，含 100 GB/月基准流量与 100 万次请求、无超额计费，需已升级为标准付费计划的 AWS 账号）**，自动编排 ACM 证书、专属受管 AWS WAF Web ACL（默认 `Allow`、无拦截规则）与全球边缘分发；代理节点默认通过 `*.cloudfront.182682.xyz` 优选域名接入，采用标准 RFC 6455 `WebSocket`（`AllViewerExceptHostHeader` 透传握手头），内置 `100 GiB`（约 `107 GB`，略超 100 GB 基准无额外扣费）月度下行保护。
 
 **<span style="color:red">模式推荐：</span>**
 
@@ -97,5 +97,5 @@ sudo easy_x show
 
 - **单端口复用**：公网仅开放 TCP `443`，统一承载代理、CDN 回源、订阅与伪装站分流。
 - **源站保护**：模式 2/3/4 通过 `X-Easy-X-Origin-Key` 校验回源请求，其余流量静默展示伪装站；全模式集成 UFW、Fail2ban 与内网 SSRF 阻断。
-- **流量熔断**：模式 3 内置 985 GiB 月度流量保护，达阈值自动切换阻断态，次月 UTC 零点自动恢复。
+- **流量熔断**：模式 3 内置 100 GiB（约 107 GB）月度下行保护（Flat-Rate Free 套餐无超额计费），达阈值自动切换阻断态，次月 UTC 零点自动恢复。
 - **探测分析**：自动记录 `443` 端口主动探测日志，可通过 `sudo easy_x hellogfw` 统计分析。

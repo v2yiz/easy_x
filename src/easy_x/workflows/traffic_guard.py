@@ -1,4 +1,4 @@
-"""985GB CDN traffic guard: sampling, fail-closed blocking and monthly recovery."""
+"""CDN traffic guard (100 GiB default): sampling, fail-closed blocking and monthly recovery."""
 
 import json
 from collections.abc import Mapping

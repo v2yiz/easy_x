@@ -542,6 +542,9 @@ class _CloudFront:
         self.distributions: dict[str, CloudFrontDistribution] = {}
         self.deleted: list[str] = []
         self.failures: set[str] = set()
+        self.orphan_web_acls: tuple[str, ...] = ()
+        self.orphan_web_acl_errors: tuple[str, ...] = ()
+        self.orphan_waf_scopes: list[tuple[str, ...] | None] = []
 
     def ensure_acm_certificate(
         self, access_key_id: str, secret_access_key: SecretStr, domain_name: str
@@ -605,8 +608,9 @@ class _CloudFront:
         origin_header_secret: SecretStr,
     ) -> CloudFrontDistribution:
         self.calls.append(f"distribution:{alias}")
+        dist_id = f"E{alias.upper()[:8]}"
         distribution = CloudFrontDistribution(
-            distribution_id=f"E{alias.upper()[:8]}",
+            distribution_id=dist_id,
             domain_name=f"d{alias}.cloudfront.net",
             status="Deployed",
             enabled=True,
@@ -614,6 +618,11 @@ class _CloudFront:
             origin_domain=origin_domain,
             acm_certificate_arn=acm_certificate_arn,
             comment="easy_x-managed",
+            arn=f"arn:aws:cloudfront::123456789012:distribution/{dist_id}",
+            web_acl_arn=(
+                "arn:aws:wafv2:us-east-1:123456789012:global/webacl/"
+                f"easy-x-{alias.replace('.', '-')}/waf-1"
+            ),
         )
         self.distributions[distribution.distribution_id] = distribution
         return distribution
@@ -630,6 +639,25 @@ class _CloudFront:
             raise CloudApiError("injected deployment failure")
         self.calls.append(f"wait_deployed:{distribution_id}")
 
+    def verify_cli_version(self) -> str:
+        if "cli_version" in self.failures:
+            raise CloudApiError("injected cli version failure")
+        self.calls.append("verify_cli_version")
+        return "aws-cli/2.36.12"
+
+    def ensure_free_plan_subscription(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        *,
+        distribution_arn: str,
+        web_acl_arn: str,
+    ) -> None:
+        assert distribution_arn and web_acl_arn
+        if "free_plan" in self.failures:
+            raise CloudApiError("injected free plan failure")
+        self.calls.append(f"free_plan:{distribution_arn}")
+
     def delete_distribution(
         self, access_key_id: str, secret_access_key: SecretStr, distribution_id: str
     ) -> None:
@@ -638,6 +666,24 @@ class _CloudFront:
         self.calls.append(f"delete_distribution:{distribution_id}")
         self.distributions.pop(distribution_id, None)
         self.deleted.append(distribution_id)
+
+    def delete_orphan_web_acls(
+        self,
+        access_key_id: str,
+        secret_access_key: SecretStr,
+        *,
+        scope: Sequence[str] | None = None,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        self.calls.append("delete_orphan_web_acls")
+        self.orphan_waf_scopes.append(None if scope is None else tuple(scope))
+        if "waf" in self.failures:
+            raise CloudApiError("injected waf failure")
+        if "waf_denied" in self.failures:
+            raise CloudApiError(
+                "aws wafv2 list-web-acls failed: exit 254: An error occurred "
+                "(AccessDenied) when calling the ListWebACLs operation"
+            )
+        return self.orphan_web_acls, self.orphan_web_acl_errors
 
 class _Certbot:
     """CertbotGateway double backed by an in-memory lineage registry."""
