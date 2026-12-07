@@ -74,7 +74,7 @@ class CertbotCertInfo:
 
 
 class CloudflareGateway(Protocol):
-    """Cloudflare API surface: token, DNS and Origin Rules."""
+    """Cloudflare API surface: token, DNS and Transform Rules."""
 
     def verify_token_and_zone(self, token: SecretStr, zone_name: str) -> str: ...
 

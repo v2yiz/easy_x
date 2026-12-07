@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.30.0 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.30.1 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐前，请先按 [前置准备手册](preparation-guide.md#3-aws-凭证准备模式-3) 安装官方 AWS CLI v2 ≥ `2.36.12` 并补齐 IAM 权限，再执行 `sudo easy_x apply-cloud`）。
