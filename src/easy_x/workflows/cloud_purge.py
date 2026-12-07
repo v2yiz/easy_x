@@ -100,7 +100,7 @@ def run_purge_cloud(
                     container.cloudflare.delete_own_transform_rules(cf_token, zone_id, scope)
                 )
             except CloudApiError as exc:
-                # 模式 1 与模式 2 的最小令牌没有 Transform Rules 读权限，没有可清的规则。
+                # 模式 1 与模式 3 的最小令牌没有 Transform Rules 读权限，没有可清的规则。
                 denied = "returned http 403" in str(exc)
                 (skipped if denied else errors).append(
                     "cloudflare:ruleset 未清理（令牌无 Transform Rules 权限）"

@@ -7,13 +7,13 @@
 - [前置准备手册](docs/preparation-guide.md)：域名规划、Cloudflare Token 与 AWS 密钥
 - [客户端使用指南](docs/client-guide.md)：客户端推荐、订阅导入与常见排查
 - [运维与排障指南](docs/operations-guide.md)：日常维护、证书续期、流量保护、卸载与排查
-- [系统架构与技术参考](docs/technical-reference.md)：架构设计、三模式拓扑与安全边界
+- [系统架构与技术参考](docs/technical-reference.md)：架构设计、四模式拓扑与安全边界
 
 ## 开始前准备
 
 - **主机环境**：全新 Debian 12/13 或 Ubuntu 22.04/24.04/26.04 LTS，具备公网 IPv4 与 `root` 权限；云安全组放行 SSH 与 TCP `443`。
 - **域名**：1 个托管于 Cloudflare 的根域名，部署时使用其一级子域名。
-- **云端凭据**：Cloudflare API Token（全模式）；AWS IAM 密钥（模式 2）。权限明细见 [前置准备手册](docs/preparation-guide.md)。
+- **云端凭据**：Cloudflare API Token（全模式）；AWS IAM 密钥（模式 3）。权限明细见 [前置准备手册](docs/preparation-guide.md)。
 
 ## SSH 连接保活（建议）
 
@@ -28,23 +28,25 @@ Host *
 
 ## 模式选择
 
-全模式统一使用最新稳定版 `sing-box` 并共用单 `443` 端口，均提供 Base64、Mihomo YAML 与官方 sing-box JSON 订阅。模式 1 提供 VLESS Reality 直连，模式 2/3 额外提供 CDN 备选链路：
+全模式统一使用最新稳定版 `sing-box` 并共用单 `443` 端口，均提供 Base64、Mihomo YAML 与官方 sing-box JSON 订阅。模式 1 提供纯 VLESS Reality 直连，模式 2 提供纯 Cloudflare CDN 链路，模式 3/4 提供 Reality 直连 + CDN 备选双链路：
 
 | 模式 | 选项 | 核心与链路协议 | 所需凭据 |
 | :--- | :--- | :--- | :--- |
 | **1. 纯 Reality** | `1` | sing-box · VLESS Reality | Cloudflare Token |
-| **2. Reality + CloudFront** | `2` | sing-box · VLESS Reality + WebSocket | Cloudflare Token + AWS 密钥 |
-| **3. Reality + CloudFlare** | `3` | sing-box · VLESS Reality + HTTPUpgrade | Cloudflare Token |
+| **2. 纯 CloudFlare** | `2` | sing-box · VLESS HTTPUpgrade（无直连 Reality） | Cloudflare Token |
+| **3. Reality + CloudFront** | `3` | sing-box · VLESS Reality + WebSocket | Cloudflare Token + AWS 密钥 |
+| **4. Reality + CloudFlare** | `4` | sing-box · VLESS Reality + HTTPUpgrade | Cloudflare Token |
 
 > [!NOTE]
-> - **模式 2**：使用 AWS CloudFront（`PriceClass_100`），CDN 备选链路采用标准 RFC 6455 `WebSocket`（已配 `AllViewerExceptHostHeader` 透传握手头，社区实测 WebSocket 稳定而 HTTPUpgrade 无法通过），内置 985 GiB 月度下行流量熔断保护，对齐免费额度。
-> - **模式 3**：通过 Cloudflare 橙云转发 `VLESS + HTTPUpgrade` 备选链路，Zone 仅需设为 `Full (strict)`（无需开启 `Network → gRPC`），内置 6 个固定大厂边缘节点。
+> - **模式 2 / 模式 4**：通过 Cloudflare 橙云转发 `VLESS + HTTPUpgrade`，Zone 仅需设为 `Full (strict)`（无需开启 `Network → gRPC`），内置 6 个固定大厂边缘节点；模式 2 不部署直连 Reality，仅需 1 个一级子域名，由 Caddy 直接监听公网 `443`。
+> - **模式 3**：AWS CloudFront 分发配置为 `PriceClass_100`（约束订阅域名等默认 DNS 解析），代理节点默认通过 `*.cloudfront.182682.xyz` 优选域名接入；CDN 链路采用标准 RFC 6455 `WebSocket`（已配 `AllViewerExceptHostHeader` 透传握手头），内置 985 GiB 月度下行流量熔断保护，对齐免费额度。
 
 **<span style="color:red">模式推荐：</span>**
 
 - **<span style="color:red">线路好 + 不需要备用链路，选模式 1</span>**
-- **<span style="color:red">线路好 + 有可用信用卡，选模式 2</span>**
-- **<span style="color:red">线路好 + 无可用信用卡，选模式 3</span>**
+- **<span style="color:red">线路一般 / 仅需 CDN 隐藏源站 IP，选模式 2</span>**
+- **<span style="color:red">线路好 + 有可用信用卡，选模式 3</span>**
+- **<span style="color:red">线路好 + 无可用信用卡，选模式 4</span>**
 
 ## 一键安装
 
@@ -58,9 +60,9 @@ sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/m
 
 - **TCP 加速**：`1` skyline（默认）/ `2` bbr / `3` default
 - **SSH 端口**（首次初始化）：`1` 迁至 `22222`（默认）/ `2` 保持现状 / `3` 手工输入
-- **部署模式**：`1` 纯 Reality（默认）/ `2` Reality + CloudFront / `3` Reality + CloudFlare
+- **部署模式**：`1` 纯 Reality（默认）/ `2` 纯 CloudFlare / `3` Reality + CloudFront / `4` Reality + CloudFlare
 - **订阅部署**：`1` 部署订阅（默认）/ `2` 仅输出节点 URI
-- **CDN 优选前缀**（模式 2）：回车采用自动生成的 10 位前缀
+- **CDN 优选前缀**（模式 3）：回车采用自动生成的 10 位前缀
 - **定时重启**：`1` 每天 04:00（默认）/ `2` 自定义小时 / `3` 关闭（支持 `--reboot-hour <0-23>`）
 
 安装完成后按提示重启一次主机以生效内核与 TCP 加速；若迁移了 SSH 端口，先在云安全组放行并用 `ssh -p <新端口>` 验证可达。后续修改端口执行 `sudo easy_x init`。
@@ -93,7 +95,7 @@ sudo easy_x show
 
 ## 核心特性
 
-- **单端口复用**：公网仅开放 TCP `443`，直连 Reality 与 CDN 回源、订阅及伪装站统一分流。
-- **源站保护**：模式 2/3 通过 `X-Easy-X-Origin-Key` 校验回源请求，其余流量静默展示伪装站；全模式集成 UFW、Fail2ban 与内网 SSRF 阻断。
-- **流量熔断**：模式 2 内置 985 GiB 月度流量保护，达阈值自动切换阻断态，次月 UTC 零点自动恢复。
+- **单端口复用**：公网仅开放 TCP `443`，统一承载代理、CDN 回源、订阅与伪装站分流。
+- **源站保护**：模式 2/3/4 通过 `X-Easy-X-Origin-Key` 校验回源请求，其余流量静默展示伪装站；全模式集成 UFW、Fail2ban 与内网 SSRF 阻断。
+- **流量熔断**：模式 3 内置 985 GiB 月度流量保护，达阈值自动切换阻断态，次月 UTC 零点自动恢复。
 - **探测分析**：自动记录 `443` 端口主动探测日志，可通过 `sudo easy_x hellogfw` 统计分析。

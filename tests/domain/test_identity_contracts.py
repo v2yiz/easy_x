@@ -112,7 +112,7 @@ def test_install_identity_reads_a_legacy_document_without_cloudfront_fields() ->
     assert identity.cf_origin_domain is None
 
 
-def test_install_identity_rejects_cloudfront_fields_for_mode_two() -> None:
+def test_install_identity_rejects_cloudfront_fields_for_reality_cloudflare() -> None:
     with pytest.raises(StateError):
         InstallIdentity(
             protocol=ProtocolId.REALITY_CLOUDFLARE,

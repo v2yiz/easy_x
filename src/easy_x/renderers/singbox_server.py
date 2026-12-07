@@ -127,37 +127,39 @@ def _cdn_node_name(state: State) -> str:
 
 
 def render_singbox_server_config(state: State, *, blocked: bool = False) -> dict[str, object]:
-    """Render the sing-box server config (Reality 443 + optional CDN 10086)."""
+    """Render the sing-box server config (optional Reality 443 + optional CDN 10086)."""
     spec = _topology(state)
-    domain, _, _, short_id = _reality_identity(state)
-    private_key = state.reality_private_key
-    if private_key is None:
-        raise ConfigError("Reality 拓扑缺少 Reality 私钥")
-    inbounds: list[object] = [
-        {
-            "type": "vless",
-            "tag": _REALITY_TAG,
-            "listen": "0.0.0.0",
-            "listen_port": PORT_PUBLIC_HTTPS,
-            "users": [
-                {"name": "easy_x", "uuid": state.vless_uuid, "flow": "xtls-rprx-vision"}
-            ],
-            "tls": {
-                "enabled": True,
-                "server_name": domain,
-                "reality": {
+    inbounds: list[object] = []
+    if spec.direct_reality:
+        domain, _, _, short_id = _reality_identity(state)
+        private_key = state.reality_private_key
+        if private_key is None:
+            raise ConfigError("Reality 拓扑缺少 Reality 私钥")
+        inbounds.append(
+            {
+                "type": "vless",
+                "tag": _REALITY_TAG,
+                "listen": "0.0.0.0",
+                "listen_port": PORT_PUBLIC_HTTPS,
+                "users": [
+                    {"name": "easy_x", "uuid": state.vless_uuid, "flow": "xtls-rprx-vision"}
+                ],
+                "tls": {
                     "enabled": True,
-                    "handshake": {
-                        "server": "127.0.0.1",
-                        "server_port": PORT_LOCAL_REALITY_CAMOUFLAGE,
+                    "server_name": domain,
+                    "reality": {
+                        "enabled": True,
+                        "handshake": {
+                            "server": "127.0.0.1",
+                            "server_port": PORT_LOCAL_REALITY_CAMOUFLAGE,
+                        },
+                        "private_key": private_key.reveal(),
+                        "short_id": [short_id],
+                        "max_time_difference": "2m",
                     },
-                    "private_key": private_key.reveal(),
-                    "short_id": [short_id],
-                    "max_time_difference": "2m",
                 },
-            },
-        }
-    ]
+            }
+        )
     if spec.cdn_provider != "none" and not blocked:
         inbounds.append(
             {

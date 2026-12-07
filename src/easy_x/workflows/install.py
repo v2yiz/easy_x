@@ -191,9 +191,17 @@ def aws_credentials(request: InstallRequest) -> tuple[str, SecretStr]:
 
 
 def direct_lineage_domains(
-    protocol: ProtocolId, direct_domain: str | None, cf_origin_domain: str | None
+    protocol: ProtocolId,
+    direct_domain: str | None,
+    cf_origin_domain: str | None,
+    *,
+    cf_node_domain: str | None = None,
 ) -> tuple[str, ...]:
     """Domains the single Certbot lineage must cover."""
+    if not get_topology(protocol).direct_reality:
+        if cf_node_domain is None:
+            raise ValidationError(f"{protocol.value} 需要 CDN 节点域名")
+        return (cf_node_domain,)
     if direct_domain is None or cf_origin_domain is None:
         raise ValidationError(f"{protocol.value} 需要直连域名与回源域名")
     ordered: list[str] = []
@@ -248,6 +256,8 @@ def run_install(
         direct_node_name = validate_local_node_name(
             direct_node_name, field_name="direct_node_name"
         )
+    elif direct_domain is not None or direct_node_name is not None:
+        raise ValidationError(f"{request.protocol.value} 不使用直连域名与直连节点名")
     if spec.cdn_provider != "none":
         if request.cf_node_domain is None or request.cf_node_prefix is None:
             raise ValidationError(f"{request.protocol.value} 需要 CDN 节点域名与 CDN 节点名")
@@ -290,6 +300,10 @@ def run_install(
                 cf_origin_domain=None,
                 direct_domain=direct_domain,
             )
+    if spec.cdn_provider == "cloudflare" and (
+        subscription_domain is not None or cf_origin_domain is not None
+    ):
+        raise ValidationError(f"{request.protocol.value} 不使用独立订阅域名或回源域名")
     request = replace(
         request,
         vps_public_ipv4=validate_ipv4(request.vps_public_ipv4),
@@ -512,7 +526,10 @@ def run_install(
                 container.certbot.issue_or_renew_dns_cf(
                     CERTBOT_LINEAGE_DIRECT,
                     direct_lineage_domains(
-                        request.protocol, request.direct_domain, request.cf_origin_domain
+                        request.protocol,
+                        request.direct_domain,
+                        request.cf_origin_domain,
+                        cf_node_domain=request.cf_node_domain,
                     ),
                     cf_token=token,
                 )
@@ -654,7 +671,7 @@ def run_install(
             state = State.from_json_dict(payload)
             # --- camouflage site ---------------------------------------------------
             deploy_camouflage = False
-            if spec.direct_reality:
+            if spec.direct_reality or spec.edge_guard == "origin_secret":
                 if container.fs.exists(paths.camouflage_manifest):
                     entries = read_camouflage_manifest(container.fs, paths.camouflage_manifest)
                     deploy_camouflage = not entries or any(
@@ -670,7 +687,7 @@ def run_install(
                     f"camouflage-{request.camouflage_archetype}.html",
                 )
                 bundle = render_camouflage_site(
-                    domain=state.direct_domain or "",
+                    domain=state.direct_domain or state.cf_node_domain or "",
                     archetype=request.camouflage_archetype,
                     html_template=template,
                     seed=request.camouflage_seed,
@@ -741,7 +758,12 @@ def run_install(
                     ),
                 )
             )
-            container.systemd.enable_and_start(container.proxy_unit(state))
+            proxy_unit = container.proxy_unit(state)
+            if container.systemd.is_active(proxy_unit):
+                container.systemd.enable(proxy_unit)
+                container.systemd.reload_or_restart(proxy_unit)
+            else:
+                container.systemd.enable_and_start(proxy_unit)
             notify("已完成：代理服务启动")
             if traffic_usage is not None:
                 # 已用量立刻写进订阅头：先写 0 再等 15 秒采样会让客户端先看到空额度。
@@ -756,7 +778,11 @@ def run_install(
                 if state.deploy_subscription
                 else "已完成：本地配置发布（未部署订阅）"
             )
-            container.systemd.enable_and_start(CADDY_UNIT)
+            if container.systemd.is_active(CADDY_UNIT):
+                container.systemd.enable(CADDY_UNIT)
+                container.systemd.reload_or_restart(CADDY_UNIT)
+            else:
+                container.systemd.enable_and_start(CADDY_UNIT)
             notify("已完成：Caddy 服务启动")
             progress = journal.record_local_step(progress, "maintenance_timers")
             maintenance = [

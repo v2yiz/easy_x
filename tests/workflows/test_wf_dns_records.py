@@ -19,8 +19,8 @@ from tests.workflows.support import (
 
 def test_reality_topologies_upsert_the_direct_domain_record(tmp_path: Path) -> None:
     for name, protocol in (
-        ("mode1", ProtocolId.REALITY_CLOUDFRONT),
-        ("mode2", ProtocolId.REALITY_CLOUDFLARE),
+        ("reality-cloudfront", ProtocolId.REALITY_CLOUDFRONT),
+        ("reality-cloudflare", ProtocolId.REALITY_CLOUDFLARE),
     ):
         host = _Host(tmp_path / name)
         _install(host, protocol)

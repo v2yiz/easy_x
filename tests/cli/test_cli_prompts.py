@@ -27,10 +27,10 @@ from tests.cli.support import (
     _run,
 )
 
-# 模式 3：加速模式（仅未初始化主机问）→ 部署模式 → 是否部署订阅 → 根域名 → 直连域名
+# 模式 4：加速模式（仅未初始化主机问）→ 部署模式 → 是否部署订阅 → 根域名 → 直连域名
 # → 节点域名 → 两个节点名 → 订阅名 → Owner Token → IPv4 → 定时重启策略；CF Token 走不回显输入。
 _CLOUDFLARE_ANSWERS = [
-    "3",
+    "4",
     "1",  # 订阅部署：部署
     "example.com",
     "direct.example.com",
@@ -43,9 +43,22 @@ _CLOUDFLARE_ANSWERS = [
     "",  # 定时重启策略：默认每天凌晨 4 点
 ]
 
-# 模式 2 把节点域名换成一个订阅域名，并在 CF Token 之后额外收 AWS 凭据。
-_CLOUDFRONT_ANSWERS = [
+# 模式 2（纯 CloudFlare）：不问直连域名/直连节点名/优选前缀/AWS 凭据。
+_PURE_CLOUDFLARE_ANSWERS = [
     "2",
+    "1",  # 订阅部署：部署
+    "example.com",
+    "node.example.com",
+    "edge",
+    "main",
+    _OWNER_TOKEN,
+    "203.0.113.10",
+    "",  # 定时重启策略：默认每天凌晨 4 点
+]
+
+# 模式 3 把节点域名换成一个订阅域名，并在 CF Token 之后额外收 AWS 凭据。
+_CLOUDFRONT_ANSWERS = [
+    "3",
     "1",  # 订阅部署：部署
     "example.com",
     "direct.example.com",
@@ -316,6 +329,33 @@ def test_install_reality_skips_cdn_and_aws_questions(tmp_path: Path) -> None:
     assert "certbot.issue:easy_x-cdn" in host.calls.entries
     assert "mangle.ensure" not in host.calls.entries
     assert "firewall.allow:443" in host.calls.entries
+    assert (host.paths.camouflage_dir / "index.html").exists()
+
+
+def test_install_pure_cloudflare_skips_reality_and_aws_questions(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    code, out, err, io = _install(host, _PURE_CLOUDFLARE_ANSWERS, [_CF_TOKEN])
+    assert code == 0, err or out
+    asked = "\n".join(io.written)
+    assert "直连域名" not in asked
+    assert "直连节点名称" not in asked
+    assert "CDN 优选前缀" not in asked
+    assert "AWS Access Key ID" not in asked
+    payload = json.loads(out)
+    assert payload["protocol"] == "cloudflare"
+    assert payload["domains"] == {"cf_node_domain": "node.example.com"}
+    assert payload["subscription_urls"] == {
+        "owner": f"https://node.example.com/subscribe?token={_OWNER_TOKEN}"
+    }
+    assert len(payload["node_uris"]) == 1 + len(CLOUDFLARE_FIXED_EDGE_ENDPOINTS)
+    state = host.state_store.load_state()
+    assert state.direct_domain is None
+    assert state.direct_node_name is None
+    assert state.cf_node_domain == "node.example.com"
+    assert "cloudflare.transform_rule" in host.calls.entries
+    assert "certbot.issue:easy_x" in host.calls.entries
+    assert "certbot.issue:easy_x-cdn" not in host.calls.entries
     assert (host.paths.camouflage_dir / "index.html").exists()
 
 

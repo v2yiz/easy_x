@@ -9,6 +9,8 @@ from easy_x.domain.topology import TOPOLOGIES, ProtocolId, get_topology
 def test_get_topology_accepts_members_and_raw_values() -> None:
     assert get_topology(ProtocolId.REALITY_CLOUDFRONT) is TOPOLOGIES[ProtocolId.REALITY_CLOUDFRONT]
     assert get_topology("reality-cloudfront") is TOPOLOGIES[ProtocolId.REALITY_CLOUDFRONT]
+    assert get_topology(ProtocolId.CLOUDFLARE) is TOPOLOGIES[ProtocolId.CLOUDFLARE]
+    assert get_topology("cloudflare") is TOPOLOGIES[ProtocolId.CLOUDFLARE]
     assert get_topology(ProtocolId.REALITY) is TOPOLOGIES[ProtocolId.REALITY]
     assert get_topology("reality") is TOPOLOGIES[ProtocolId.REALITY]
 
@@ -26,6 +28,7 @@ def test_mode_numbers_put_pure_reality_first() -> None:
     }
     assert numbered == {
         1: ProtocolId.REALITY,
-        2: ProtocolId.REALITY_CLOUDFRONT,
-        3: ProtocolId.REALITY_CLOUDFLARE,
+        2: ProtocolId.CLOUDFLARE,
+        3: ProtocolId.REALITY_CLOUDFRONT,
+        4: ProtocolId.REALITY_CLOUDFLARE,
     }

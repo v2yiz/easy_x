@@ -21,6 +21,7 @@ _SUBSCRIBE_PROBE = "/subscribe?token=invalid"
 _NOT_FOUND_PROBE = "/__easy_x_404_check__"
 _SITE_PORTS: Mapping[ProtocolId, int] = {
     ProtocolId.REALITY: PORT_LOCAL_REALITY_CAMOUFLAGE,
+    ProtocolId.CLOUDFLARE: PORT_PUBLIC_HTTPS,
     ProtocolId.REALITY_CLOUDFRONT: PORT_LOCAL_REALITY_CAMOUFLAGE,
     ProtocolId.REALITY_CLOUDFLARE: PORT_LOCAL_REALITY_CAMOUFLAGE,
 }
@@ -44,10 +45,10 @@ def verify_local_deployment(
 ) -> VerificationReport:
     """Assert the local services, ports, TLS material and Caddy guards are live."""
     spec = get_topology(state.protocol)
-    if spec.cert_topology == "single_le" and spec.cdn_provider != "none":
-        site_host = state.direct_domain
-    elif spec.cdn_provider == "cloudflare":
+    if spec.cdn_provider == "cloudflare":
         site_host = state.cf_node_domain
+    elif spec.cert_topology == "single_le" and spec.cdn_provider != "none":
+        site_host = state.direct_domain
     elif state.deploy_subscription:
         site_host = state.subscription_domain
     else:
@@ -78,7 +79,7 @@ def verify_local_deployment(
         listening = listening_tcp_ports(container)
     for port in required:
         checks.append((f"listen_{port}", port in listening, f"端口 {port} 未监听"))
-    # 模式 1 不部署订阅时只有直连域名一张证书；模式 2/3 的第二站点与订阅无关。
+    # 模式 1 不部署订阅时只有直连域名一张证书；模式 4 的第二站点与订阅无关。
     second_site = spec.cert_topology == "split_le" and (
         spec.cdn_provider == "cloudflare" or state.deploy_subscription
     )
@@ -121,22 +122,31 @@ def verify_local_deployment(
             checks.append(("subscribe_closed", response.status == 404, f"状态 {response.status}"))
     except EasyXError as exc:
         checks.append((probe, False, str(exc)))
+    probe_method = "POST" if spec.edge_guard == "origin_secret" else "GET"
     try:
         missing = container.http.request(
-            "GET",
+            probe_method,
             f"{base}{_NOT_FOUND_PROBE}",
             headers=origin_headers or None,
             resolve_ip="127.0.0.1",
         )
-        checks.append(("unknown_path_404", missing.status == 404, f"状态 {missing.status}"))
+        detail = (
+            "状态 405（本机源站头守卫未命中，请检查 Caddy 配置或重载）"
+            if missing.status == 405 and probe_method == "POST"
+            else f"状态 {missing.status}"
+        )
+        checks.append(("unknown_path_404", missing.status == 404, detail))
     except EasyXError as exc:
         checks.append(("unknown_path_404", False, str(exc)))
-    domain = state.direct_domain
-    if domain is None:
-        raise ConfigError(f"{state.protocol.value} 缺少直连域名")
+    camo_domain = state.direct_domain if spec.direct_reality else state.cf_node_domain
+    if camo_domain is None:
+        raise ConfigError(f"{state.protocol.value} 缺少伪装站域名")
+    camo_port = (
+        PORT_LOCAL_REALITY_CAMOUFLAGE if spec.direct_reality else _SITE_PORTS[state.protocol]
+    )
     try:
         response = container.http.request(
-            "GET", f"https://{domain}:{PORT_LOCAL_REALITY_CAMOUFLAGE}/", resolve_ip="127.0.0.1"
+            "GET", f"https://{camo_domain}:{camo_port}/", resolve_ip="127.0.0.1"
         )
         expected = container.fs.read_bytes(container.paths.camouflage_dir / "index.html")
         checks.append(

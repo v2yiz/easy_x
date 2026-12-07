@@ -13,9 +13,9 @@ from easy_x.cli.app import main
 from easy_x.domain.errors import CloudApiError, ExternalCommandError
 from tests.cli.support import (
     _CF_TOKEN,
+    _cloudfront_state,
     _FakeIO,
     _Host,
-    _mode1_state,
     _probe_log_text,
     _progress,
     _run,
@@ -125,7 +125,7 @@ def test_state_error_maps_to_exit_code_four(tmp_path: Path) -> None:
 
 def test_config_error_maps_to_exit_code_four(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root", templates_dir=tmp_path / "absent-templates")
-    host.state_store.save_state(_mode1_state())
+    host.state_store.save_state(_cloudfront_state())
     code, _, err = _run(["apply"], host=host)
     assert code == 4
     assert "模板" in err
@@ -133,7 +133,7 @@ def test_config_error_maps_to_exit_code_four(tmp_path: Path) -> None:
 
 def test_validation_error_maps_to_exit_code_two(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    host.state_store.save_state(_mode1_state())
+    host.state_store.save_state(_cloudfront_state())
     config = tmp_path / "subscription.json"
     config.write_text("{not json", encoding="utf-8")
     code, _, err = _run(["edit-sub", "--config-file", str(config)], host=host)
@@ -177,7 +177,7 @@ def test_json_failures_are_structured_documents(tmp_path: Path) -> None:
 
 def test_verification_error_maps_to_exit_code_seven(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    host.state_store.save_state(_mode1_state())
+    host.state_store.save_state(_cloudfront_state())
     host.systemd.active = False
     code, _, err = _run(["apply"], host=host)
     assert code == 7

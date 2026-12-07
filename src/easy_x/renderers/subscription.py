@@ -46,9 +46,9 @@ def render_subscription_bundle(
     """Render every subscription product once per node for both default and -all variants.
 
     全模式统一使用 sing-box 核心，均产出 Base64、Mihomo YAML 与 sing-box JSON（6 份产物）。
-    模式 3 的 Mihomo ``PROXY`` 只保留直连与隐藏均载组（6 个固定大厂域），Base64 则平铺
-    直连、单 CDN 节点与那些固定节点；``singbox{,-all}.json`` 用 ``urltest`` 组（3m / 30ms
-    容差 / 14m 空闲超时）聚合 6 个固定大厂域。
+    模式 2 / 模式 4 的 Mihomo ``PROXY`` 保留隐藏均载组（6 个固定大厂域，模式 4 另含直连），
+    Base64 平铺单 CDN 节点与固定节点（模式 4 另含直连）；``singbox{,-all}.json`` 用
+    ``urltest`` 组（3m / 30ms 容差 / 14m 空闲超时）聚合 6 个固定大厂域。
     """
     spec = get_topology(state.protocol)
 
@@ -62,7 +62,7 @@ def render_subscription_bundle(
             raise ConfigError(f"{state.protocol.value} 缺少直连节点名")
         direct = (build_singbox_reality_uri(state), build_mihomo_singbox_reality_yaml(state))
         products.append((False, direct_node_name, *direct))
-    # 模式 3 的固定大厂域节点进 Mihomo 隐藏均载组，单 CDN 节点只服务 Base64。
+    # 模式 2 / 模式 4 的固定大厂域节点进 Mihomo 隐藏均载组，单 CDN 节点只服务 Base64。
     uses_fixed_edge_pool = spec.cdn_provider == "cloudflare"
     cdn_prefix: str | None = None
     cdn_load_balance_group: str | None = None

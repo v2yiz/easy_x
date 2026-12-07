@@ -888,7 +888,7 @@ def _subscription_config() -> SubscriptionConfig:
         ),
     )
 
-def _mode1_state() -> State:
+def _cloudfront_state() -> State:
     return State(
         schema_version=STATE_SCHEMA_VERSION,
         protocol=ProtocolId.REALITY_CLOUDFRONT,
@@ -919,7 +919,7 @@ def _mode1_state() -> State:
         origin_header_secret=SecretStr(_ORIGIN_SECRET),
     )
 
-def _mode2_state() -> State:
+def _reality_cloudflare_state() -> State:
     return State(
         schema_version=STATE_SCHEMA_VERSION,
         protocol=ProtocolId.REALITY_CLOUDFLARE,

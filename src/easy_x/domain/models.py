@@ -337,7 +337,7 @@ class State:
                 cf_node_prefix is not None
                 and get_topology(_as_str(raw, "protocol")).cdn_provider == "cloudflare"
             ):
-                # 模式 3 还会渲染固定大厂域节点：加载时同步拦截重名。
+                # 模式 2 / 模式 4 还会渲染固定大厂域节点：加载时同步拦截重名。
                 fixed = [name for name, _domain in fixed_cdn_endpoints(cf_node_prefix)]
                 local_names.extend(fixed)
                 cdn_group_forbidden.extend(fixed)

@@ -102,7 +102,7 @@ def test_uninstall_deletes_the_direct_domain_record(tmp_path: Path) -> None:
     assert "direct.example.com" not in host.cloudflare.records
 
 
-def test_uninstall_mode_one_keeps_the_unused_node_domain_records(tmp_path: Path) -> None:
+def test_uninstall_cloudfront_keeps_the_unused_node_domain_records(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFRONT)
     for name in ("node.example.com", "app.node.example.com"):
@@ -126,7 +126,7 @@ def test_uninstall_mode_one_keeps_the_unused_node_domain_records(tmp_path: Path)
     assert "cloudflare:dns:app.node.example.com" not in report.cloud_deleted
 
 
-def test_uninstall_mode_two_still_deletes_the_node_domain(tmp_path: Path) -> None:
+def test_uninstall_reality_cloudflare_still_deletes_the_node_domain(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFLARE)
     report = uninstall.run_uninstall(host.container)

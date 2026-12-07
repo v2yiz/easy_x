@@ -50,7 +50,7 @@ _TOKEN_BOB = "zbiqp-wmzrt-6"
 _ORIGIN_SECRET = "origin-secret-1234"
 _REALITY_PRIVATE_KEY = "reality-private-key-1"
 
-_TOPOLOGIES = ("reality", "reality-cloudfront", "reality-cloudflare")
+_TOPOLOGIES = ("reality", "cloudflare", "reality-cloudfront", "reality-cloudflare")
 _FORBIDDEN_IMPORTS = frozenset(
     {"os", "pathlib", "io", "shutil", "tempfile", "subprocess", "urllib", "socket"}
 )
@@ -357,6 +357,12 @@ def test_caddyfile_full_matrix(
         assert ":8443" not in content
         assert "h2c://" not in content
         assert "abort" not in content
+    if spec.protocol == ProtocolId.CLOUDFLARE:
+        assert "https://node.example.com:443 {" in content
+        assert "bind 127.0.0.1" not in content
+        assert "/etc/letsencrypt/live/easy_x/fullchain.pem" in content
+        assert "easy_x-cdn" not in content
+        assert ":9443" not in content
     if spec.protocol == ProtocolId.REALITY_CLOUDFLARE:
         assert "https://direct.example.com:9443 {" in content
         assert "https://node.example.com:9443 {" in content
@@ -388,17 +394,20 @@ def test_caddyfile_without_subscription_hides_every_subscription_route(
         assert ("reverse_proxy" in content) is (not blocked)
     else:
         assert "reverse_proxy" not in content
-    if spec.cdn_provider == "cloudflare":
+    if spec.protocol == ProtocolId.CLOUDFLARE:
+        assert "https://node.example.com:443 {" in content
+        assert "bind 127.0.0.1" not in content
+    elif spec.cdn_provider == "cloudflare":
         assert "https://node.example.com:9443 {" in content
         assert content.count("bind 127.0.0.1") == 2
     else:
-        # 模式 1/2 不部署订阅时只剩一个站点，模式 1 连第二张证书也不再出现。
+        # 模式 1/3 不部署订阅时只剩一个站点，模式 1 连第二张证书也不再出现。
         assert content.count("bind 127.0.0.1") == 1
         assert "https://sub.example.com:9443 {" not in content
         assert "easy_x-cdn" not in content
 
 
-def test_caddyfile_mode1_merges_both_domains() -> None:
+def test_caddyfile_cloudfront_merges_both_domains() -> None:
     state = _state("reality-cloudfront")
     assert state.direct_domain != state.cf_origin_domain
     content = render_caddyfile(state, _caddy_paths())
@@ -509,7 +518,7 @@ def test_subscription_mihomo_external_nodes() -> None:
     assert "#edge-Shopify" in decoded
 
 
-def test_subscription_mode3_flattens_the_fixed_edge_pool_for_base64() -> None:
+def test_subscription_reality_cloudflare_flattens_the_fixed_edge_pool_for_base64() -> None:
     bundle = _bundle("reality-cloudflare")
     uris = base64.b64decode(bundle.files["base64.txt"]).decode("utf-8").splitlines()
     uri_names = [uri.split("#", 1)[1] for uri in uris]
@@ -837,9 +846,12 @@ def test_camouflage_escapes_the_domain_and_rejects_a_bad_one() -> None:
 def test_local_mihomo_nodes_carry_the_full_shared_schema(protocol: str) -> None:
     state = _state(protocol)
     spec = get_topology(protocol)
-    blocks = [build_mihomo_singbox_reality_yaml(state)]
+    blocks: list[str] = []
+    if spec.direct_reality:
+        blocks.append(build_mihomo_singbox_reality_yaml(state))
     if spec.cdn_provider != "none":
         blocks.append(build_mihomo_singbox_cdn_yaml(state))
+    assert blocks
     for block in blocks:
         assert "    network: " in block
         assert "    skip-cert-verify: false" in block
@@ -892,14 +904,14 @@ def test_subscription_rejects_a_secret_hidden_in_the_base64_product() -> None:
         )
 
 
-def test_mode3_singbox_server_uris_subscription_and_caddy() -> None:
+def test_reality_cloudflare_singbox_server_uris_subscription_and_caddy() -> None:
     kp = parse_singbox_reality_keypair_output(
         f"PrivateKey: {'a' * 43}\nPublicKey: {_PBK}\n"
     )
     assert kp.public_key == _PBK
     state = _state("reality-cloudflare")
     spec = get_topology(state.protocol)
-    assert spec.mode_number == 3
+    assert spec.mode_number == 4
     assert spec.proxy_core == "sing-box"
     assert spec.cdn_transport == "httpupgrade"
     server_cfg = render_singbox_server_config(state)
@@ -962,7 +974,7 @@ def test_mode3_singbox_server_uris_subscription_and_caddy() -> None:
 
 @pytest.mark.parametrize("blocked", [False, True])
 @pytest.mark.parametrize("subscription_ok", [True, False])
-def test_mode3_caddyfile_matrix_and_without_subscription(
+def test_reality_cloudflare_caddyfile_matrix_and_without_subscription(
     blocked: bool, subscription_ok: bool
 ) -> None:
     state = _state("reality-cloudflare")

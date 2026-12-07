@@ -1,29 +1,30 @@
 # 系统架构与技术参考
 
-本文档说明 `easy_x` 的三模式网络拓扑、安全边界、订阅事务、主机初始化生命周期、流量保护与代码分层。
+本文档说明 `easy_x` 的四模式网络拓扑、安全边界、订阅事务、主机初始化生命周期、流量保护与代码分层。
 
-## 1. 三模式拓扑总览
+## 1. 四模式拓扑总览
 
-`easy_x` 由单一能力矩阵 `TOPOLOGIES`（[topology.py](../src/easy_x/domain/topology.py)）驱动三种部署模式，全模式统一采用最新稳定版 `sing-box` 作为代理核心，共用同一套安装状态机、订阅事务引擎与回滚框架。
+`easy_x` 由单一能力矩阵 `TOPOLOGIES`（[topology.py](../src/easy_x/domain/topology.py)）驱动四种部署模式，全模式统一采用最新稳定版 `sing-box` 作为代理核心，共用同一套安装状态机、订阅事务引擎与回滚框架。
 
-| 特性 | 模式 1 (`reality`) | 模式 2 (`reality-cloudfront`) | 模式 3 (`reality-cloudflare`) |
-| :--- | :--- | :--- | :--- |
-| **代理核心** | sing-box（最新稳定版） | sing-box（最新稳定版） | sing-box（最新稳定版） |
-| **CDN 提供方** | — | AWS CloudFront | Cloudflare 橙云 |
-| **直连 Reality** | TCP `443` | TCP `443` | TCP `443` |
-| **CDN 传输协议** | — | VLESS WebSocket | VLESS HTTPUpgrade |
-| **本机监听端口** | `443`、`127.0.0.1:9443` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` |
-| **源站守卫** | Token 鉴权 | `X-Easy-X-Origin-Key`（CloudFront 源站头） | `X-Easy-X-Origin-Key`（Transform Rule） |
-| **证书拓扑** | 双 lineage (`split_le`) | 单 lineage (`single_le`) + ACM | 双 lineage (`split_le`) |
-| **本机流量熔断** | — | 985 GiB | — |
-| **客户端优选** | — | `cdnEdgeAddress` | Mihomo 隐藏均载组（6 个固定大厂域）；sing-box JSON 内置 6 域 `urltest` 组（`3m` / `30ms` 容差 / `14m` 空闲超时）；Base64 平铺（单 CDN 节点亦支持 `cdnEdgeAddress`） |
-| **443 探测日志** | 启用 | 启用 | 启用 |
+| 特性 | 模式 1 (`reality`) | 模式 2 (`cloudflare`) | 模式 3 (`reality-cloudfront`) | 模式 4 (`reality-cloudflare`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **代理核心** | sing-box（最新稳定版） | sing-box（最新稳定版） | sing-box（最新稳定版） | sing-box（最新稳定版） |
+| **CDN 提供方** | — | Cloudflare 橙云 | AWS CloudFront | Cloudflare 橙云 |
+| **直连 Reality** | TCP `443` | — | TCP `443` | TCP `443` |
+| **CDN 传输协议** | — | VLESS HTTPUpgrade | VLESS WebSocket | VLESS HTTPUpgrade |
+| **本机监听端口** | `443`、`127.0.0.1:9443` | `443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` |
+| **源站守卫** | Token 鉴权 | `X-Easy-X-Origin-Key`（Transform Rule） | `X-Easy-X-Origin-Key`（CloudFront 源站头） | `X-Easy-X-Origin-Key`（Transform Rule） |
+| **证书拓扑** | 双 lineage (`split_le`) | 单 lineage (`single_le`) | 单 lineage (`single_le`) + ACM | 双 lineage (`split_le`) |
+| **本机流量熔断** | — | — | 985 GiB | — |
+| **客户端优选** | — | 同模式 4（6 固定大厂域均载 / `urltest`） | `cdnEdgeAddress` | Mihomo 隐藏均载组（6 个固定大厂域）；sing-box JSON 内置 6 域 `urltest` 组（`3m` / `30ms` 容差 / `14m` 空闲超时）；Base64 平铺（单 CDN 节点亦支持 `cdnEdgeAddress`） |
+| **443 探测日志** | 启用 | 启用 | 启用 | 启用 |
 
 ### 流量分流链路
 
 - **模式 1（纯 Reality）**：sing-box 监听 `443`，合法 Reality 握手走直连；其余流量回落 `127.0.0.1:9443` 的 Caddy，按 SNI 分流伪装站（`easy_x` 证书）与订阅站（`easy_x-cdn` 证书）。
-- **模式 2（Reality + CloudFront）**：sing-box 监听 `443`，非 Reality 握手回落 `127.0.0.1:9443` 的 Caddy；校验 `X-Easy-X-Origin-Key` 后以标准 HTTP/1.1 反代至 `127.0.0.1:10086` 的 VLESS WebSocket 入站（AWS CloudFront 文档要求 WebSocket 请求遵循 RFC 6455，`adapters/aws_cloudfront.py` 固定使用 `AllViewerExceptHostHeader` 透传 `Sec-WebSocket-Key`/`Upgrade`/`Connection`，社区实测 WebSocket 稳定而 HTTPUpgrade 无法通过，因此保持 WebSocket），其余流量展示伪装站。
-- **模式 3（Reality + CloudFlare）**：单 `443` + 双证书 + Transform Rule 架构，Caddy 校验源站头后以标准 HTTP/1.1 反代至 `127.0.0.1:10086` 的 VLESS HTTPUpgrade 入站，仅需 Cloudflare `Full (strict)`（免开 gRPC）。内置 6 个固定大厂 Cloudflare 边缘接入域（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`），Mihomo 收进隐藏 `round-robin` 均载组，sing-box JSON 聚合进 `urltest` 组，Base64 平铺输出。
+- **模式 2（纯 CloudFlare）**：无直连 Reality，Caddy 直接监听公网 `443` 并以单张 `easy_x` 证书终结 Cloudflare `Full (strict)` 回源 TLS；校验 `X-Easy-X-Origin-Key` 后反代至 `127.0.0.1:10086` 的 VLESS HTTPUpgrade 入站（同时提供订阅路由），无源站头的探测流量回落伪装站。客户端订阅结构复用模式 4 的 6 个固定大厂边缘域。
+- **模式 3（Reality + CloudFront）**：sing-box 监听 `443`，非 Reality 握手回落 `127.0.0.1:9443` 的 Caddy；校验 `X-Easy-X-Origin-Key` 后以标准 HTTP/1.1 反代至 `127.0.0.1:10086` 的 VLESS WebSocket 入站（AWS CloudFront 文档要求 WebSocket 请求遵循 RFC 6455，`adapters/aws_cloudfront.py` 固定使用 `AllViewerExceptHostHeader` 透传 `Sec-WebSocket-Key`/`Upgrade`/`Connection`，社区实测 WebSocket 稳定而 HTTPUpgrade 无法通过，因此保持 WebSocket），其余流量展示伪装站。
+- **模式 4（Reality + CloudFlare）**：单 `443` + 双证书 + Transform Rule 架构，Caddy 校验源站头后以标准 HTTP/1.1 反代至 `127.0.0.1:10086` 的 VLESS HTTPUpgrade 入站，仅需 Cloudflare `Full (strict)`（免开 gRPC）。内置 6 个固定大厂 Cloudflare 边缘接入域（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`），Mihomo 收进隐藏 `round-robin` 均载组，sing-box JSON 聚合进 `urltest` 组，Base64 平铺输出。
 - **DNS 分层解耦（全模式）**：服务端（`singbox_server.py`）上游 DNS 固定为单源 `udp/8.8.8.8`（海外出口解析与 ECS 就近调度），客户端 `route.default_domain_resolver` 固定为 `dns-cn`（阿里纯 IP DoH `https://223.5.5.5`，确保国内引导解析可达），Fake-IP 段 `198.19.128.0/17` 与 TUN 网段隔离，两端刻意区分、互不混用。
 
 ## 2. 安全边界与资源归属
@@ -57,13 +58,13 @@
 ## 5. `apply-cloud` 收敛顺序
 
 1. 校验 Cloudflare Token 与目标 Zone。
-2. 模式 2 以云端现状收敛 ACM 证书与 CloudFront 分发，立即落盘 `state.json` 并等待 `Status=Deployed`（上限 900 秒）。
-3. 同步各模式 DNS 记录与模式 3 的 Transform Rule，落盘 `state.json`。
+2. 模式 3 以云端现状收敛 ACM 证书与 CloudFront 分发，立即落盘 `state.json` 并等待 `Status=Deployed`（上限 900 秒）。
+3. 同步各模式 DNS 记录与模式 2/4 的 Transform Rule，落盘 `state.json`。
 4. 执行公网入口探活验收。
 
 瞬时错误重试（最多 3 次，退避 2s/4s）：AWS 限流错误与只读 `5xx`、Cloudflare `429` 与 `GET` 请求的 `5xx`/网络异常自动重试。
 
-## 6. CDN 流量计量与熔断（模式 2）
+## 6. CDN 流量计量与熔断（模式 3）
 
 - **计量与周期**：`adapters/mangle.py` 读取 `127.0.0.1:10086` 下行字节计数，按 UTC 月份 `YYYY-MM` 写入 `/var/lib/easy_x/cdn-traffic.json`，并同步 `/etc/easy_x/caddy/subscription-userinfo`（`expire` 为下月 1 日 00:00 UTC）。
 - **检查点先行**：切换阻断或解封前先持久化目标状态（`enforced=false`），待订阅头、sing-box 与 Caddy 全部落地后置 `enforced=true`；未收敛状态由下次 `cdn-traffic-sync`、`apply` 或 `edit-sub` 自动补齐。

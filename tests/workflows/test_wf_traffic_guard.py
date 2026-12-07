@@ -193,7 +193,7 @@ def test_apply_local_unblock_rolls_over_a_finished_billing_period(tmp_path: Path
     )
 
 
-def test_apply_local_unblock_rejects_mode2_and_blocked_persists_checkpoint(
+def test_apply_local_unblock_rejects_reality_cloudflare_and_cloudfront_blocked_persists(
     tmp_path: Path,
 ) -> None:
     host = _Host(tmp_path)
@@ -201,7 +201,7 @@ def test_apply_local_unblock_rejects_mode2_and_blocked_persists_checkpoint(
     with pytest.raises(ConfigError):
         lifecycle.apply_local(host.container, unblock=True)
 
-    host_cf = _Host(tmp_path / "m1")
+    host_cf = _Host(tmp_path / "cloudfront")
     state = _install(host_cf, ProtocolId.REALITY_CLOUDFRONT).state
     traffic_guard.sync_cdn_traffic(host_cf.container, state)
     lifecycle.apply_local(host_cf.container, blocked=True)

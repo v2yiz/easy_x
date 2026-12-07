@@ -30,8 +30,8 @@ from tests.cli.support import (
     _Host,
     _Http,
     _init_host,
-    _mode2_state,
     _progress,
+    _reality_cloudflare_state,
     _run,
     _seed_camouflage,
     _subscription_document,
@@ -45,7 +45,7 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
         lines=[
             "2",  # 加速模式 bbr
             "2",  # SSH 端口：保持现状
-            "3",  # 部署模式 reality-cloudflare
+            "4",  # 部署模式 reality-cloudflare
             "1",  # 订阅部署：部署
             "example.com",
             "direct.example.com",
@@ -77,9 +77,10 @@ def test_install_interactive_displays_available_modes(tmp_path: Path) -> None:
     max_mode = max(spec.mode_number for spec in TOPOLOGIES.values())
     mode_prompt = f"部署模式（1-{max_mode}，默认 1）"
     assert "1. reality" in rendered
-    assert "2. reality-cloudfront" in rendered
-    assert "3. reality-cloudflare" in rendered
-    assert rendered.index("2. reality-cloudfront") < rendered.index(mode_prompt)
+    assert "2. cloudflare" in rendered
+    assert "3. reality-cloudfront" in rendered
+    assert "4. reality-cloudflare" in rendered
+    assert rendered.index("3. reality-cloudfront") < rendered.index(mode_prompt)
     # 加速模式属于主机基线：必须在部署字段与凭据之前问完。
     assert rendered.index("加速模式（1-3，默认 1）") < rendered.index(mode_prompt)
     assert rendered.index("加速模式（1-3，默认 1）") < rendered.index("订阅访问密码")
@@ -129,7 +130,7 @@ def test_install_interactive_cloudfront_skips_cf_node_domain_auto_detects_ip_and
             "2",  # SSH 端口：保持现状
             "9",  # 非法编号 -> 重新提问
             "reality-foo",  # 不再接受协议名 -> 再次重新提问
-            "2",  # reality-cloudfront
+            "3",  # reality-cloudfront
             "1",  # 订阅部署：部署
             "bad-zone",  # invalid fqdn -> retries
             "example.com",
@@ -218,7 +219,7 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
         lines=[
             "2",  # 加速模式 bbr
             "2",  # SSH 端口：保持现状
-            "3",  # 部署模式 reality-cloudflare
+            "4",  # 部署模式 reality-cloudflare
             "1",  # 订阅部署：部署
             "example.com",
             "direct.example.com",
@@ -287,7 +288,7 @@ def test_install_interactive_cloudfront_accepts_all_defaults_and_autogenerates_o
         lines=[
             "2",  # 加速模式 bbr
             "2",  # SSH 端口：保持现状
-            "2",  # mode 2 (reality-cloudfront)
+            "3",  # mode 3 (reality-cloudfront)
             "1",  # 订阅部署：部署
             "example.com",  # cf_zone
             "",  # default direct_domain ("direct.example.com")
@@ -340,7 +341,7 @@ def test_install_interactive_cloudfront_accepts_all_defaults_and_autogenerates_o
     assert state.cf_node_prefix == "cdn"
     assert state.sub_download_name == "EASY-X"
     assert state.vps_public_ipv4 == "203.0.113.10"
-    # 模式 2 的优选地址默认随机生成，后缀固定走 CloudFront 泛域名。
+    # 模式 3 的优选地址默认随机生成，后缀固定走 CloudFront 泛域名。
     assert state.subscription_config.cdn_edge_address is not None
     assert re.fullmatch(
         r"[a-z][a-z0-9]{9}\.cloudfront\.182682\.xyz",
@@ -450,7 +451,7 @@ def test_install_interactive_reality_accepts_mode_and_field_defaults(
     assert generated_token not in rendered
 
 
-def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
+def test_install_interactive_reality_cloudflare_accepts_subdomain_and_token_defaults(
     tmp_path: Path,
 ) -> None:
     host = _Host(tmp_path / "root")
@@ -459,7 +460,7 @@ def test_install_interactive_mode_two_accepts_subdomain_and_token_defaults(
         lines=[
             "2",  # 加速模式 bbr
             "2",  # SSH 端口：保持现状
-            "3",  # 部署模式 reality-cloudflare
+            "4",  # 部署模式 reality-cloudflare
             "1",  # 订阅部署：部署
             "example.com",
             "",  # default direct_domain ("direct.example.com")
@@ -509,7 +510,7 @@ def test_install_interactive_accepts_multi_user_token_json(tmp_path: Path) -> No
         lines=[
             "2",  # 加速模式 bbr
             "2",  # SSH 端口：保持现状
-            "3",  # 部署模式 reality-cloudflare
+            "4",  # 部署模式 reality-cloudflare
             "1",  # 订阅部署：部署
             "example.com",
             "",  # default direct_domain ("direct.example.com")
@@ -570,7 +571,7 @@ def test_install_interactive_reprompts_when_the_token_table_has_an_invalid_usern
         lines=[
             "2",  # 加速模式 bbr
             "2",  # SSH 端口：保持现状
-            "3",  # 部署模式 reality-cloudflare
+            "4",  # 部署模式 reality-cloudflare
             "1",  # 订阅部署：部署
             "example.com",
             "direct.example.com",
@@ -613,7 +614,7 @@ def test_install_interactive_rejects_trailing_comma_json_without_paste_prompt(
         lines=[
             "2",  # 加速模式 bbr
             "2",  # SSH 端口：保持现状
-            "3",  # 部署模式 reality-cloudflare
+            "4",  # 部署模式 reality-cloudflare
             "1",  # 订阅部署：部署
             "example.com",
             "",  # default direct_domain ("direct.example.com")
@@ -656,7 +657,7 @@ def _fresh_install_lines(acceleration_answer: str, *extra: str) -> list[str]:
         acceleration_answer,
         *extra,
         "",  # SSH 端口：默认迁到 22222
-        "3",
+        "4",
         "1",  # 订阅部署：部署
         "example.com",
         "direct.example.com",
@@ -1095,8 +1096,8 @@ def test_init_requires_a_terminal(tmp_path: Path) -> None:
 
 
 # 已初始化主机上安装：不再问加速模式，问答只剩部署字段。
-_MODE_TWO_FIELDS = [
-    "3",
+_REALITY_CLOUDFLARE_FIELDS = [
+    "4",
     "1",  # 订阅部署：部署
     "example.com",
     "direct.example.com",
@@ -1122,7 +1123,7 @@ def test_install_offers_to_retire_the_old_port_and_reboot(tmp_path: Path) -> Non
     host = _Host(tmp_path / "root")
     _init_host(host, mode="bbr", ssh_port=22222)
     _seed_pending_reboot_and_stale_port(host)
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "1"], secrets=[_CF_TOKEN, ""])
+    io = _FakeIO(tty=True, lines=[*_REALITY_CLOUDFLARE_FIELDS, "1"], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -1150,7 +1151,7 @@ def test_install_keeps_the_old_port_when_the_operator_declines(tmp_path: Path) -
     host = _Host(tmp_path / "root")
     _init_host(host, mode="bbr", ssh_port=22222)
     _seed_pending_reboot_and_stale_port(host)
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "3"], secrets=[_CF_TOKEN, ""])
+    io = _FakeIO(tty=True, lines=[*_REALITY_CLOUDFLARE_FIELDS, "3"], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -1171,7 +1172,7 @@ def test_install_keeps_the_old_port_when_the_operator_declines(tmp_path: Path) -
 def test_install_always_offers_the_closing_reboot(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host, mode="bbr")  # 没有待重启标记，也没有旧端口
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "1"], secrets=[_CF_TOKEN, ""])
+    io = _FakeIO(tty=True, lines=[*_REALITY_CLOUDFLARE_FIELDS, "1"], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -1198,7 +1199,7 @@ def test_install_resumes_an_interrupted_install_by_default(tmp_path: Path) -> No
     host.state_store.save_progress(
         replace(_progress(("ufw_rules",)), protocol=ProtocolId.REALITY_CLOUDFLARE)
     )
-    io = _FakeIO(tty=True, lines=["", *_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN, ""])
+    io = _FakeIO(tty=True, lines=["", *_REALITY_CLOUDFLARE_FIELDS, ""], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -1227,7 +1228,7 @@ def test_install_can_clean_the_residue_before_reinstalling(tmp_path: Path) -> No
     host.state_store.save_progress(
         replace(_progress(("ufw_rules",)), protocol=ProtocolId.REALITY_CLOUDFLARE)
     )
-    io = _FakeIO(tty=True, lines=["2", *_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN, ""])
+    io = _FakeIO(tty=True, lines=["2", *_REALITY_CLOUDFLARE_FIELDS, ""], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -1286,7 +1287,7 @@ def test_install_asks_for_the_daily_reboot_schedule(
     _init_host(host)
     io = _FakeIO(
         tty=True,
-        lines=[*_MODE_TWO_FIELDS[:-1], *answers, ""],
+        lines=[*_REALITY_CLOUDFLARE_FIELDS[:-1], *answers, ""],
         secrets=[_CF_TOKEN, ""],
     )
     out = StringIO()
@@ -1316,7 +1317,7 @@ def test_install_rejects_an_out_of_range_reboot_hour_and_reprompts(tmp_path: Pat
     _init_host(host)
     io = _FakeIO(
         tty=True,
-        lines=[*_MODE_TWO_FIELDS[:-1], "2", "24", "7", ""],
+        lines=[*_REALITY_CLOUDFLARE_FIELDS[:-1], "2", "24", "7", ""],
         secrets=[_CF_TOKEN, ""],
     )
     out = StringIO()
@@ -1343,7 +1344,7 @@ def test_install_retries_the_zone_ssl_check_after_the_operator_fixes_it(
     host = _Host(tmp_path / "root")
     _init_host(host)
     host.cloudflare.ssl_mode_sequence = ["flexible", "strict"]
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, "", ""], secrets=[_CF_TOKEN, ""])
+    io = _FakeIO(tty=True, lines=[*_REALITY_CLOUDFLARE_FIELDS, "", ""], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -1368,7 +1369,7 @@ def test_install_aborts_when_the_zone_stays_off_strict(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
     host.cloudflare.ssl_mode_sequence = ["flexible", "flexible"]
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN, ""])
+    io = _FakeIO(tty=True, lines=[*_REALITY_CLOUDFLARE_FIELDS, ""], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -1388,7 +1389,7 @@ def test_install_aborts_when_the_zone_stays_off_strict(tmp_path: Path) -> None:
 
 def test_edit_sub_prompts_for_the_name_and_a_pasted_document(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    host.state_store.save_state(_mode2_state())
+    host.state_store.save_state(_reality_cloudflare_state())
     _seed_camouflage(host)
     io = _FakeIO(
         tty=True,
@@ -1482,7 +1483,7 @@ def test_edit_sub_warns_about_node_name_collisions_before_the_json_prompt(
 ) -> None:
     """重名只提示不硬拦：同一轮改本机节点名后，重名的 nodes/cdnGroupName 可在 JSON 里一并改掉。"""
     host = _Host(tmp_path / "root")
-    state = _mode2_state()
+    state = _reality_cloudflare_state()
     # 改名前完全合法（不与现有机名或彼此冲突），改名后外部节点与 cdnGroupName 同时触发重名提示。
     colliding_node = replace(state.subscription_config.nodes[0], name="cdn-renamed")
     host.state_store.save_state(
@@ -1525,7 +1526,7 @@ def test_edit_sub_warns_about_node_name_collisions_before_the_json_prompt(
 
 def test_edit_sub_requires_a_config_file_without_a_terminal(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
-    host.state_store.save_state(_mode2_state())
+    host.state_store.save_state(_reality_cloudflare_state())
     code, out, _ = _run(["edit-sub", "--json"], host=host)
     assert code == 2
     assert "--config-file" in json.loads(out)["error"]
@@ -1622,10 +1623,10 @@ def test_purge_cloud_rejects_all_together_with_a_zone(tmp_path: Path) -> None:
     assert "--all" in json.loads(out.getvalue())["error"]
 
 
-def test_install_mode_three_skips_cdn_edge_prefix_prompt(tmp_path: Path) -> None:
+def test_install_reality_cloudflare_skips_cdn_edge_prefix_prompt(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host)
-    io = _FakeIO(tty=True, lines=[*_MODE_TWO_FIELDS, ""], secrets=[_CF_TOKEN, ""])
+    io = _FakeIO(tty=True, lines=[*_REALITY_CLOUDFLARE_FIELDS, ""], secrets=[_CF_TOKEN, ""])
     out = StringIO()
     err = StringIO()
 
@@ -1652,7 +1653,7 @@ def test_install_rejects_a_malformed_cdn_edge_prefix_and_keeps_the_typed_one(
     io = _FakeIO(
         tty=True,
         lines=[
-            "2",  # reality-cloudfront
+            "3",  # reality-cloudfront
             "1",  # 订阅部署：部署
             "example.com",
             "direct.example.com",
@@ -1698,7 +1699,7 @@ def test_install_reprompts_a_cdn_node_name_colliding_with_a_fixed_edge_name(
     io = _FakeIO(
         tty=True,
         lines=[
-            "3",  # reality-cloudflare
+            "4",  # reality-cloudflare
             "1",  # 订阅部署：部署
             "example.com",
             "direct.example.com",
@@ -1757,16 +1758,22 @@ def test_purge_cloud_needs_a_scope_without_a_terminal_or_flags(tmp_path: Path) -
 _NO_SUBSCRIPTION_ANSWERS: list[tuple[ProtocolId, list[str], list[str]]] = [
     # 模式 1：根域名 → 直连域名 → 直连节点名 → IPv4 → 定时重启 → 收尾菜单。
     (ProtocolId.REALITY, ["1", "2", "example.com", "", "", "203.0.113.10", "1", ""], [_CF_TOKEN]),
-    # 模式 2：订阅域名仍在（兼作 CloudFront 节点域名），但不再问订阅名与密码。
+    # 模式 2（纯 CloudFlare）：根域名 → CDN 节点域名 → CDN 节点名 → IPv4 → 定时重启 → 收尾菜单。
+    (
+        ProtocolId.CLOUDFLARE,
+        ["2", "2", "example.com", "", "", "203.0.113.10", "1", ""],
+        [_CF_TOKEN],
+    ),
+    # 模式 3：订阅域名仍在（兼作 CloudFront 节点域名），但不再问订阅名与密码。
     (
         ProtocolId.REALITY_CLOUDFRONT,
-        ["2", "2", "example.com", "", "", "", "", "", "203.0.113.10", _AWS_KEY, "1", ""],
+        ["3", "2", "example.com", "", "", "", "", "", "203.0.113.10", _AWS_KEY, "1", ""],
         [_CF_TOKEN, _AWS_SECRET],
     ),
-    # 模式 3：订阅域名/名称/密码与 CDN 优选前缀都不问（模式 3 没有该前缀）。
+    # 模式 4：订阅域名/名称/密码与 CDN 优选前缀都不问（模式 4 没有该前缀）。
     (
         ProtocolId.REALITY_CLOUDFLARE,
-        ["3", "2", "example.com", "", "", "", "", "203.0.113.10", "1", ""],
+        ["4", "2", "example.com", "", "", "", "", "203.0.113.10", "1", ""],
         [_CF_TOKEN],
     ),
 ]
@@ -1796,9 +1803,9 @@ def test_install_without_subscription_prints_only_node_links(
     rendered = "".join(io.written)
     assert "订阅名称" not in rendered
     assert "订阅访问密码" not in rendered
-    # 不部署订阅时不问 CDN 优选前缀（只有模式 2 的 CloudFront 泛域名需要它）。
+    # 不部署订阅时不问 CDN 优选前缀（只有模式 3 的 CloudFront 泛域名需要它）。
     assert "CDN 优选前缀" not in rendered or protocol is ProtocolId.REALITY_CLOUDFRONT
-    # 模式 2 的订阅域名兼作 CloudFront 节点域名，只有模式 1 能整个省掉。
+    # 模式 3 的订阅域名兼作 CloudFront 节点域名，其余模式均不问订阅域名。
     assert ("订阅域名" in rendered) is (protocol is ProtocolId.REALITY_CLOUDFRONT)
     state = host.state_store.load_state()
     assert state.protocol is protocol
@@ -1811,7 +1818,9 @@ def test_install_without_subscription_prints_only_node_links(
     assert "/subscribe" not in caddyfile
     payload = json.loads(out.getvalue())
     assert payload["subscription_urls"] == {}
-    assert len(payload["node_uris"]) == (1 if protocol is ProtocolId.REALITY else 2)
+    assert len(payload["node_uris"]) == (
+        1 if protocol in {ProtocolId.REALITY, ProtocolId.CLOUDFLARE} else 2
+    )
     io.assert_all_lines_consumed()
 
 

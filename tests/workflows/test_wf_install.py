@@ -353,7 +353,7 @@ def test_install_enables_caddy_with_runtime_directory(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("field", ["cf_origin_domain", "direct_domain"])
-def test_install_mode_one_rejects_subscription_domain_collisions(
+def test_install_cloudfront_rejects_subscription_domain_collisions(
     tmp_path: Path, field: str
 ) -> None:
     host = _Host(tmp_path)
@@ -382,7 +382,7 @@ def test_install_rejects_a_subscription_domain_when_nothing_serves_it(
     assert not host.paths.install_progress_file.exists()
 
 
-def test_install_mode_one_allows_direct_equal_to_origin(tmp_path: Path) -> None:
+def test_install_cloudfront_allows_direct_equal_to_origin(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     result = _install(
         host, ProtocolId.REALITY_CLOUDFRONT, direct_domain="origin.example.com"
@@ -418,7 +418,7 @@ def test_install_resume_rejects_changed_used_domains(tmp_path: Path) -> None:
         _install(host, protocol, subscription_domain="other.example.com")
 
 
-def test_install_resume_allows_a_mode_one_node_domain_change(tmp_path: Path) -> None:
+def test_install_resume_allows_a_cloudfront_node_domain_change(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     protocol = ProtocolId.REALITY_CLOUDFRONT
     host.state_store.save_identity(
@@ -643,7 +643,9 @@ def test_install_rejects_conflicting_init_options_on_initialized_host(tmp_path: 
     assert not host.paths.state_file.exists()
 
 
-def test_install_mode3_singbox_wires_unit_caddy_check_and_warnings(tmp_path: Path) -> None:
+def test_install_reality_cloudflare_singbox_wires_unit_caddy_check_and_warnings(
+    tmp_path: Path,
+) -> None:
     host = _Host(tmp_path)
     sub_cfg = SubscriptionConfig(
         allowed_tokens={"alice": SecretStr("alice-token-1234")},
@@ -690,7 +692,9 @@ def test_install_mode3_singbox_wires_unit_caddy_check_and_warnings(tmp_path: Pat
     assert any("ext-xhttp" in warning and "xhttp" in warning for warning in result.warnings)
 
 
-def test_install_mode3_singbox_check_failure_aborts_and_rolls_back(tmp_path: Path) -> None:
+def test_install_reality_cloudflare_singbox_check_failure_aborts_and_rolls_back(
+    tmp_path: Path,
+) -> None:
     host = _Host(tmp_path)
     host.runner.fail_matches.append("sing-box check -c")
 
@@ -700,3 +704,56 @@ def test_install_mode3_singbox_check_failure_aborts_and_rolls_back(tmp_path: Pat
     assert not host.paths.state_file.exists()
     assert not host.paths.singbox_config.exists()
     assert not host.paths.singbox_bin.exists()
+
+
+@pytest.mark.parametrize(
+    ("protocol", "kwargs", "message"),
+    [
+        (ProtocolId.CLOUDFLARE, {"direct_domain": "direct.example.com"}, "直连域名"),
+        (ProtocolId.CLOUDFLARE, {"direct_node_name": "direct-node"}, "直连节点名"),
+        (ProtocolId.CLOUDFLARE, {"subscription_domain": "sub.example.com"}, "独立订阅域名"),
+        (ProtocolId.CLOUDFLARE, {"cf_origin_domain": "origin.example.com"}, "回源域名"),
+        (
+            ProtocolId.REALITY_CLOUDFLARE,
+            {"subscription_domain": "sub.example.com"},
+            "独立订阅域名",
+        ),
+        (
+            ProtocolId.REALITY_CLOUDFLARE,
+            {"cf_origin_domain": "origin.example.com"},
+            "回源域名",
+        ),
+    ],
+)
+def test_install_rejects_unexpected_topology_fields_before_host_init(
+    tmp_path: Path, protocol: ProtocolId, kwargs: dict[str, object], message: str
+) -> None:
+    host = _Host(tmp_path)
+    with pytest.raises(ValidationError, match=message):
+        install.run_install(host.container, _request(protocol, **kwargs))
+    assert not host.paths.host_init_marker_file.exists()
+    assert host.cloudflare.calls == []
+
+
+def test_direct_lineage_domains_requires_cf_node_domain_for_pure_cloudflare() -> None:
+    with pytest.raises(ValidationError, match="CDN 节点域名"):
+        install.direct_lineage_domains(ProtocolId.CLOUDFLARE, None, None, cf_node_domain=None)
+    assert install.direct_lineage_domains(
+        ProtocolId.CLOUDFLARE, None, None, cf_node_domain="node.example.com"
+    ) == ("node.example.com",)
+
+
+def test_install_reloads_already_active_units_on_resume(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _init(host)
+    host.runner.active.update({"easy_x-singbox.service", "easy_x-caddy.service"})
+    host.runner.calls.clear()
+
+    _install(host, ProtocolId.CLOUDFLARE)
+
+    assert ("systemctl", "enable", "easy_x-singbox.service") in host.runner.calls
+    assert ("systemctl", "reload-or-restart", "easy_x-singbox.service") in host.runner.calls
+    assert ("systemctl", "enable", "easy_x-caddy.service") in host.runner.calls
+    assert ("systemctl", "reload-or-restart", "easy_x-caddy.service") in host.runner.calls
+    assert ("systemctl", "enable", "--now", "easy_x-singbox.service") not in host.runner.calls
+    assert ("systemctl", "enable", "--now", "easy_x-caddy.service") not in host.runner.calls

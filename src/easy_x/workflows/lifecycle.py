@@ -424,7 +424,7 @@ def edit_subscription(
             name for name in (effective_direct_node_name,) if name is not None
         )
         if spec.cdn_provider == "cloudflare" and effective_cf_node_prefix is not None:
-            # 模式 3 另外渲染 <prefix>-<大厂域> 节点：同名外部节点会让 Mihomo 报重名。
+            # 模式 2 / 模式 4 另外渲染 <prefix>-<大厂域> 节点：同名外部节点会让 Mihomo 报重名。
             fixed = tuple(name for name, _domain in fixed_cdn_endpoints(effective_cf_node_prefix))
             local_names = (*local_names, *fixed)
             forbidden_group_names = (*forbidden_group_names, *fixed)
@@ -472,7 +472,10 @@ def renew_certificates(
         lineages: dict[str, tuple[str, ...]] = {}
         if spec.cert_topology == "single_le":
             lineages[CERTBOT_LINEAGE_DIRECT] = direct_lineage_domains(
-                state.protocol, state.direct_domain, state.cf_origin_domain
+                state.protocol,
+                state.direct_domain,
+                state.cf_origin_domain,
+                cf_node_domain=state.cf_node_domain,
             )
         else:
             if state.direct_domain is None:

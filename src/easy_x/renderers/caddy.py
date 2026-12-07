@@ -7,6 +7,7 @@ from easy_x.domain.constants import (
     ORIGIN_KEY_HEADER,
     PORT_LOCAL_CDN_BACKEND,
     PORT_LOCAL_REALITY_CAMOUFLAGE,
+    PORT_PUBLIC_HTTPS,
 )
 from easy_x.domain.errors import ConfigError
 from easy_x.domain.models import State
@@ -226,7 +227,7 @@ def render_caddyfile(
     lines += ["\t}", "}", ""]
     if spec.cdn_provider == "none" and not state.deploy_subscription:
         # 模式 1 不部署订阅：直连站点只留伪装站，没有第二个订阅站点。
-        # 模式 3 的第二个站点本身就是 CDN 入口，不部署订阅也照旧渲染。
+        # 模式 4 的第二个站点本身就是 CDN 入口，不部署订阅也照旧渲染。
         return "\n".join(lines)
     cdn_cert = paths.cdn_cert_file
     cdn_key = paths.cdn_key_file
@@ -248,6 +249,10 @@ def render_caddyfile(
 
 def _site_addresses(state: State, spec: TopologySpec) -> tuple[str, ...]:
     """The site address lines this topology must render, in file order."""
+    if not spec.direct_reality:
+        if state.cf_node_domain is None:
+            raise ConfigError(f"{state.protocol.value} 缺少 CDN 节点域名")
+        return (f"https://{state.cf_node_domain}:{PORT_PUBLIC_HTTPS}",)
     suffix = f":{PORT_LOCAL_REALITY_CAMOUFLAGE}"
     direct = state.direct_domain
     if direct is None:
@@ -303,7 +308,7 @@ def _guarded_site(
     }
     lines = [
         f"{address} {{",
-        "\tbind 127.0.0.1",
+        *(["\tbind 127.0.0.1"] if spec.direct_reality else []),
         f"\ttls {cert_file} {key_file}",
         "\theader -Server",
         "",
@@ -533,7 +538,8 @@ def validate_caddyfile(
         or (spec.cdn_provider == "none" and not state.deploy_subscription)
         else 2
     )
-    _expect(content.count("bind 127.0.0.1") == sites, "回环站点数量与拓扑不一致")
+    expected_loopback_binds = sites if spec.direct_reality else 0
+    _expect(content.count("bind 127.0.0.1") == expected_loopback_binds, "回环站点数量与拓扑不一致")
     _expect("h2c://" not in content, "Caddyfile 不得使用已下线的 h2c 反向代理")
     # 伪装站各分支必须以互斥 handle 块排在兜底 404 之前，避免 Caddy 默认指令序吞掉 204/405。
     camo_order = (

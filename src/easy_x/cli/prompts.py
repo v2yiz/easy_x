@@ -498,6 +498,10 @@ _MODE_DESCRIPTIONS: Mapping[ProtocolId, str] = {
     ProtocolId.REALITY: (
         "VLESS Reality 直连（sing-box，单 443，无 CDN、无 AWS），仅需 Cloudflare Token"
     ),
+    ProtocolId.CLOUDFLARE: (
+        "纯 CloudFlare (sing-box HTTPUpgrade，单 443，无直连 Reality)，需 Cloudflare Token；"
+        "订阅内置 6 个固定大厂边缘节点"
+    ),
     ProtocolId.REALITY_CLOUDFRONT: (
         "VLESS Reality 直连 + CloudFront (sing-box WebSocket)，需 Cloudflare Token + AWS 密钥"
     ),
@@ -761,8 +765,8 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         except ValidationError as exc:
             io.write(f"输入无效：{exc}\n")
             buffered = _read_token_answer(io)
-    # CDN 优选地址：仅模式 2（CloudFront）按固定泛域名后缀拼 10 位前缀；
-    # 模式 3（Cloudflare）的节点域名来自固定大厂域，不再询问优选前缀。
+    # CDN 优选地址：仅模式 3（CloudFront）按固定泛域名后缀拼 10 位前缀；
+    # 模式 2 / 模式 4（Cloudflare）的节点域名来自固定大厂域，不再询问优选前缀。
     cdn_edge_address: str | None = None
     if spec.cdn_provider in _CDN_EDGE_SUFFIXES:
         default_prefix = secrets.choice(string.ascii_lowercase) + "".join(
@@ -801,7 +805,7 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
         aws_secret = prompt_secret(io, "AWS Secret Access Key（输入不回显）")
         if aws_secret is None:
             raise UserInputError("安装需要 AWS Secret Access Key")
-        # 模式 2 只有一个订阅域名与一个回源域名：节点名与回源 SNI 都复用它们。
+        # 模式 3 只有一个订阅域名与一个回源域名：节点名与回源 SNI 都复用它们。
         fields["cf_node_domain"] = fields["subscription_domain"]
         fields["cf_origin_domain"] = fields["direct_domain"]
     return InstallAnswers(

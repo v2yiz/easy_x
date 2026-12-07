@@ -17,6 +17,7 @@ class ProtocolId(str, Enum):
     """Stable identifiers for the supported deployment topologies."""
 
     REALITY = "reality"
+    CLOUDFLARE = "cloudflare"
     REALITY_CLOUDFRONT = "reality-cloudfront"
     REALITY_CLOUDFLARE = "reality-cloudflare"
 
@@ -60,9 +61,22 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
         traffic_guard=False,
         probe_log=True,
     ),
+    ProtocolId.CLOUDFLARE: TopologySpec(
+        protocol=ProtocolId.CLOUDFLARE,
+        mode_number=2,
+        proxy_core="sing-box",
+        cdn_provider="cloudflare",
+        direct_reality=False,
+        cdn_transport="httpupgrade",
+        edge_guard="origin_secret",
+        cf_rule_kind="transform_rule_header",
+        cert_topology="single_le",
+        traffic_guard=False,
+        probe_log=True,
+    ),
     ProtocolId.REALITY_CLOUDFRONT: TopologySpec(
         protocol=ProtocolId.REALITY_CLOUDFRONT,
-        mode_number=2,
+        mode_number=3,
         proxy_core="sing-box",
         cdn_provider="cloudfront",
         direct_reality=True,
@@ -75,7 +89,7 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
     ),
     ProtocolId.REALITY_CLOUDFLARE: TopologySpec(
         protocol=ProtocolId.REALITY_CLOUDFLARE,
-        mode_number=3,
+        mode_number=4,
         proxy_core="sing-box",
         cdn_provider="cloudflare",
         direct_reality=True,
@@ -118,7 +132,7 @@ _DIRECT_REALITY_FIELDS: frozenset[str] = frozenset(
     }
 )
 
-# 模式 2 把 CDN 回源固定到一张源站证书上：这个回源域名字段只为它存在。
+# 模式 3 把 CDN 回源固定到一张源站证书上：这个回源域名字段只为它存在。
 _ORIGIN_DOMAIN_FIELDS: frozenset[str] = frozenset({"cf_origin_domain"})
 
 _CLOUDFRONT_FIELDS: frozenset[str] = frozenset(
@@ -156,7 +170,7 @@ def required_state_fields(
         fields |= _DIRECT_REALITY_FIELDS
     if spec.cdn_provider != "none":
         fields |= _CDN_FIELDS
-    # 模式 2 的订阅域名兼作 CDN 节点域名，不部署订阅也拆不掉；模式 1 的
+    # 模式 3 的订阅域名兼作 CDN 节点域名，不部署订阅也拆不掉；模式 1 的
     # 订阅域名只为订阅站服务，不部署订阅时整条链路都不存在。
     if spec.cdn_provider == "cloudfront" or (
         spec.cdn_provider == "none" and deploy_subscription

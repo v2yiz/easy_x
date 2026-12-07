@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.28.0 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.29.0 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`。
@@ -30,7 +30,7 @@ sudo easy_x apply
 - **热重载 Caddy**：通过 admin socket 就地重载配置，保持在途连接不断开。
 - **Skyline 自愈**：`skyline` 模式下只重放 `/etc/sysctl.d/99-easy_x.conf` 与 `fq` 队列并检查服务健康，异常时自动执行一次幂等重装；若 `/etc/sysctl.conf` 仍固定 `tcp_congestion_control = bbr`，`apply` 会在日志中提示注释该行（任何 `sysctl --system` 都会用它覆盖 `skyline_cc`）。
 - **伪装站保护**：保留 `/var/www/easy_x/camouflage/index.html` 中已有的自定义页面。
-- **流量熔断控制**（模式 2）：支持 `--blocked` 保持熔断态重建，或 `--unblock` 在配额未耗尽或跨月后解除本机阻断。
+- **流量熔断控制**（模式 3）：支持 `--blocked` 保持熔断态重建，或 `--unblock` 在配额未耗尽或跨月后解除本机阻断。
 
 ### 1.3 `apply-cloud`：同步云端资源
 
@@ -43,10 +43,11 @@ sudo easy_x apply-cloud
 凭据优先读取环境变量（`EASY_X_CF_TOKEN`、`EASY_X_AWS_ACCESS_KEY_ID` / `EASY_X_AWS_SECRET_ACCESS_KEY`），未设置时从 `/etc/easy_x/cloudflare.token` 读取或通过交互输入。
 
 - **模式 1**：同步直连与订阅域名的灰云 `A` 记录。
-- **模式 2**：同步回源 `A` 记录，以云端现状收敛 ACM 证书与 CloudFront 分发（等待 `Deployed`，上限 900 秒）并更新订阅 `CNAME`。
-- **模式 3**：校验 Zone SSL/TLS 为 `Full (strict)`，同步橙云 `A` 记录与 `X-Easy-X-Origin-Key` Transform Rule。
+- **模式 2**：校验 Zone SSL/TLS 为 `Full (strict)`，同步橙云 `A` 记录与 `X-Easy-X-Origin-Key` Transform Rule。
+- **模式 3**：同步回源 `A` 记录，以云端现状收敛 ACM 证书与 CloudFront 分发（等待 `Deployed`，上限 900 秒）并更新订阅 `CNAME`。
+- **模式 4**：校验 Zone SSL/TLS 为 `Full (strict)`，同步直连灰云 `A` 记录、橙云 `A` 记录与 `X-Easy-X-Origin-Key` Transform Rule。
 
-收敛完成后自动执行公网探活验收（订阅模式校验无效 Token 返回 `403`，单节点模式校验未知路径返回 `404`；模式 3 采用 HTTPUpgrade，免开 gRPC）。
+收敛完成后自动执行公网探活验收（订阅模式校验无效 Token 返回 `403`，单节点模式校验未知路径返回 `404`；模式 2 / 模式 4 采用 HTTPUpgrade，免开 gRPC）。
 
 ## 2. 常用命令速查表
 
@@ -62,7 +63,7 @@ sudo easy_x apply-cloud
 | `sudo easy_x edit-sub [--config-file <path>]` | 修改订阅名称、本机节点名称、多用户 Token、外部聚合节点与 `cdnEdgeAddress` / `cdnGroupName` |
 | `sudo easy_x renew-cert` | 通过 Certbot DNS-01 续期本机证书并重载 Caddy |
 | `sudo easy_x hellogfw` | 分析 TCP `443` 主动探测日志（`--log-file` 与 `-h` 免 root） |
-| `sudo easy_x cdn-traffic-sync` | （模式 2）采样流量计数器并同步熔断状态 |
+| `sudo easy_x cdn-traffic-sync` | （模式 3）采样流量计数器并同步熔断状态 |
 | `sudo easy_x upgrade [--ref <ref>]` | 更新 `easy_x` 代码与启动器 |
 | `sudo easy_x update-core [--singbox-version <tag>]` | 更新代理核心（最新稳定版 sing-box，可用 `--singbox-version` 指定稳定版回退）与锁定版 Caddy `2.11.9` 并重启 |
 | `sudo easy_x tcp-resume` | 重启进入 6.12+ 内核后完成 Skyline Speeder 安装 |
@@ -105,7 +106,7 @@ sudo easy_x apply-cloud
 | `easy_x-singbox.service` | sing-box 代理核心（`/etc/easy_x/sing-box/config.json`） |
 | `easy_x-caddy.service` | Caddy 订阅、回源与伪装站（`/etc/easy_x/caddy/Caddyfile`） |
 | `easy_x-certbot-renew.timer` | 每周自动执行 `easy_x renew-cert` 续期证书 |
-| `easy_x-cdn-traffic-guard.timer` | （模式 2）每 15 秒采样 CDN 流量并同步熔断状态 |
+| `easy_x-cdn-traffic-guard.timer` | （模式 3）每 15 秒采样 CDN 流量并同步熔断状态 |
 | `easy_x-reboot.timer` | （可选）每日定时重启 |
 
 实时查看日志：
@@ -120,8 +121,9 @@ sudo journalctl -u easy_x-singbox -u easy_x-caddy -u easy_x-cdn-traffic-guard -f
 sudo easy_x renew-cert
 ```
 
-- **模式 1 / 模式 3**：通过 Certbot DNS-01 分别续期 `easy_x`（直连域名）与 `easy_x-cdn`（订阅/橙云域名）两张隔离证书。
-- **模式 2**：续期源站 `easy_x` 证书并重载 Caddy；边缘证书由 AWS ACM 自动续期。
+- **模式 1 / 模式 4**：通过 Certbot DNS-01 分别续期 `easy_x`（直连域名）与 `easy_x-cdn`（订阅/橙云域名）两张隔离证书。
+- **模式 2**：通过 Certbot DNS-01 续期 `easy_x`（橙云节点域名）单张证书并重载 Caddy。
+- **模式 3**：续期源站 `easy_x` 证书并重载 Caddy；边缘证书由 AWS ACM 自动续期。
 
 ## 5. 订阅与多用户管理
 
@@ -138,12 +140,12 @@ sudo easy_x edit-sub                            # 交互式修改订阅/节点�
 sudo easy_x edit-sub --config-file sub.json     # 仅从 JSON 文件更新订阅配置（保留当前订阅名与节点名）
 ```
 
-- **配置结构**：顶层支持 `allowedTokens`（用户名到 Token 映射）、`nodes`（外部 VLESS 节点列表，模板见 `src/easy_x/templates/aggregation.example.json`）、可选的 `cdnEdgeAddress`（任意 CDN 模式可设：模式 2 影响全部产物，模式 3 影响 Base64 单 CDN 节点与 `easy_x show` 的单 CDN 链接）及模式 3 可选的 `cdnGroupName`（自定义 Mihomo 隐藏均载组 / sing-box `urltest` 组显示名，缺省沿用安装时填写的 `cf_node_prefix`）。
+- **配置结构**：顶层支持 `allowedTokens`（用户名到 Token 映射）、`nodes`（外部 VLESS 节点列表，模板见 `src/easy_x/templates/aggregation.example.json`）、可选的 `cdnEdgeAddress`（任意 CDN 模式可设：模式 3 影响全部产物，模式 2/4 影响 Base64 单 CDN 节点与 `easy_x show` 的单 CDN 链接）及模式 2/4 可选的 `cdnGroupName`（自定义 Mihomo 隐藏均载组 / sing-box `urltest` 组显示名，缺省沿用安装时填写的 `cf_node_prefix`）。
 - **可选节点**：节点配置 `"optional": true` 时仅出现在 `&node=all` 订阅中；缺省字段默认 `port=443`、`udp=true`、`fp=chrome`。
-- **模式 3 订阅要点**：Base64 平铺输出 1 直连 + 1 单 CDN + 6 个固定大厂边缘域；Mihomo 与 sing-box JSON 输出 1 直连 + 6 域聚合组（单 CDN 节点不重复输出，详见 [系统架构与技术参考](technical-reference.md#1-三模式拓扑总览)）。未自定义 `cdnGroupName` 时，修改 CDN 节点名会同步变更均载组名，客户端需在面板重选；外部聚合节点若为 `xhttp` 或不支持的 uTLS 指纹，会自动从 sing-box 订阅排除并告警（仍保留在 Mihomo / Base64 中）。
+- **模式 2 / 模式 4 订阅要点**：Base64 平铺输出单 CDN + 6 个固定大厂边缘域（模式 4 额外含 1 个直连）；Mihomo 与 sing-box JSON 输出 6 域聚合组（单 CDN 节点不重复输出，详见 [系统架构与技术参考](technical-reference.md#1-四模式拓扑总览)）。未自定义 `cdnGroupName` 时，修改 CDN 节点名会同步变更均载组名，客户端需在面板重选；外部聚合节点若为 `xhttp` 或不支持的 uTLS 指纹，会自动从 sing-box 订阅排除并告警（仍保留在 Mihomo / Base64 中）。
 - **路径与鉴权**：`/subscribe` 与 `/sub` 校验 Token（非法返回 `403`），其余路径返回 `404`。
 
-## 6. CDN 流量保护（模式 2）
+## 6. CDN 流量保护（模式 3）
 
 - **计量口径**：通过 iptables `mangle` 统计回环 `127.0.0.1:10086` 下行流量（阈值 `985 GiB`），按 UTC 自然月累计至 `/var/lib/easy_x/cdn-traffic.json`。
 - **订阅流量头**：定时同步 `/etc/easy_x/caddy/subscription-userinfo`，客户端自动展示当月已用流量与下月 1 日重置时间。
@@ -161,7 +163,7 @@ sudo easy_x uninstall
 
 按「云端资源 → 本机节点组件」顺序幂等清理，并保留主机初始化基线（Swap、sysctl、Skyline、SSH 端口、Fail2ban、UFW 基线与 `host-init.json`）以及用户自定义伪装站文件，卸载后可直接重新安装。
 
-模式 2 需提供 AWS 凭据（环境变量或交互输入）。
+模式 3 需提供 AWS 凭据（环境变量或交互输入）。
 
 ### 7.2 独立云端清理（`purge-cloud`）
 
@@ -196,7 +198,7 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 | **`systemctl` 超时** | 执行 `systemctl status <unit>` 与 `journalctl -u <unit> -n 50` 定位卡点，服务恢复后重跑 `sudo easy_x apply`。 |
 | **CloudFront 返回 502** | 检查安全组 TCP `443` 放行，执行 `sudo easy_x renew-cert` 核对源站证书。 |
 | **CDN 回源返回 503** | 触发本机月度流量熔断，执行 `sudo easy_x status` 查看配额，日常先切换至直连节点。 |
-| **模式 3 CDN 连不上** | 核对 Cloudflare SSL/TLS 为 `Full (strict)`，执行 `sudo easy_x apply-cloud` 重建 Transform Rule 并用 `journalctl -u easy_x-singbox -n 50` 检查 `10086` 监听。 |
+| **模式 2 / 模式 4 CDN 连不上** | 核对 Cloudflare SSL/TLS 为 `Full (strict)`，执行 `sudo easy_x apply-cloud` 重建 Transform Rule 并用 `journalctl -u easy_x-singbox -n 50` 检查 `10086` 监听。 |
 | **Reality 直连回落伪装站** | 核对服务端与客户端时间同步（`timedatectl status`），保持两端时钟偏差在 2 分钟内。 |
 | **订阅返回 403 / 404** | 403 核对 Token，404 核对路径（`/subscribe` 或 `/sub`），执行 `sudo easy_x show` 获取正确链接。 |
 | **`apply-cloud` 公网验收失败** | 先执行 `sudo easy_x apply` 确认本机服务与证书正常，再重跑 `sudo easy_x apply-cloud`；未部署订阅时公网探针会请求 `POST /__easy_x_404_check__`（返回 `405` 说明 CDN 未注入源站头），若开启 Cloudflare WAF / Bot Fight Mode 请放行 `/__easy_x_404_check__`，部署订阅时请一并放行 `/subscribe`、`/sub`（避免 WAF 的 `403` 掩盖 Token 守卫校验）。 |

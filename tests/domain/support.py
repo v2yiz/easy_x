@@ -35,6 +35,7 @@ _SECRET_PLAINTEXTS = (
 
 _PROTOCOLS = [
     "reality",
+    "cloudflare",
     "reality-cloudfront",
     "reality-cloudflare",
 ]
@@ -136,6 +137,10 @@ def _topology_payload(protocol: str) -> dict[str, object]:
         payload.pop("cf_node_prefix")
         payload.update(_reality_fields())
         payload["subscription_domain"] = "sub.example.com"
+    elif protocol == "cloudflare":
+        payload["origin_header_secret"] = _ORIGIN_SECRET
+        payload["cloudflare_transform_ruleset_id"] = "ruleset-transform-1"
+        payload["cloudflare_transform_rule_id"] = "rule-transform-1"
     elif protocol == "reality-cloudfront":
         payload.update(_cloudfront_fields())
         payload.update(_reality_fields())

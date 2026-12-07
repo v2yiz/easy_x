@@ -22,13 +22,14 @@
 
 1. 复制订阅链接，在客户端中新建远程订阅（Remote Profile）并更新（Mihomo 与官方 sing-box 客户端直接粘贴同一链接即可自动识别）。
 2. 保持**规则（Rule）模式**：国内与局域网流量自动直连，境外流量走 `PROXY` 分组。
-3. 模式 2/3 的 `PROXY` 分组同时包含直连与 CDN 备选节点，可按网络环境自由切换。
+3. 模式 3/4 的 `PROXY` 分组同时包含直连与 CDN 备选节点，可按网络环境自由切换。
 
 ## 3. 各模式与平台说明
 
 - **模式 1（纯 Reality）**：下发单个 VLESS Reality 直连节点。
-- **模式 2（Reality + CloudFront）**：下发 Reality 直连与 CloudFront VLESS WebSocket 节点；`cdnEdgeAddress` 替换连接地址，SNI 与 `Host` 保持节点域名。
-- **模式 3（Reality + CloudFlare）**：下发 Reality 直连与橙云 VLESS HTTPUpgrade 节点（ALPN `http/1.1`）。Mihomo 订阅 `PROXY` 分组为 **1 直连 + 1 隐藏均载组**（内置 6 个固定大厂 Cloudflare 边缘域，按连接 `round-robin` 轮询，组名默认同 CDN 节点名，可在 `sudo easy_x edit-sub` 中通过 `cdnGroupName` 自定义）；官方 sing-box 订阅将 6 个固定大厂域聚合进 `urltest` 组；Base64 订阅平铺输出。外部聚合节点中的 `xhttp` 或 sing-box 1.14 不支持的 uTLS 指纹节点会自动从 sing-box 订阅排除（仍保留在 Mihomo / Base64 中）。
+- **模式 2（纯 CloudFlare）**：下发橙云 VLESS HTTPUpgrade 节点（ALPN `http/1.1`），无直连 Reality。Mihomo 订阅 `PROXY` 分组包含 1 个隐藏均载组（内置 6 个固定大厂 Cloudflare 边缘域，按连接 `round-robin` 轮询，组名默认同 CDN 节点名，可在 `sudo easy_x edit-sub` 中通过 `cdnGroupName` 自定义）；官方 sing-box 订阅将 6 个固定大厂域聚合进 `urltest` 组；Base64 订阅平铺输出单 CDN 节点与 6 个固定大厂域。
+- **模式 3（Reality + CloudFront）**：下发 Reality 直连与 CloudFront VLESS WebSocket 节点；`cdnEdgeAddress` 替换连接地址，SNI 与 `Host` 保持节点域名。
+- **模式 4（Reality + CloudFlare）**：下发 Reality 直连与橙云 VLESS HTTPUpgrade 节点（ALPN `http/1.1`），CDN 聚合结构同模式 2（Mihomo 为 1 直连 + 1 隐藏均载组，sing-box JSON 为 1 直连 + 6 域 `urltest` 组，Base64 平铺输出）。外部聚合节点中的 `xhttp` 或 sing-box 1.14 不支持的 uTLS 指纹节点会自动从 sing-box 订阅排除（仍保留在 Mihomo / Base64 中）。
 - **时钟同步**：Reality 启用 2 分钟时间窗校验，客户端设备需开启系统自动网络校时。
 - **iOS**：`Clash Mi` 直接使用全平台统一的 50 MiB 低内存 Mihomo 模板；`Shadowrocket` 获取节点列表后使用内置分流规则即可。
 - **Android Google FCM 推送**：在系统与客户端中确保 Google Play 服务走代理并允许后台无限制运行，调整后重启设备生效。

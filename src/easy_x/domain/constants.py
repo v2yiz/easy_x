@@ -81,7 +81,7 @@ ZABBLY_SUPPORTED_CODENAMES: frozenset[str] = frozenset(
     {"bookworm", "trixie", "jammy", "noble", "resolute"}
 )
 
-# 模式 3 固化的 6 个大厂 Cloudflare 边缘接入域（不参与官方段交集，收进隐藏均载组，
+# 模式 2 / 模式 4 固化的 6 个大厂 Cloudflare 边缘接入域（不参与官方段交集，收进隐藏均载组，
 # 组名默认沿用 cf_node_prefix 并可由 cdnGroupName 自定义）：
 # 涵盖 2 个独立企业/BYOIP 段（23.227.38.x、208.103.161.x，不在公开 ips-v4 内）与
 # 4 组互不重叠的官方边缘段（104.18 / 104.16 / 104.19，以及 time.is 同时解析的 104.26 与 172.67）。

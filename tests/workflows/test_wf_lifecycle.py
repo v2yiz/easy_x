@@ -301,7 +301,7 @@ def test_apply_local_rebuilds_the_persisted_state_after_a_failed_state_write(
     assert f"'{_BOB_TOKEN}'" not in caddyfile
 
 
-def test_edit_subscription_ignores_a_stray_checkpoint_in_mode_two(tmp_path: Path) -> None:
+def test_edit_subscription_ignores_a_stray_checkpoint_in_reality_cloudflare(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFLARE)
     host.paths.traffic_state_file.write_text(
@@ -321,7 +321,7 @@ def test_edit_subscription_ignores_a_stray_checkpoint_in_mode_two(tmp_path: Path
     assert set(host.state_store.load_state().subscription_config.allowed_tokens) == {"bob"}
 
 
-def test_renew_certificates_renews_the_single_mode_one_lineage_and_reloads_caddy(
+def test_renew_certificates_renews_the_single_cloudfront_lineage_and_reloads_caddy(
     tmp_path: Path,
 ) -> None:
     host = _Host(tmp_path)

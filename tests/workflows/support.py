@@ -829,8 +829,9 @@ def _request(protocol: ProtocolId, **overrides: object) -> install.InstallReques
         "owner_token": SecretStr(_OWNER_TOKEN),
         "subscription_config": _subscription(),
     }
-    payload["direct_domain"] = "direct.example.com"
-    payload["direct_node_name"] = "direct-node"
+    if spec.direct_reality:
+        payload["direct_domain"] = "direct.example.com"
+        payload["direct_node_name"] = "direct-node"
     if spec.cdn_provider != "none":
         payload["cf_node_domain"] = "node.example.com"
         payload["cf_node_prefix"] = "edge"
