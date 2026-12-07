@@ -169,13 +169,18 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
         "pricingplanmanager:CreateSubscription",
         "pricingplanmanager:GetSubscription",
         "pricingplanmanager:ListSubscriptions",
-        "pricingplanmanager:CancelSubscription"
+        "pricingplanmanager:CancelSubscription",
+        "cloudwatch:GetMetricData",
+        "freetier:GetAccountPlanState",
+        "shield:ListProtections"
       ],
       "Resource": "*"
     }
   ]
 }
 ```
+
+`CloudFrontFlatRateSubscription` 里的 `cloudwatch:GetMetricData`、`freetier:GetAccountPlanState`、`shield:ListProtections` 是 `CreateSubscription` 核验账号资格与历史用量所必需的只读权限（AWS 托管策略 `PricingPlanManagerFullAccess` 同样包含这三项）；缺少 `cloudwatch:GetMetricData` 时订阅会以 `AccessDeniedException: Unable to verify historical usage because the caller lacks permission to read CloudWatch metrics` 失败。三条均为只读权限，不涉及计费授权。
 
 #### 2. 创建用户并附加策略
 

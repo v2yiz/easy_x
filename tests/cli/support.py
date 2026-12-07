@@ -190,6 +190,11 @@ class _Runner:
         self.bootstrap_returncode = 0
         self.bootstrap_stdout = ""
         self.bootstrap_stderr = ""
+        # 收尾重启：模拟 systemctl reboot -i 的返回码与作业队列（list-jobs）输出。
+        self.reboot_returncode = 0
+        self.reboot_stderr = ""
+        self.reboot_jobs = "1234 shutdown.target start waiting\n"
+        self.reboot_jobs_returncode = 0
 
     def run(
         self,
@@ -217,6 +222,10 @@ class _Runner:
             )
         if args[:2] == ("sshd", "-T"):
             return CommandResult(0, "".join(f"port {port}\n" for port in self.sshd_ports), "")
+        if args[:2] == ("systemctl", "reboot"):
+            return CommandResult(self.reboot_returncode, "", self.reboot_stderr)
+        if args[:3] == ("systemctl", "list-jobs", "--no-legend"):
+            return CommandResult(self.reboot_jobs_returncode, self.reboot_jobs, "")
         if args[1:] == ("generate", "reality-keypair"):
             return CommandResult(0, _SINGBOX_KEYPAIR_STDOUT, "")
         return CommandResult(0, "", "")

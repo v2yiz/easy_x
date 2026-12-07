@@ -1142,7 +1142,7 @@ def test_install_offers_to_retire_the_old_port_and_reboot(tmp_path: Path) -> Non
     assert "旧端口 22 仍可连" in text
     assert "已收掉旧端口：22" in text
     assert "firewall.deny:22" in host.calls.entries
-    assert "runner:systemctl reboot" in host.calls.entries
+    assert "runner:systemctl reboot -i" in host.calls.entries
     # 重启前必须给出新端口与逃生命令。
     assert "ssh -p 22222" in text
     assert "sudo ufw allow 22/tcp comment easy_x-managed" in text
@@ -1167,7 +1167,7 @@ def test_install_keeps_the_old_port_when_the_operator_declines(tmp_path: Path) -
 
     assert code == 0, err.getvalue() or out.getvalue()
     assert "firewall.deny:22" not in host.calls.entries
-    assert "runner:systemctl reboot" not in host.calls.entries
+    assert not any(entry.startswith("runner:systemctl reboot") for entry in host.calls.entries)
 
 
 def test_install_always_offers_the_closing_reboot(tmp_path: Path) -> None:
@@ -1190,8 +1190,81 @@ def test_install_always_offers_the_closing_reboot(tmp_path: Path) -> None:
     assert code == 0, err.getvalue() or text
     # 安装完成后重启是必做项，与是否待激活内核无关。
     assert "安装完成后需要重启一次" in text
-    assert "runner:systemctl reboot" in host.calls.entries
+    assert "runner:systemctl reboot -i" in host.calls.entries
     assert not any(entry.startswith("firewall.deny") for entry in host.calls.entries)
+
+
+def test_install_reports_a_reboot_systemd_never_queued(tmp_path: Path) -> None:
+    """返回码 0 但作业队列里没有 shutdown：必须报错而不是静默当成功。"""
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr")
+    host.runner.reboot_jobs = ""
+    io = _FakeIO(tty=True, lines=[*_REALITY_CLOUDFLARE_FIELDS, "1"], secrets=[_CF_TOKEN, ""])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 5, err.getvalue() or out.getvalue()
+    assert "重启未生效" in err.getvalue()
+    assert "sudo reboot" in err.getvalue()
+
+
+def test_install_reports_the_systemd_reason_when_the_reboot_is_rejected(tmp_path: Path) -> None:
+    """systemctl 拒绝重启时完整透出多行 stderr，避免只取末行丢掉根因。"""
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr")
+    host.runner.reboot_returncode = 1
+    host.runner.reboot_stderr = (
+        "Failed to start reboot.target: Unit reboot.target is masked.\n"
+        "See system logs and 'systemctl status reboot.target' for details.\n"
+    )
+    io = _FakeIO(tty=True, lines=[*_REALITY_CLOUDFLARE_FIELDS, "1"], secrets=[_CF_TOKEN, ""])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 5, err.getvalue() or out.getvalue()
+    assert "触发重启失败（退出码 1）" in err.getvalue()
+    assert "Unit reboot.target is masked." in err.getvalue()
+    assert "See system logs" in err.getvalue()
+
+
+def test_install_treats_list_jobs_failure_as_shutdown_in_progress(tmp_path: Path) -> None:
+    """触发重启后若 list-jobs 因关机 D-Bus 断开返回非零，应视为正在关机而非失败。"""
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr")
+    host.runner.reboot_jobs = ""
+    host.runner.reboot_jobs_returncode = 1
+    io = _FakeIO(tty=True, lines=[*_REALITY_CLOUDFLARE_FIELDS, "1"], secrets=[_CF_TOKEN, ""])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
 
 
 def test_install_resumes_an_interrupted_install_by_default(tmp_path: Path) -> None:

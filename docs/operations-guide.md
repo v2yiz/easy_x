@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.31.1 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.31.2 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐时，执行 `sudo easy_x apply-cloud` 会自动安装或跟随最新官方 AWS CLI v2 并校验版本，补齐 IAM 权限后即可收敛）。
@@ -203,4 +203,5 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 | **订阅返回 403 / 404** | 403 核对 Token，404 核对路径（`/subscribe` 或 `/sub`），执行 `sudo easy_x show` 获取正确链接。 |
 | **`apply-cloud` 公网验收失败** | 先执行 `sudo easy_x apply` 确认本机服务与证书正常，再重跑 `sudo easy_x apply-cloud`；未部署订阅时公网探针会请求 `POST /__easy_x_404_check__`（返回 `405` 说明 CDN 未注入源站头），若开启 Cloudflare WAF / Bot Fight Mode 请放行 `/__easy_x_404_check__`，部署订阅时请一并放行 `/subscribe`、`/sub`（避免 WAF 的 `403` 掩盖 Token 守卫校验）。 |
 | **CloudFront 部署等待超时** | AWS 边缘队列繁忙所致，稍后重跑 `sudo easy_x apply-cloud` 即可幂等继续。 |
-| **Flat-Rate Free 订阅或卸载/清理失败** | 先确认 `aws --version` 输出 ≥ `2.36.12` 且 `/usr/local/bin/aws` 优先（自动安装日志会说明失败步骤，常见原因是 `awscli.amazonaws.com` 不可达、磁盘不足临时峰值约 400 MB 或 `PATH` 里 `/usr/bin/aws` 旧版抢先）；IAM 策略 `EasyXCloudFrontPolicy` 包含 `CloudFrontFlatRateWaf` 与 `CloudFrontFlatRateSubscription`，且账号已升级为标准付费计划并有可用 Free 套餐名额（单账号上限 3 个）；安装阶段订阅失败时本机改动会自动回滚，已建云资源保留（可直接重装续用或 `purge-cloud` 清理）；若仅卸载/清理时 WAF 删除失败，请核对 `cloudfront:ListDistributionsByWebACLId` 权限。 |
+| **收尾选“立即重启”后主机没重启** | 收尾会执行 `systemctl reboot -i`（忽略 `unattended-upgrades` 或另开 SSH 终端的多会话锁，仍走优雅关机），校验返回码与完整 stderr，并确认 `systemctl list-jobs` 里确实排上了关机作业；校验不过会以 `触发重启失败（退出码 N）` 或 `重启未生效` 报错退出（退出码 5）。按报错信息排查容器化 VPS（`systemd-detect-virt`）或被屏蔽的 `reboot.target`，再手动执行 `sudo reboot`。 |
+| **Flat-Rate Free 订阅或卸载/清理失败** | 先确认 `aws --version` 输出 ≥ `2.36.12` 且 `/usr/local/bin/aws` 优先（自动安装日志会说明失败步骤，常见原因是 `awscli.amazonaws.com` 不可达、磁盘不足临时峰值约 400 MB 或 `PATH` 里 `/usr/bin/aws` 旧版抢先）；IAM 策略 `EasyXCloudFrontPolicy` 包含 `CloudFrontFlatRateWaf` 与 `CloudFrontFlatRateSubscription`（含 `cloudwatch:GetMetricData`、`freetier:GetAccountPlanState`、`shield:ListProtections`；缺这些只读权限时 `create-subscription` 报 `AccessDeniedException: Unable to verify historical usage because the caller lacks permission to read CloudWatch metrics`），且账号已升级为标准付费计划并有可用 Free 套餐名额（单账号上限 3 个）；安装阶段订阅失败时本机改动会自动回滚，已建云资源保留（可直接重装续用或 `purge-cloud` 清理）；若仅卸载/清理时 WAF 删除失败，请核对 `cloudfront:ListDistributionsByWebACLId` 权限。 |

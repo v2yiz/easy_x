@@ -68,7 +68,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.31.1"
+DEFAULT_VERSION = "0.31.2"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -284,10 +284,32 @@ def _offer_reboot(container: ServiceContainer, io: PromptIO, *, required: bool) 
         )
     else:
         io.write("即将重启：重启后执行 sudo easy_x status 复核部署状态。\n")
-    result = container.runner.run(["systemctl", "reboot"])
+    # -i (--ignore-inhibitors) 忽略后台 unattended-upgrades 或另开终端测新端口的多会话锁，
+    # 仍走完整 systemd 优雅关机流程，不跳过服务停机与落盘。
+    result = container.runner.run(["systemctl", "reboot", "-i"])
     if result.returncode != 0:
+        reason = "；".join(line.strip() for line in result.stderr.splitlines() if line.strip())
+        detail = f"：{reason}" if reason else ""
         raise ExternalCommandError(
-            f"触发重启失败（退出码 {result.returncode}）：请手动执行 sudo reboot"
+            f"触发重启失败（退出码 {result.returncode}）{detail}：请手动执行 sudo reboot"
+        )
+    # 返回码 0 只代表请求已交给 systemd：容器化 VPS、屏蔽的 reboot.target 或被取消的作业
+    # 都会静默不重启，所以再确认作业队列里真有关机作业；查询失败说明已在关机。
+    try:
+        jobs = container.runner.run(["systemctl", "list-jobs", "--no-legend"], timeout=5.0)
+    except ExternalCommandError:
+        return
+    if jobs.returncode == 0 and not any(
+        target in jobs.stdout
+        for target in (
+            "shutdown.target",
+            "reboot.target",
+            "final.target",
+            "systemd-reboot.service",
+        )
+    ):
+        raise ExternalCommandError(
+            "重启未生效：systemd 未排队 shutdown 作业，请手动执行 sudo reboot"
         )
 
 
