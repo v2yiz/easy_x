@@ -8,7 +8,7 @@
 
 | 特性 | 模式 1 (`reality`) | 模式 2 (`reality-cloudfront`) | 模式 3 (`reality-cloudflare`) | 模式 4 (`reality-cloudflare-singbox`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **代理核心** | Xray Core（最新 Release） | Xray Core（最新 Release） | Xray Core（最新 Release） | sing-box（锁定 `1.14.4`） |
+| **代理核心** | Xray Core（最新稳定版） | Xray Core（最新稳定版） | Xray Core（最新稳定版） | sing-box（最新稳定版） |
 | **CDN 提供方** | — | AWS CloudFront | Cloudflare 橙云 | Cloudflare 橙云 |
 | **直连 Reality** | TCP `443` | TCP `443` | TCP `443` | TCP `443` |
 | **CDN 传输协议** | — | VLESS WebSocket | VLESS XHTTP | VLESS HTTPUpgrade |
@@ -23,16 +23,15 @@
 
 - **模式 1（纯 Reality）**：Xray 监听 `443`，合法 Reality 握手走直连；其余流量回落 `127.0.0.1:9443` 的 Caddy，按 SNI 分流伪装站（`easy_x` 证书）与订阅站（`easy_x-cdn` 证书）。
 - **模式 2（Reality + CloudFront）**：Xray 监听 `443`，非 Reality 握手回落 `127.0.0.1:9443` 的 Caddy；校验 `X-Easy-X-Origin-Key` 后反代至 `127.0.0.1:10086` 的 VLESS WS 入站，其余流量展示伪装站。
-- **模式 3（Reality + CloudFlare · Xray）**：同单 `443` 回落架构，Caddy 双证书隔离直连与橙云节点域名，校验 Transform Rule 注入的 `X-Easy-X-Origin-Key` 后经 `h2c` 反代至 `127.0.0.1:10086` 的 VLESS XHTTP 入站（服务端保持 `mode: auto` 兼容，客户端固定下发 `mode: stream-up` 以避免 mihomo 把非 Reality 的 `auto` 降级为 `packet-up` 而导致 `scStreamUpServerSecs` 保活失效）。Cloudflare 控制台需设为 `Full (strict)` 并开启 **Network → gRPC**（公网验收通过不带源站头的 HTTP/2 gRPC 探活同时验证 gRPC 放行与 Transform Rule 注入）。客户端节点清单为直连、单个 CDN 节点与 6 个固定大厂域（Base64 平铺成链接列表）；Mihomo 订阅 `PROXY` 组仅保留直连与隐藏均载组（`round-robin`，组名默认沿用 `cf_node_prefix` 并可由 `cdnGroupName` 自定义，聚合 6 个固定大厂 Cloudflare 边缘接入域 `shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`，不依赖外部探测、冷启动即用；另保留已配置的外部聚合节点）。
-- **模式 4（Reality + CloudFlare · sing-box）**：单 `443` + 双证书 + Transform Rule 架构与模式 3 一致，代理核心切换为锁定版 `sing-box 1.14.4`（服务端与客户端订阅发布前均经 `sing-box check -c` 真实校验）。非 Reality 流量回落 `127.0.0.1:9443` 的 Caddy，校验 `X-Easy-X-Origin-Key` 后以标准 HTTP/1.1 反代（不走 `h2c`）至 `127.0.0.1:10086` 的 VLESS HTTPUpgrade 入站，无需开启 Cloudflare **Network → gRPC**（仅需 `Full (strict)`）。除 Base64 与 Mihomo 隐藏均载组外，额外生成 `singbox.json` 与 `singbox-all.json` 完整配置（6 个固定大厂域聚合进 `urltest` 组，Fake-IP 段 `198.19.128.0/17` 与 TUN 网段隔离）。
-  - 客户端 `route.default_domain_resolver` 固定为 `dns-cn`（阿里 DoH `https://223.5.5.5`）：客户端位于国内，需用国内可达的纯 IP DoH 完成节点域名引导解析；`dns-dnspod`（纯 IP DoH 走 443 直连，存在被拒连）已在 5.11.4 移除，避免引导解析失败导致全部节点域名解析不出来。
-  - 服务端（`singbox_server.py`）上游 DNS 固定为 `8.8.8.8`（海外出口 + ECS 就近调度），与客户端 `223.5.5.5` **有意区分、不要统一**：服务端把上游换成国内 DNS 会引入污染与跨国延迟并破坏 CDN 就近调度，而服务端首条 `resolve` 规则解析失败即 fatal；`validate_singbox_server_config` 已断言该上游为单源 `udp/8.8.8.8`。
+- **模式 3（Reality + CloudFlare · Xray）**：同单 `443` 回落架构，Caddy 双证书隔离直连与橙云域名，校验 Transform Rule 注入的 `X-Easy-X-Origin-Key` 后经 `h2c` 反代至 `127.0.0.1:10086` 的 VLESS XHTTP 入站（服务端 `mode: auto`，客户端固定 `mode: stream-up` 以保证 `scStreamUpServerSecs` 保活生效）。Cloudflare 需设为 `Full (strict)` 并开启 **Network → gRPC**（公网验收通过 HTTP/2 gRPC 探活同时验证 gRPC 放行与源站头注入）。内置 6 个固定大厂 Cloudflare 边缘接入域（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`），Mihomo 订阅将其收入隐藏 `round-robin` 均载组，Base64 订阅平铺输出。
+- **模式 4（Reality + CloudFlare · sing-box）**：单 `443` + 双证书 + Transform Rule 架构与模式 3 一致，代理核心为最新稳定版 `sing-box`（服务端与客户端订阅发布前均经 `sing-box check -c` 校验）。Caddy 校验源站头后以标准 HTTP/1.1（不走 `h2c`）反代至 `127.0.0.1:10086` 的 VLESS HTTPUpgrade 入站，仅需 Cloudflare `Full (strict)`（免开 gRPC）。除 Base64 与 Mihomo 外，额外生成 `singbox.json` / `singbox-all.json`（6 域聚合进 `urltest` 组，Fake-IP 段 `198.19.128.0/17` 与 TUN 网段隔离）。
+  - **DNS 分层解耦**：服务端（`singbox_server.py`）上游 DNS 固定为单源 `udp/8.8.8.8`（海外出口解析与 ECS 就近调度），客户端 `route.default_domain_resolver` 固定为 `dns-cn`（阿里纯 IP DoH `https://223.5.5.5`，确保国内引导解析可达），两端刻意区分、互不混用。
 
 ## 2. 安全边界与资源归属
 
 - **SSRF 防护**：服务端路由统一引用 `domain/constants.py` 中的 12 条 `PRIVATE_IPV4_CIDRS`（回环、私网、CGNAT、链路本地、多播与保留段）与 `::/0` 进行出口阻断；外部聚合节点的 IPv4 字面量执行同一 CIDR 校验。
 - **密钥隔离**：内存密钥统一封装为 `SecretStr`；`easy_x status` 自动脱敏所有密钥、UUID 与路径；`install-identity.json` 仅存身份信息。Cloudflare Token 以 `0600` 存盘，AWS 密钥仅存于进程内存。
-- **二进制校验**：Caddy 锁定 `2.11.9` 并校验内置 SHA-512；Xray Core 获取官方最新 Release 并校验随附 `.dgst` SHA-256 及版本自检；sing-box 锁定 `1.14.4` 并校验内置双架构（`amd64` / `arm64`）SHA-256 及 `sing-box version` 自检。
+- **二进制校验**：Caddy 锁定 `2.11.9` 并校验内置 SHA-512；Xray Core 获取官方最新稳定版并校验随附 `.dgst` SHA-256 及版本自检；sing-box 获取官方最新稳定版并校验 GitHub Release 资产 SHA-256 及 `sing-box version` 自检。
 - **云资源归属**：Cloudflare DNS 记录以 `easy_x` 注释前缀标识归属，CloudFront 分发以 `Comment=easy_x-managed` 标识，ACM 证书以 `easy_x-managed=true` 标签标识，确保管理与清理仅作用于受管资源。
 - **原子锁与回滚**：写操作通过 `/var/lib/easy_x/runtime-write.lock`（`flock`）串行化；安装进度记录于 `/var/lib/easy_x/install-progress.json`，异常时按步骤逆序回滚本机改动。
 - **探测持久化**：`easy_x-probe-log.service`（`After=ufw.service`）在开机时自动重建 `GFW_CHK:` iptables `LOG` 规则。
@@ -70,7 +69,7 @@
 - **计量与周期**：`adapters/mangle.py` 读取 `127.0.0.1:10086` 下行字节计数，按 UTC 月份 `YYYY-MM` 写入 `/var/lib/easy_x/cdn-traffic.json`，并同步 `/etc/easy_x/caddy/subscription-userinfo`（`expire` 为下月 1 日 00:00 UTC）。
 - **检查点先行**：切换阻断或解封前先持久化目标状态（`enforced=false`），待订阅头、Xray 与 Caddy 全部落地后置 `enforced=true`；未收敛状态由下次 `cdn-traffic-sync`、`apply` 或 `edit-sub` 自动补齐。
 - **跨月重置**：进入新 UTC 月份时自动清零用量并解除阻断。
-- **跨卸载续算**：`cdn-traffic.json` 不随 `uninstall` 删除，新装读到当月检查点时按同一 `blocked` 状态渲染 Xray 配置、Caddyfile 与订阅头（本地验收也按熔断态跳过 10086 入站），避免运行放行而订阅头写着额度耗尽；跨月旧检查点不参与继承，`enforced=false` 的未收敛态仍由 `cdn-traffic-sync` 补齐。
+- **跨卸载续算**：`cdn-traffic.json` 不随 `uninstall` 删除，同月重装按该检查点的 `blocked` 状态渲染配置与订阅头（熔断态验收跳过 `10086`），跨月旧检查点自动失效；未收敛态由 `cdn-traffic-sync` 补齐。
 
 ## 7. TCP 加速（Skyline Speeder / Zabbly / `fq`）
 

@@ -6,6 +6,7 @@
 import hashlib
 import http.client
 import io
+import json
 import stat
 import tarfile
 import urllib.request
@@ -23,6 +24,8 @@ from easy_x.adapters.http import _HttpsOnlyRedirectHandler
 from easy_x.domain.constants import (
     CADDY_RELEASE_BASE,
     CADDY_VERSION,
+    SINGBOX_LATEST_RELEASE_API_URL,
+    SINGBOX_RELEASE_BASE,
     XRAY_LATEST_RELEASE_URL,
     XRAY_RELEASE_BASE,
 )
@@ -307,3 +310,57 @@ def _caddy_responses(
 
 def _pin_caddy_digest(monkeypatch: pytest.MonkeyPatch, arch: str, digest: str) -> None:
     monkeypatch.setattr(core_installer_module, "CADDY_SHA512", {arch: digest})
+
+
+_SINGBOX_TAG = "v1.14.8"
+_SINGBOX_VERSION = "1.14.8"
+
+
+def _singbox_archive_url(arch: str, tag: str = _SINGBOX_TAG) -> str:
+    version = tag.removeprefix("v")
+    return f"{SINGBOX_RELEASE_BASE}/{tag}/sing-box-{version}-linux-{arch}.tar.gz"
+
+
+def _singbox_tag_api_url(tag: str = _SINGBOX_TAG) -> str:
+    return f"{SINGBOX_LATEST_RELEASE_API_URL.removesuffix('/latest')}/tags/{tag}"
+
+
+def _singbox_responses(
+    archive: bytes,
+    *,
+    arch: str = "amd64",
+    tag: str = _SINGBOX_TAG,
+    draft: bool = False,
+    prerelease: bool = False,
+    digest: str | None = None,
+    body: bytes | None = None,
+    api_url: str = SINGBOX_LATEST_RELEASE_API_URL,
+    api_status: int = 200,
+    api_headers: Mapping[str, str] | None = None,
+    api_body: bytes | None = None,
+    assets: Sequence[Mapping[str, object]] | None = None,
+) -> dict[str, HttpResponse]:
+    version = tag.removeprefix("v")
+    asset_name = f"sing-box-{version}-linux-{arch}.tar.gz"
+    resolved_digest = (
+        f"sha256:{hashlib.sha256(archive).hexdigest()}" if digest is None else digest
+    )
+    asset_list = (
+        [{"name": asset_name, "digest": resolved_digest}] if assets is None else list(assets)
+    )
+    release_payload = (
+        json.dumps(
+            {
+                "tag_name": tag,
+                "draft": draft,
+                "prerelease": prerelease,
+                "assets": asset_list,
+            }
+        ).encode("utf-8")
+        if api_body is None
+        else api_body
+    )
+    return {
+        api_url: HttpResponse(api_status, dict(api_headers or {}), release_payload),
+        _singbox_archive_url(arch, tag): HttpResponse(200, {}, archive if body is None else body),
+    }

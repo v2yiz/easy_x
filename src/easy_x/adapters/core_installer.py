@@ -1,7 +1,8 @@
-"""Core installation: pinned Caddy, latest Xray release, digest verification, self-check."""
+"""Core installation: pinned Caddy, latest stable Xray/sing-box, digest check, self-check."""
 
 import hashlib
 import io
+import json
 import re
 import tarfile
 import zipfile
@@ -15,9 +16,9 @@ from easy_x.domain.constants import (
     CADDY_RELEASE_BASE,
     CADDY_SHA512,
     CADDY_VERSION,
+    SINGBOX_LATEST_RELEASE_API_URL,
+    SINGBOX_RELEASE_API_BASE,
     SINGBOX_RELEASE_BASE,
-    SINGBOX_SHA256,
-    SINGBOX_VERSION,
     XRAY_LATEST_RELEASE_URL,
     XRAY_RELEASE_BASE,
 )
@@ -30,8 +31,14 @@ ArchName = Literal["amd64", "arm64"]
 
 _SHA512_DIGEST_RE = re.compile(r"[0-9a-f]{128}")
 _SHA256_DIGEST_RE = re.compile(r"[0-9a-fA-F]{64}")
-_XRAY_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+\Z")
+_SHA256_FULL_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_STABLE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+\Z")
 _XRAY_ASSET_ARCH: Mapping[ArchName, str] = {"amd64": "64", "arm64": "arm64-v8a"}
+_GITHUB_API_HEADERS: Mapping[str, str] = {
+    "Accept": "application/vnd.github+json",
+    "User-Agent": "easy_x",
+    "X-GitHub-Api-Version": "2022-11-28",
+}
 
 
 @dataclass(frozen=True)
@@ -108,8 +115,17 @@ def _select_member(entries: Sequence[tuple[str, bool, bool]], member: str) -> in
     return found
 
 
+def normalize_singbox_version(value: str) -> str:
+    """Return the ``vX.Y.Z`` release tag for a user-supplied stable version."""
+    raw = value.strip()
+    tag = raw if raw.startswith("v") else f"v{raw}"
+    if _STABLE_TAG_RE.fullmatch(tag) is None:
+        raise ValidationError(f"sing-box 版本必须是正式稳定版（如 v1.14.8），实际：{value!r}")
+    return tag
+
+
 class CoreInstaller:
-    """Downloads, verifies and atomically installs the two proxy cores."""
+    """Downloads, verifies and atomically installs proxy cores and Caddy."""
 
     def __init__(
         self, runner: CommandRunner, http: HttpClient, fs: FileStore, paths: PathLayout
@@ -126,7 +142,7 @@ class CoreInstaller:
         if response.status != 200:
             raise ConfigError(f"xray latest release lookup failed with status {response.status}")
         tag = response.final_url.rstrip("/").rsplit("/", 1)[-1]
-        if _XRAY_TAG_RE.fullmatch(tag) is None:
+        if _STABLE_TAG_RE.fullmatch(tag) is None:
             raise ConfigError("xray latest release lookup did not resolve to a version tag")
         version = tag.removeprefix("v")
         asset = f"Xray-linux-{_XRAY_ASSET_ARCH[resolved_arch]}.zip"
@@ -155,26 +171,80 @@ class CoreInstaller:
         self._fs.write_atomic(self._paths.xray_bin, binary, mode=0o755)
         return CoreInstallResult("xray", version, self._paths.xray_bin, resolved_arch)
 
-    def install_singbox(self, *, arch: str) -> CoreInstallResult:
-        """Install the pinned sing-box release after checking its pinned sha256 digest."""
+    def install_singbox(
+        self, *, arch: str, version: str | None = None
+    ) -> CoreInstallResult:
+        """Install the latest or requested stable sing-box release and verify its sha256.
+
+        sing-box 不发布独立校验文件，运行时以 GitHub Releases API（2022-11-28）返回的
+        资产 ``digest``（sha256）作为信任锚，并继续执行归档安全提取与版本自检。
+        """
         resolved_arch = normalize_arch(arch)
-        version = SINGBOX_VERSION
-        archive_name = f"sing-box-{version}-linux-{resolved_arch}.tar.gz"
-        url = f"{SINGBOX_RELEASE_BASE}/v{version}/{archive_name}"
-        pinned = SINGBOX_SHA256[resolved_arch]
+        lookup_url = (
+            SINGBOX_LATEST_RELEASE_API_URL
+            if version is None
+            else f"{SINGBOX_RELEASE_API_BASE}/tags/{normalize_singbox_version(version)}"
+        )
+        response = self._http.request("GET", lookup_url, headers=_GITHUB_API_HEADERS)
+        if response.status != 200:
+            lower_headers = {k.lower(): v for k, v in response.headers.items()}
+            remaining = lower_headers.get("x-ratelimit-remaining")
+            reset = lower_headers.get("x-ratelimit-reset")
+            snippet = " ".join(response.body.decode("utf-8", "replace").split())[:160]
+            if response.status in {403, 429} or remaining == "0":
+                raise ConfigError(
+                    f"sing-box release 查询被 GitHub API 限流（HTTP {response.status}，"
+                    f"remaining={remaining or 'unknown'}，reset={reset or 'unknown'}），"
+                    f"请稍后重试或换出口：{snippet}"
+                )
+            raise ConfigError(
+                f"sing-box release 查询失败（HTTP {response.status}）：{snippet}"
+            )
+        try:
+            payload: object = json.loads(response.body.decode("utf-8", "replace"))
+        except json.JSONDecodeError as exc:
+            raise ConfigError(
+                f"sing-box release response is not valid JSON: {exc.msg}"
+            ) from exc
+        if not isinstance(payload, dict):
+            raise ConfigError("sing-box release response must be a JSON object")
+        if payload.get("draft") is not False or payload.get("prerelease") is not False:
+            raise ConfigError("sing-box release must be a published stable release")
+        tag = payload.get("tag_name")
+        if not isinstance(tag, str) or _STABLE_TAG_RE.fullmatch(tag) is None:
+            raise ConfigError("sing-box release lookup did not resolve to a stable version tag")
+        resolved_version = tag.removeprefix("v")
+        archive_name = f"sing-box-{resolved_version}-linux-{resolved_arch}.tar.gz"
+        assets = payload.get("assets")
+        if not isinstance(assets, list):
+            raise ConfigError("sing-box release response is missing assets")
+        matched = [
+            item for item in assets if isinstance(item, dict) and item.get("name") == archive_name
+        ]
+        if len(matched) != 1:
+            raise ConfigError(f"sing-box release must publish one asset named {archive_name}")
+        digest = matched[0].get("digest")
+        if not isinstance(digest, str) or not digest.lower().startswith("sha256:"):
+            raise ConfigError(f"sing-box asset {archive_name} is missing a sha256 digest")
+        expected_sha256 = digest.split(":", 1)[1].lower()
+        if _SHA256_FULL_RE.fullmatch(expected_sha256) is None:
+            raise ConfigError(f"sing-box asset {archive_name} published an invalid sha256 digest")
+        url = f"{SINGBOX_RELEASE_BASE}/{tag}/{archive_name}"
         archive = download_bytes(self._http, url, error=ConfigError)
-        if hashlib.sha256(archive).hexdigest() != pinned:
-            raise ConfigError("sing-box archive does not match the pinned sha256")
+        if hashlib.sha256(archive).hexdigest() != expected_sha256:
+            raise ConfigError("sing-box archive does not match the published sha256")
         binary = _archive_member(archive, "sing-box", zipped=False)
         del archive
         self._verify_version(
             binary,
             command="sing-box",
-            expected_token=version,
+            expected_token=resolved_version,
             parent_dir=self._paths.singbox_bin.parent,
         )
         self._fs.write_atomic(self._paths.singbox_bin, binary, mode=0o755)
-        return CoreInstallResult("sing-box", version, self._paths.singbox_bin, resolved_arch)
+        return CoreInstallResult(
+            "sing-box", resolved_version, self._paths.singbox_bin, resolved_arch
+        )
 
     def install_caddy(self, *, arch: str) -> CoreInstallResult:
         """Install the pinned Caddy release after checking its pinned sha512 digest."""

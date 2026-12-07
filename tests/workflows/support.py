@@ -718,17 +718,20 @@ class _Cores:
     def install_xray(self, *, arch: str) -> CoreInstallResult:
         return self._install("xray", arch)
 
-    def install_singbox(self, *, arch: str) -> CoreInstallResult:
-        return self._install("sing-box", arch)
+    def install_singbox(self, *, arch: str, version: str | None = None) -> CoreInstallResult:
+        return self._install("sing-box", arch, version=version)
 
-    def _install(self, core: CoreName, arch: str) -> CoreInstallResult:
-        self.calls.append(core)
+    def _install(
+        self, core: CoreName, arch: str, *, version: str | None = None
+    ) -> CoreInstallResult:
+        self.calls.append(core if version is None else f"{core}:{version}")
         if core in self.fail_on:
             raise ExternalCommandError(f"injected {core} install failure")
         binary = self._etc / core / core
         self._store.write_atomic(binary, b"binary", mode=0o755)
         resolved_arch: ArchName = "arm64" if arch == "arm64" else "amd64"
-        return CoreInstallResult(core, "1.14.4", binary, resolved_arch)
+        resolved_version = "1.14.4" if version is None else version.removeprefix("v")
+        return CoreInstallResult(core, resolved_version, binary, resolved_arch)
 
 class _Clock:
     def __init__(self) -> None:

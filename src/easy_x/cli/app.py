@@ -67,7 +67,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.26.0"
+DEFAULT_VERSION = "0.27.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -871,7 +871,11 @@ def _cmd_cdn_traffic_sync(
 def _cmd_update_core(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
-    versions = lifecycle.update_cores(container, arch=_resolve_arch(args.arch))
+    versions = lifecycle.update_cores(
+        container,
+        arch=_resolve_arch(args.arch),
+        singbox_version=args.singbox_version,
+    )
     if args.json:
         _write_json(out, {"versions": list(versions)})
         return 0
@@ -1205,10 +1209,14 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_json(sub.add_parser("probe-log-apply", help="恢复 GFW 探针日志规则（开机单元调用）"))
     update_parser = _add_json(
         sub.add_parser(
-            "update-core", help="更新核心（Xray 最新版或锁定版 sing-box + 固定版 Caddy）"
+            "update-core", help="更新核心（Xray / sing-box 最新稳定版 + 固定版 Caddy）"
         )
     )
     update_parser.add_argument("--arch", choices=("amd64", "arm64"))
+    update_parser.add_argument(
+        "--singbox-version",
+        help="（模式 4）指定 sing-box 稳定版用于回退或固定，如 v1.14.8",
+    )
 
     upgrade_parser = _add_json(
         sub.add_parser("upgrade", help="拉取最新 easy_x 代码并原子替换安装目录")

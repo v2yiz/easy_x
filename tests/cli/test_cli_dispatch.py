@@ -635,6 +635,16 @@ def test_update_core_installs_the_latest_xray_and_pinned_caddy(tmp_path: Path) -
     assert json.loads(out)["versions"] == ["2.11.9", "25.9.11"]
 
 
+def test_update_core_rejects_singbox_version_on_a_non_singbox_topology(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_mode1_state())
+    code, out, err = _run(
+        ["update-core", "--singbox-version", "v1.14.8", "--json"], host=host
+    )
+    assert code == 2, err
+    assert "不能指定 --singbox-version" in json.loads(out)["error"]
+
+
 def test_upgrade_runs_the_installed_bootstrap_and_points_at_apply(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     script = host.paths.install_dir / "bootstrap.sh"

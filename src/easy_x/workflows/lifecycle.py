@@ -4,7 +4,7 @@ import platform
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
-from easy_x.adapters.core_installer import resolve_local_arch
+from easy_x.adapters.core_installer import normalize_singbox_version, resolve_local_arch
 from easy_x.domain.cdn_edges import fixed_cdn_endpoints
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
@@ -519,14 +519,29 @@ def _cloudflare_token(store: StateStore, explicit: SecretStr | None) -> SecretSt
     return token
 
 
-def update_cores(container: ServiceContainer, *, arch: str = "amd64") -> tuple[str, ...]:
+def update_cores(
+    container: ServiceContainer,
+    *,
+    arch: str = "amd64",
+    singbox_version: str | None = None,
+) -> tuple[str, ...]:
     """Install the pinned Caddy release and the topology's proxy core, then restart both."""
     with container.lock.acquire(container.paths.runtime_write_lock):
         state = StateStore(container.fs, container.paths).load_state()
         spec = get_topology(state.protocol)
+        requested_tag: str | None = None
+        if singbox_version is not None:
+            if spec.proxy_core != "sing-box":
+                raise ValidationError(
+                    f"{state.protocol.value} 不使用 sing-box 核心，不能指定 --singbox-version"
+                )
+            # 版本格式在建任何文件之前校验：输错版本不应先付一次 Caddy 下载安装。
+            requested_tag = normalize_singbox_version(singbox_version)
         versions = [container.core_installer.install_caddy(arch=arch).version]
         if spec.proxy_core == "sing-box":
-            versions.append(container.core_installer.install_singbox(arch=arch).version)
+            versions.append(
+                container.core_installer.install_singbox(arch=arch, version=requested_tag).version
+            )
         else:
             versions.append(container.core_installer.install_xray(arch=arch).version)
         # 两个单元都没有 ExecReload，所以这里真的是重启：新二进制的字节才会被进程加载。

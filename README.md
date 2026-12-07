@@ -1,6 +1,6 @@
 # easy_x
 
-面向全新 **Debian 12/13** 与 **Ubuntu 22.04/24.04/26.04 LTS**（amd64 / arm64，IPv4）的单节点代理部署与运维工具。基于 Python 3.10+ 标准库，统一编排 Xray Core、Caddy、UFW、Fail2ban 与 TCP 加速。
+面向全新 **Debian 12/13** 与 **Ubuntu 22.04/24.04/26.04 LTS**（amd64 / arm64，IPv4）的单节点代理部署与运维工具。基于 Python 3.10+ 标准库，统一编排 Xray / sing-box、Caddy、UFW、Fail2ban 与 TCP 加速。
 
 ## 详细文档
 
@@ -40,7 +40,7 @@ Host *
 > [!NOTE]
 > - **模式 2**：使用 AWS CloudFront（`PriceClass_100`），内置 985 GiB 月度下行流量熔断保护，对齐免费额度。
 > - **模式 3**：通过 Cloudflare 橙云转发 XHTTP 备选链路，Zone 需设为 `Full (strict)` 并开启 `Network → gRPC`；仅支持 Mihomo / Base64 订阅（官方 sing-box 不支持 XHTTP）。
-> - **模式 4**：复用单 `443` + Transform Rule 源站头守卫架构，核心为锁定版 `sing-box 1.14.4`，备选链路采用 `VLESS + HTTPUpgrade`（无需开启 `Network → gRPC`），除 Base64 与 Mihomo 隐藏均载组外，额外生成 `singbox.json` / `singbox-all.json` 完整订阅（内置 6 域 `urltest` 组、隔离 Fake-IP 段 `198.19.128.0/17` 与代理 DNS 顺序主备超时封顶），可直接导入官方 SFA / SFI / SFM 客户端。
+> - **模式 4**：核心为最新稳定版 `sing-box`，备选链路采用 `VLESS + HTTPUpgrade`（无需开启 `Network → gRPC`），除 Base64 与 Mihomo 外，额外生成 `singbox.json` / `singbox-all.json`，可直接导入官方 sing-box 客户端。
 
 **<span style="color:red">模式推荐：</span>**
 
@@ -60,13 +60,13 @@ sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/m
 核心交互选项：
 
 - **TCP 加速**：`1` skyline（默认）/ `2` bbr / `3` default
-- **SSH 端口**（首次初始化或初始化未完成时）：`1` 迁到 `22222`（默认，并把镜像自带的 `Port 22` 注释掉）/ `2` 保持现状（不迁移，回到镜像自带的 `22`）/ `3` 手工输入
+- **SSH 端口**（首次初始化）：`1` 迁至 `22222`（默认）/ `2` 保持现状 / `3` 手工输入
 - **部署模式**：`1` 纯 Reality（默认）/ `2` Reality + CloudFront / `3` Reality + CloudFlare (Xray) / `4` Reality + CloudFlare (sing-box)
 - **订阅部署**：`1` 部署订阅（默认）/ `2` 仅输出节点 URI
 - **CDN 优选前缀**（模式 2）：回车采用自动生成的 10 位前缀
 - **定时重启**：`1` 每天 04:00（默认）/ `2` 自定义小时 / `3` 关闭（支持 `--reboot-hour <0-23>`）
 
-安装完成后按提示重启一次主机，使内核与 TCP 加速生效。迁到新端口后先在云安全组放行，再用 `ssh -p <新端口>` 另开终端验证可达。初始化完成后想再改端口，执行 `sudo easy_x init`（默认迁至 `22222`）。
+安装完成后按提示重启一次主机以生效内核与 TCP 加速；若迁移了 SSH 端口，先在云安全组放行并用 `ssh -p <新端口>` 验证可达。后续修改端口执行 `sudo easy_x init`。
 
 ## 客户端导入
 

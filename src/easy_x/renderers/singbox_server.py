@@ -1,4 +1,4 @@
-"""sing-box 1.14.4 server configuration, client node rendering and client JSON validation."""
+"""sing-box server configuration, client node rendering and client JSON validation."""
 
 import re
 from collections.abc import Mapping, Sequence
@@ -29,7 +29,7 @@ _CDN_TAG = "vless-cdn-in"
 _DNS_PRIMARY_TAG = "easy_x-ipv4-primary"
 _IP_LITERAL_RE = re.compile(r"^[0-9.]+$|:")
 
-# 指纹名单取自锁定核心 1.14.4 的 utls 枚举：不在名单里的值会让 sing-box 拒绝整份配置。
+# 指纹名单取自 sing-box 1.14+ 的 utls 枚举：不在名单里的值会让 sing-box 拒绝整份配置。
 SUPPORTED_SINGBOX_FINGERPRINTS: frozenset[str] = frozenset(
     {
         "chrome_psk",
@@ -106,7 +106,7 @@ def _cdn_node_name(state: State) -> str:
 
 
 def render_singbox_server_config(state: State, *, blocked: bool = False) -> dict[str, object]:
-    """Render the sing-box 1.14.4 server config (Reality 443 + HTTPUpgrade 10086)."""
+    """Render the sing-box server config (Reality 443 + HTTPUpgrade 10086)."""
     spec = _topology(state)
     domain, _, _, short_id = _reality_identity(state)
     private_key = state.reality_private_key

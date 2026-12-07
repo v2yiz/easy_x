@@ -489,9 +489,11 @@ class _Cores:
         self._calls.add(f"cores.xray:{arch}")
         return self._result("xray", "25.9.11", arch)
 
-    def install_singbox(self, *, arch: str) -> CoreInstallResult:
-        self._calls.add(f"cores.sing-box:{arch}")
-        return self._result("sing-box", "1.14.4", arch)
+    def install_singbox(self, *, arch: str, version: str | None = None) -> CoreInstallResult:
+        suffix = "" if version is None else f":{version}"
+        self._calls.add(f"cores.sing-box:{arch}{suffix}")
+        resolved = "1.14.4" if version is None else version.removeprefix("v")
+        return self._result("sing-box", resolved, arch)
 
     def install_caddy(self, *, arch: str) -> CoreInstallResult:
         self._calls.add(f"cores.caddy:{arch}")

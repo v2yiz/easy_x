@@ -20,8 +20,7 @@
 
 ## 2. 导入与使用
 
-1. 复制订阅链接，在客户端中新建远程订阅（Remote Profile）并更新。
-   - 模式 4 下官方 SFA / SFI / SFM / SFT / SFW / SFL 客户端直接粘贴同一订阅链接即可自动识别并下发 `singbox.json`（手动指定可追加 `&flag=singbox`）。
+1. 复制订阅链接，在客户端中新建远程订阅（Remote Profile）并更新（模式 4 下官方 sing-box 客户端直接粘贴同一链接即可自动识别）。
 2. 保持**规则（Rule）模式**：国内与局域网流量自动直连，境外流量走 `PROXY` 分组。
 3. 模式 2/3/4 的 `PROXY` 分组同时包含直连与 CDN 备选节点，可按网络环境自由切换。
 
@@ -29,8 +28,8 @@
 
 - **模式 1（纯 Reality）**：下发单个 VLESS Reality 直连节点。
 - **模式 2（Reality + CloudFront）**：下发 Reality 直连与 CloudFront VLESS WebSocket 节点；`cdnEdgeAddress` 替换连接地址，SNI 与 `Host` 保持节点域名。
-- **模式 3（Reality + CloudFlare · Xray）**：下发 Reality 直连与橙云 VLESS XHTTP 节点（`mode: stream-up`，ALPN `h2`；mihomo 的 `auto` 在非 Reality 场景会被解释为 `packet-up`，服务端 `scStreamUpServerSecs` 保活因此不生效，改为 `stream-up` 后该保活才真正工作）；Mihomo 订阅 `PROXY` 分组精简为 **1 直连 + 1 均载**（另保留已配置的外部聚合节点），将 6 个固定大厂边缘域名节点（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`）收进隐藏均载组（`round-robin` 按连接轮询，面板不展开子组卡片；组名默认沿用安装时填写的 CDN 节点名 `cf_node_prefix`，已部署主机可随时在 `sudo easy_x edit-sub` 中通过 `cdnGroupName` 自定义；未自定义 `cdnGroupName` 时，修改 CDN 节点名会同步改变该均载组名，客户端需在面板重选对应分组）；Base64 订阅则把直连、单个 CDN 节点与那 6 个大厂边缘节点平铺成链接列表（Base64 是纯链接列表，没有分组与均载语义；各节点的 SNI 与 `Host` 保持节点域名）。升级后原选旧分组名（如 `备用-CDN-均载`、`备用-CDN-AUTO`、`备用-CDN-固定`）的客户端选定项会失效，如需走 CDN 请在面板重选对应的均载组。
-- **模式 4（Reality + CloudFlare · sing-box）**：下发 Reality 直连与橙云 VLESS HTTPUpgrade 节点（ALPN `http/1.1`），同时兼容 Mihomo（`PROXY` 含直连 + 6 域隐藏均载组）、Base64 与官方 sing-box 完整 JSON 订阅（`singbox.json` / `singbox-all.json`，内置 6 域 `urltest` 组、隔离 Fake-IP 段 `198.19.128.0/17` 与代理 DNS 顺序主备超时封顶）。外部聚合节点中的 `xhttp` 节点或 sing-box 1.14 不支持的 uTLS 指纹会自动从 sing-box JSON 订阅排除（仍保留在 Mihomo / Base64 订阅中）。
+- **模式 3（Reality + CloudFlare · Xray）**：下发 Reality 直连与橙云 VLESS XHTTP 节点（`mode: stream-up`、ALPN `h2`）。Mihomo 订阅 `PROXY` 分组为 **1 直连 + 1 隐藏均载组**（内置 6 个固定大厂 Cloudflare 边缘域，按连接 `round-robin` 轮询，组名默认同 CDN 节点名，可在 `sudo easy_x edit-sub` 中通过 `cdnGroupName` 自定义）；Base64 订阅将直连、单 CDN 与 6 个大厂边缘节点平铺为链接列表。
+- **模式 4（Reality + CloudFlare · sing-box）**：下发 Reality 直连与橙云 VLESS HTTPUpgrade 节点（ALPN `http/1.1`），同时提供 Mihomo（同模式 3 分组）、Base64 与官方 sing-box 完整订阅（`singbox.json` / `singbox-all.json`，6 个固定大厂域聚合进 `urltest` 组）。外部聚合节点中的 `xhttp` 或 sing-box 1.14 不支持的 uTLS 指纹节点会自动从 sing-box 订阅排除（仍保留在 Mihomo / Base64 中）。
 - **时钟同步**：Reality 启用 2 分钟时间窗校验，客户端设备需开启系统自动网络校时。
 - **iOS**：`Clash Mi` 直接使用全平台统一的 50 MiB 低内存 Mihomo 模板；`Shadowrocket` 获取节点列表后使用内置分流规则即可。
 - **Android Google FCM 推送**：在系统与客户端中确保 Google Play 服务走代理并允许后台无限制运行，调整后重启设备生效。

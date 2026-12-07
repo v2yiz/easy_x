@@ -8,8 +8,8 @@
 | :--- | :--- | :--- |
 | **模式 1 纯 Reality** | Zone Read + DNS Edit | — |
 | **模式 2 Reality + CloudFront** | Zone Read + DNS Edit | AWS IAM 访问密钥 |
-| **模式 3 Reality + CloudFlare (Xray)** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | 仅 Cloudflare API Token |
-| **模式 4 Reality + CloudFlare (sing-box)** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | 仅 Cloudflare API Token |
+| **模式 3 Reality + CloudFlare (Xray)** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | — |
+| **模式 4 Reality + CloudFlare (sing-box)** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | — |
 
 > [!NOTE]
 > 订阅访问密码在 `easy_x install` 交互中生成或输入：回车自动生成单用户 Token；多用户可直接粘贴 `{"user1": "token1", "user2": "token2"}`（用户名 1–64 位字母/数字/`._-`，Token 8–128 位字母/数字/`._~-`）。安装后通过 `sudo easy_x edit-sub` 管理用户 Token。
@@ -86,7 +86,7 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
 模式 3 与模式 4 均经 Cloudflare 橙云代理流量，安装前请在目标 Zone 控制台确认以下设置（`easy_x` 不修改 Zone 级开关）：
 
 1. **SSL/TLS → Overview**（模式 3 / 模式 4 必选）：将加密模式设为 **Full (strict)**（安装与 `apply-cloud` 会自动校验）。
-2. **Network → gRPC**（仅模式 3 必选；模式 4 采用 HTTPUpgrade，无需开启）：将开关设为 **On**（新域名默认关闭；关闭状态下 Cloudflare 会直接对 XHTTP 流式请求返回 `403`，公网验收阶段会通过 HTTP/2 gRPC 探活校验并提示，使用 `--verify-public` 时若未开启会导致本次安装验收失败并回滚；若 Zone 启用了严格 WAF / Bot Fight 规则，建议为 `/__easy_x_404_check__` 放行或跳过相应规则以免误拦探活，具体动作可用性视套餐而定）。
+2. **Network → gRPC**（仅模式 3 必选；模式 4 采用 HTTPUpgrade，无需开启）：设为 **On**（新域名默认关闭，未开启时 Cloudflare 会对 XHTTP 流式请求返回 `403`）；若 Zone 启用了严格 WAF / Bot Fight 规则，建议放行 `/__easy_x_404_check__` 以免误拦公网探活。
 
 ## 3. AWS 凭证准备（模式 2）
 

@@ -358,6 +358,33 @@ def test_update_cores_reinstalls_and_restarts_services(tmp_path: Path) -> None:
     assert host.runner.count("systemctl", "reload-or-restart", "easy_x-caddy.service") == 1
 
 
+def test_update_cores_forwards_a_requested_singbox_version(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFLARE_SINGBOX)
+    host.cores.calls.clear()
+    versions = lifecycle.update_cores(host.container, singbox_version="v1.14.8")
+    assert host.cores.calls == ["caddy", "sing-box:v1.14.8"]
+    assert "1.14.8" in versions
+
+
+def test_update_cores_rejects_singbox_version_on_other_topologies(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.cores.calls.clear()
+    with pytest.raises(ValidationError, match="不能指定 --singbox-version"):
+        lifecycle.update_cores(host.container, singbox_version="v1.14.8")
+    assert host.cores.calls == []
+
+
+def test_update_cores_validates_the_version_before_installing_anything(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFLARE_SINGBOX)
+    host.cores.calls.clear()
+    with pytest.raises(ValidationError, match="正式稳定版"):
+        lifecycle.update_cores(host.container, singbox_version="1.14")
+    assert host.cores.calls == []
+
+
 def test_apply_local_blocks_an_over_limit_checkpoint_without_the_flag(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFRONT)

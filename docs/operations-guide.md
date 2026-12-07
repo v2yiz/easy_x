@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.26.0 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.27.0 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`。
@@ -64,7 +64,7 @@ sudo easy_x apply-cloud
 | `sudo easy_x hellogfw` | 分析 TCP `443` 主动探测日志（`--log-file` 与 `-h` 免 root） |
 | `sudo easy_x cdn-traffic-sync` | （模式 2）采样流量计数器并同步熔断状态 |
 | `sudo easy_x upgrade [--ref <ref>]` | 更新 `easy_x` 代码与启动器 |
-| `sudo easy_x update-core` | 更新当前拓扑代理核心（最新版 Xray 或锁定版 sing-box `1.14.4`）与锁定版 Caddy `2.11.9` 并重启 |
+| `sudo easy_x update-core [--singbox-version <tag>]` | 更新当前拓扑代理核心（最新稳定版 Xray 或 sing-box，模式 4 可用 `--singbox-version` 指定稳定版回退）与锁定版 Caddy `2.11.9` 并重启 |
 | `sudo easy_x tcp-resume` | 重启进入 6.12+ 内核后完成 Skyline Speeder 安装 |
 | `sudo easy_x cleanup-partial` | 清理未完成安装的本机残留并列出云端资源清单 |
 | `sudo easy_x purge-cloud [--zone <fqdn> \| --all]` | 无本地状态时清理 `easy_x` 归属的云端资源 |
@@ -84,15 +84,12 @@ sudo easy_x apply-cloud
 
 ### 3.2 SSH 端口迁移
 
-首次 `sudo easy_x install`（含主机初始化半途中断后重跑 `install`）或独立执行 `sudo easy_x init` 时都会询问 SSH 端口保护，支持三选一：`1` 迁至 `22222`（默认）、`2` 保持现状、`3` 手工输入（`1024–65535` 可用端口）。后续需要修改端口时可随时再运行 `sudo easy_x init`。
+首次 `sudo easy_x install` 或独立执行 `sudo easy_x init` 时支持三选一：`1` 迁至 `22222`（默认）、`2` 保持现状、`3` 手工输入（`1024–65535`）。后续随时可通过 `sudo easy_x init` 调整。
 
-- 迁移按「UFW 放行新端口 → 写入 `/etc/ssh/sshd_config.d/99-easy_x-port.conf` → 注释掉主配置里其它未注释的 `Port` 行（标记 `# easy_x-managed`，便于回退）→ `sshd -t` 校验并 reload → 按 socket 属主确认 sshd 只在新端口上监听 → 同步 Fail2ban → 更新标记」顺序执行。`Port` 在 sshd 里是累加的，只写 drop-in 会让 sshd 继续监听 `22`，所以主配置那几行必须注释。
-- 迁移失败（`sshd -t` 被拒或 reload 后没绑上）时两个文件都会回滚并再次 reload，旧端口继续可用。
-- 迁移成功后保持当前会话，先在云厂商安全组放行新端口，另开终端验证 `ssh -p <新端口> <用户>@<IP>` 可达后再关闭旧会话。
-- 收尾菜单支持把仍可达的旧端口的 UFW 放行规则就地替换为拒绝规则（回滚命令：`sudo ufw allow <旧端口>/tcp comment easy_x-managed`）。
-- 「保持现状」的语义按当前状态显示：已登记端口的主机就保持那个端口；未登记时则是不迁移、回到镜像自带的 `22`，并撤掉上一轮中断留下的 easy_x 端口配置（菜单会写明要撤掉哪个端口）。已登记端口的主机若想退回 `22`：`easy_x uninstall` 会保留主机初始化基线（含 `host-init.json` 与端口），不会退回，需要手工还原主配置并删除 `/var/lib/easy_x/host-init.json` 后再跑 `sudo easy_x init`。
-- 若系统启用了 `ssh.socket`（部分 Ubuntu 24.04+ 镜像），先执行 `systemctl disable --now ssh.socket && systemctl enable --now ssh.service` 再迁移端口。
-- 迁移要求 `sshd -T` 最后只剩目标端口。`Port` 写在别的 `sshd_config.d/*.conf`，或用 `ListenAddress <地址>:22` 表达的镜像，easy_x 不改别人的文件，会明确报「仍有 Port …」并回滚；这种机型需要先手工把那一行去掉再迁移。
+- **执行与回滚**：按「UFW 放行新端口 → 写入 `/etc/ssh/sshd_config.d/99-easy_x-port.conf` → 注释主配置已有 `Port` 行（标记 `# easy_x-managed`）→ `sshd -t` 校验并 reload → 核对仅新端口监听 → 同步 Fail2ban → 更新标记」执行；任一步失败自动回滚并保留旧端口。
+- **安全组与旧端口收口**：迁移成功后保持当前会话，先在云安全组放行新端口并另开终端验证 `ssh -p <新端口> <用户>@<IP>` 可达；收尾菜单可将旧端口 UFW 放行替换为拒绝（回滚命令：`sudo ufw allow <旧端口>/tcp comment easy_x-managed`）。
+- **保持现状与退回 `22`**：已登记端口的主机保持现端口，未登记时回到镜像默认 `22` 并清理中断残留。`uninstall` 不还原端口，已登记主机如需退回 `22`，需手工还原主配置并删除 `/var/lib/easy_x/host-init.json` 后重跑 `sudo easy_x init`。
+- **特殊镜像**：启用 `ssh.socket`（部分 Ubuntu 24.04+ 镜像）时需先执行 `systemctl disable --now ssh.socket && systemctl enable --now ssh.service`；若其它 `sshd_config.d/*.conf` 或 `ListenAddress <地址>:22` 仍绑定旧端口，需先手工移除后再迁移。
 
 ### 3.3 UFW 与 Fail2ban 基线
 
@@ -106,7 +103,7 @@ sudo easy_x apply-cloud
 | 单元 | 作用 |
 | :--- | :--- |
 | `easy_x-xray.service` | （模式 1–3）Xray Core 代理核心（`/etc/easy_x/xray/config.json`） |
-| `easy_x-singbox.service` | （模式 4）sing-box `1.14.4` 代理核心（`/etc/easy_x/sing-box/config.json`） |
+| `easy_x-singbox.service` | （模式 4）sing-box 代理核心（`/etc/easy_x/sing-box/config.json`） |
 | `easy_x-caddy.service` | Caddy 订阅、回源与伪装站（`/etc/easy_x/caddy/Caddyfile`） |
 | `easy_x-certbot-renew.timer` | 每周自动执行 `easy_x renew-cert` 续期证书 |
 | `easy_x-cdn-traffic-guard.timer` | （模式 2）每 15 秒采样 CDN 流量并同步熔断状态 |
@@ -144,8 +141,8 @@ sudo easy_x edit-sub --config-file sub.json     # 仅从 JSON 文件更新订阅
 
 - **配置结构**：顶层支持 `allowedTokens`（用户名到 Token 映射）、`nodes`（外部 VLESS 节点列表，模板见 `src/easy_x/templates/aggregation.example.json`）、模式 2 可选的 `cdnEdgeAddress` 及模式 3/4 可选的 `cdnGroupName`（自定义 Mihomo 隐藏均载组 / sing-box `urltest` 组显示名，缺省沿用安装时填写的 `cf_node_prefix`）。
 - **可选节点**：节点配置 `"optional": true` 时仅出现在 `&node=all` 订阅中；缺省字段默认 `port=443`、`udp=true`、`fp=chrome`。
-- **旧配置重名自愈**：升级后新增的内置节点名（如 `edge-Visa-SG`）与旧 `nodes` 里的外部节点重名时，`apply`、`show` 等命令仍会因重名直接拒绝加载 `state.json`；此时用 `edit-sub` 把该外部节点改名或删掉再发布即可，无需手改 `state.json`（新配置仍走完整严格校验）。交互式 `edit-sub` 问完节点名称后会先打印检测到的重名项（外部聚合节点与 `cdnGroupName`），按提示在下方 JSON 里一并改名或删除；这里只提示不拦截，因为“同名外部节点改名或删除”本来就要在同一轮 JSON 里完成。
-- **模式 3 / 模式 4 节点构成**：客户端拿到的是 1 个直连节点、1 个单 CDN 节点（`cf_node_prefix`）与 6 个固定大厂 Cloudflare 边缘接入域（`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`）。Mihomo 订阅 `PROXY` 组精简为 **1 直连 + 1 隐藏均载组**（那 6 个大厂域按连接 `round-robin` 轮询，面板不展开子组；组名默认沿用 `cf_node_prefix`，可通过 `edit-sub` 的 `cdnGroupName` 自定义；未自定义 `cdnGroupName` 时，修改 CDN 节点名会同步变更该均载组名，客户端需重新选择对应分组；另保留已配置的外部聚合节点），单 CDN 节点不进 Mihomo `PROXY`；Base64 订阅没有分组与均载语义，把这 8 个节点平铺成链接列表。模式 4 额外生成 `singbox.json` / `singbox-all.json`，将 6 个固定大厂域放进 `urltest` 组（`3m` / `30ms` 容差 / `14m` 空闲超时）；若外部聚合节点使用 `xhttp` 或 sing-box 不支持的 uTLS 指纹，发布时会自动从 sing-box 订阅中排除并在终端告警提示。第三方域若迁出橙云则对应节点失效，属预期；升级后原选旧分组名的客户端请在面板重选对应的均载组。
+- **重名自愈**：若内置节点名与旧外部 `nodes` 冲突，`apply` / `show` 会拒绝加载；运行交互式 `edit-sub` 会先列出重名项，在同一轮 JSON 中改名或删除即可自愈。
+- **模式 3 / 模式 4 订阅要点**：内置 1 直连 + 1 单 CDN + 6 个固定大厂边缘域（详见 [系统架构与技术参考](technical-reference.md#1-四模式拓扑总览)）。未自定义 `cdnGroupName` 时，修改 CDN 节点名会同步变更均载组名，客户端需在面板重选；模式 4 遇到外部 `xhttp` 或不支持的 uTLS 指纹节点时会自动从 sing-box 订阅排除并告警。
 - **路径与鉴权**：`/subscribe` 与 `/sub` 校验 Token（非法返回 `403`），其余路径返回 `404`。
 
 ## 6. CDN 流量保护（模式 2）
@@ -153,7 +150,7 @@ sudo easy_x edit-sub --config-file sub.json     # 仅从 JSON 文件更新订阅
 - **计量口径**：通过 iptables `mangle` 统计回环 `127.0.0.1:10086` 下行流量（阈值 `985 GiB`），按 UTC 自然月累计至 `/var/lib/easy_x/cdn-traffic.json`。
 - **订阅流量头**：定时同步 `/etc/easy_x/caddy/subscription-userinfo`，客户端自动展示当月已用流量与下月 1 日重置时间。
 - **熔断与恢复**：达阈值后自动移除 Xray CDN 入站并将 CDN 路径设为 `503`（直连与伪装站保持正常）；次月 UTC 零点自动清零恢复。因瞬时计数异常触发熔断时，确认配额未满后执行 `sudo easy_x apply --unblock` 恢复。
-- **卸载与重装**：`sudo easy_x uninstall` 会保留 `/var/lib/easy_x/cdn-traffic.json`（同一 AWS 账号的月度用量是连续账本），同月重装读取该检查点后直接按熔断态发布（安装结束会打印已用量与上限）；跨月检查点自动失效，由 `cdn-traffic-sync` 归零。确认额度远未用完却仍被上次计量拦住时，手工删除 `/var/lib/easy_x/cdn-traffic.json` 后执行 `sudo easy_x apply`；配额真正用满时 `apply --unblock` 会拒绝解封。
+- **卸载与重装**：`uninstall` 保留 `/var/lib/easy_x/cdn-traffic.json` 以延续同月账本，同月重装若已达上限会直接按熔断态发布，跨月自动归零；确认配额未满却被旧账本拦住时，删除该文件后执行 `sudo easy_x apply`。
 - **状态查看**：执行 `sudo easy_x status` 查看 `traffic_usage`（`enforced: false` 时执行 `sudo easy_x cdn-traffic-sync` 或 `sudo easy_x apply` 收敛）。
 
 ## 7. 卸载与云端清理
@@ -201,9 +198,9 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 | **`systemctl` 超时** | 执行 `systemctl status <unit>` 与 `journalctl -u <unit> -n 50` 定位卡点，服务恢复后重跑 `sudo easy_x apply`。 |
 | **CloudFront 返回 502** | 检查安全组 TCP `443` 放行，执行 `sudo easy_x renew-cert` 核对源站证书。 |
 | **CDN 回源返回 503** | 触发本机月度流量熔断，执行 `sudo easy_x status` 查看配额，日常先切换至直连节点。 |
-| **模式 3 CDN 节点连不上 / gRPC 探活报 403 或 405** | 报 `403` 时先确认 Cloudflare 控制台 **Network → gRPC** 已设为 **On**，已开启仍报 403 则为安全规则拦截（WAF / Bot Fight / 速率限制），可为 `/__easy_x_404_check__` 放行或跳过相应规则；报 `405` 时说明未收到源站头注入，执行 `sudo easy_x apply-cloud` 重建 Transform Rule 并复核。 |
-| **模式 4 CDN 节点连不上或 sing-box 订阅返回 503** | 模式 4 走 VLESS HTTPUpgrade（无需开启 gRPC），核对 Cloudflare SSL/TLS 为 `Full (strict)`，执行 `sudo easy_x apply-cloud` 确认 Transform Rule 已生效；查看 `sudo journalctl -u easy_x-singbox -n 50` 确认 10086 监听正常；非模式 4 节点请求 `&flag=singbox` 返回 `503` 属预期。 |
-| **模式 3 `stream-up` 测速大面积超时或体验变慢** | 受 mihomo `#2772` 影响，`stream-up` 节点延迟测试可能超时：模式 3 均载组（`round-robin`）会跳过超时节点轮询，全部判死时退化至首个成员。上线后切到该均载组并通过客户端连接日志或测速确认可用（该组默认 `hidden: true`，如需在面板逐个查看 6 个大厂节点延迟，可临时去掉 `hidden: true` 观察后再加回）；若异常，优先在仓库或安装目录 `/usr/local/lib/easy_x/src/easy_x/renderers/subscription.py` 的 `render_subscription_bundle` 里给隐藏均载组（`strategy: round-robin` 那一段）增加 `timeout: 8000` 并执行 `sudo easy_x apply` 重新发布；仍不行或体感变慢时，将 `/usr/local/lib/easy_x/src/easy_x/renderers/xray_server.py`（或仓库对应文件）中的 `_XHTTP_CLIENT_MODE` 单点改回 `"auto"` 并执行 `sudo easy_x apply`（无需改动服务端）。 |
+| **模式 3 CDN 连不上 / 探活报 403 或 405** | `403` 先确认 Cloudflare **Network → gRPC** 为 **On**，已开启则检查 WAF / Bot Fight 是否拦截 `/__easy_x_404_check__`；`405` 执行 `sudo easy_x apply-cloud` 重建 Transform Rule。 |
+| **模式 4 CDN 连不上 / sing-box 订阅 503** | 核对 Cloudflare SSL/TLS 为 `Full (strict)`，执行 `sudo easy_x apply-cloud` 重建 Transform Rule 并用 `journalctl -u easy_x-singbox -n 50` 检查 `10086` 监听；非模式 4 请求 `&flag=singbox` 返回 `503` 属预期。 |
+| **模式 3 `stream-up` 测速超时或变慢** | 受 mihomo `#2772` 影响，`stream-up` 测速可能超时（均载组跳过超时成员，全判死时退回首节点）。排查：1）在 `/usr/local/lib/easy_x/src/easy_x/renderers/subscription.py` 的均载组加 `timeout: 8000` 后执行 `sudo easy_x apply`；2）仍异常时将 `renderers/xray_server.py` 的 `_XHTTP_CLIENT_MODE` 改为 `"auto"` 后执行 `sudo easy_x apply`（无需改服务端）。 |
 | **Reality 直连回落伪装站** | 核对服务端与客户端时间同步（`timedatectl status`），保持两端时钟偏差在 2 分钟内。 |
 | **订阅返回 403 / 404** | 403 核对 Token，404 核对路径（`/subscribe` 或 `/sub`），执行 `sudo easy_x show` 获取正确链接。 |
 | **`apply-cloud` 公网验收失败** | 先执行 `sudo easy_x apply` 确认本机服务与证书正常，再重跑 `sudo easy_x apply-cloud`。 |
