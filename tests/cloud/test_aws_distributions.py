@@ -410,6 +410,7 @@ def test_aws_delete_distribution_cancels_free_plan_and_cleans_managed_waf() -> N
                 }
             ),
             _aws_result({"subscription": {"arn": sub_arn, "status": "CANCELED"}}),
+            _aws_result({"subscriptionSummaries": []}),
             _aws_result(
                 {"Distribution": _distribution_description("dist-1"), "ETag": "E2"}
             ),
@@ -434,10 +435,13 @@ def test_aws_delete_distribution_cancels_free_plan_and_cleans_managed_waf() -> N
     assert "cancel-subscription" in commands[2]
     assert sub_arn in commands[2]
     assert "S1" in commands[2]
-    disabled = json.loads(runner.calls[3][2] or b"{}")
-    assert disabled == {"Enabled": False, "WebACLId": ""}
-    assert "delete-distribution" in commands[5]
-    assert "list-distributions-by-web-acl-id" in commands[7]
+    # 取消订阅后必须等 AWS 解绑完（这里第二次 list 返回空）再改配置；Web ACL 全程保留。
+    assert "list-subscriptions" in commands[3]
+    assert clock.sleeps == [10.0]
+    disabled = json.loads(runner.calls[4][2] or b"{}")
+    assert disabled == {"Enabled": False, "WebACLId": _WAF_ARN}
+    assert "delete-distribution" in commands[6]
+    assert "list-distributions-by-web-acl-id" in commands[8]
     assert "delete-web-acl" in commands[-1]
     assert "L1" in commands[-1]
 
@@ -694,6 +698,7 @@ def test_aws_delete_distribution_pages_subscriptions_and_fetches_missing_etag() 
             ),
             _aws_result({"arn": sub_arn, "eTag": "ETAG-GET"}),
             _aws_result({"status": "CANCELED"}),
+            _aws_result({"subscriptionSummaries": []}),
             _aws_result({"Distribution": {"Status": "Deployed"}, "ETag": "E1"}),
             CommandResult(0, "", ""),
         ]
@@ -708,18 +713,13 @@ def test_aws_delete_distribution_pages_subscriptions_and_fetches_missing_etag() 
     runner.assert_exhausted()
 
 
-def test_aws_delete_distribution_tolerates_long_v1_usage_and_waf_failure() -> None:
-    long_v1_usage = (
-        "usage: aws [options] <command> <subcommand> [<subcommand> ...] [parameters]\n"
-        + "x" * 220
-        + "\naws: error: argument command: Invalid choice, valid choices are: acm | cloudfront"
-    )
+def test_aws_delete_distribution_keeps_the_web_acl_and_tolerates_waf_failure() -> None:
     runner = _ScriptedRunner(
         [
             _aws_result(
                 {"DistributionConfig": {"Enabled": True, "WebACLId": _WAF_ARN}, "ETag": "E1"}
             ),
-            CommandResult(2, "", long_v1_usage),
+            _aws_result({"subscriptionSummaries": []}),
             _aws_result({"Distribution": _distribution_description("dist-1"), "ETag": "E2"}),
             _aws_result({"Distribution": {"Status": "Deployed"}, "ETag": "E2"}),
             CommandResult(0, "", ""),
@@ -730,9 +730,83 @@ def test_aws_delete_distribution_tolerates_long_v1_usage_and_waf_failure() -> No
         _ACCESS_KEY, _SECRET_KEY, "dist-1"
     )
     assert "update-distribution" in runner.calls[2][0]
-    assert json.loads(runner.calls[2][2] or b"{}") == {"Enabled": False, "WebACLId": ""}
+    assert json.loads(runner.calls[2][2] or b"{}") == {"Enabled": False, "WebACLId": _WAF_ARN}
     assert "delete-distribution" in runner.calls[4][0]
     runner.assert_exhausted()
+
+
+def test_aws_delete_distribution_surfaces_a_failing_plan_lookup() -> None:
+    runner = _ScriptedRunner(
+        [
+            _aws_result({"DistributionConfig": {"Enabled": True}, "ETag": "E1"}),
+            CommandResult(2, "", "aws: error: argument command: Invalid choice"),
+        ]
+    )
+    with pytest.raises(CloudApiError, match="Invalid choice"):
+        AwsCloudFrontAdapter(runner, _FakeClock()).delete_distribution(
+            _ACCESS_KEY, _SECRET_KEY, "dist-1"
+        )
+
+
+def test_aws_delete_distribution_refuses_a_plan_awaiting_cycle_end() -> None:
+    dist_arn = "arn:aws:cloudfront::123456789012:distribution/dist-1"
+    runner = _ScriptedRunner(
+        [
+            _aws_result({"DistributionConfig": {"Enabled": True}, "ETag": "E1"}),
+            _aws_result(
+                {
+                    "subscriptionSummaries": [
+                        {
+                            "arn": "arn:aws:pricingplanmanager:us-east-1:1:subscription/sub-1",
+                            "status": "ACTIVE",
+                            "resourceArns": [dist_arn],
+                            "scheduledChange": {
+                                "changeType": "CANCELLATION",
+                                "effectiveDate": "2026-09-01T00:00:00Z",
+                            },
+                        }
+                    ]
+                }
+            ),
+        ]
+    )
+    with pytest.raises(CloudApiError, match="2026-09-01T00:00:00Z"):
+        AwsCloudFrontAdapter(runner, _FakeClock()).delete_distribution(
+            _ACCESS_KEY, _SECRET_KEY, "dist-1"
+        )
+    assert not any("cancel-subscription" in call[0] for call in runner.calls)
+
+
+def test_aws_delete_distribution_times_out_when_the_plan_never_detaches() -> None:
+    clock = _FakeClock()
+    dist_arn = "arn:aws:cloudfront::123456789012:distribution/dist-1"
+    syncing = _aws_result(
+        {
+            "subscriptionSummaries": [
+                {
+                    "arn": "arn:aws:pricingplanmanager:us-east-1:1:subscription/sub-1",
+                    "status": "SYNC_IN_PROGRESS",
+                    "resourceArns": [dist_arn],
+                }
+            ]
+        }
+    )
+    runner = _ScriptedRunner(
+        [
+            _aws_result({"DistributionConfig": {"Enabled": True}, "ETag": "E1"}),
+            syncing,
+            syncing,
+            syncing,
+        ]
+    )
+    with pytest.raises(CloudApiError, match="still covered"):
+        AwsCloudFrontAdapter(runner, clock).delete_distribution(
+            _ACCESS_KEY, _SECRET_KEY, "dist-1", timeout_seconds=15.0
+        )
+    # 同步期间 AWS 不接受订阅改动，只能等；也不能带着套餐去改配置。
+    assert not any("cancel-subscription" in call[0] for call in runner.calls)
+    assert not any("update-distribution" in call[0] for call in runner.calls)
+    assert clock.sleeps == [10.0, 10.0]
 
 
 def test_aws_delete_distribution_times_out_waiting_for_deployment() -> None:

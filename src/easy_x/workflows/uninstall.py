@@ -118,7 +118,8 @@ def run_uninstall(
         if aws_ok and credentials is not None and distribution_id is not None:
             notify(
                 f"开始：禁用并删除 CloudFront 分发 {distribution_id}"
-                "（先禁用、等部署完再删，AWS 侧通常要 5-15 分钟）"
+                "（先取消 Flat-Rate 套餐并等 AWS 解绑，再禁用、等部署完再删，"
+                "AWS 侧通常要 5-15 分钟）"
             )
             try:
                 container.cloudfront.delete_distribution(

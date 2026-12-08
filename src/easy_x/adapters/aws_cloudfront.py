@@ -38,7 +38,10 @@ _FLAT_RATE_PLAN_FAMILY = "CloudFront"
 _FLAT_RATE_PLAN_TIER = "FREE"
 _FLAT_RATE_APPROVAL_MODE = "IMMEDIATE"
 _ACTIVE_FREE_SUBSCRIPTION_STATUSES = frozenset({"ACTIVE", "SYNC_IN_PROGRESS"})
-_CANCELABLE_SUBSCRIPTION_STATUSES = frozenset(
+# SYNC_IN_PROGRESS 期间 AWS 不接受任何订阅改动，只能等它同步完；因此不列为可取消状态。
+_CANCELABLE_SUBSCRIPTION_STATUSES = frozenset({"ACTIVE", "PENDING_APPROVAL"})
+# 只有这几种状态真的把套餐挂在资源上；FAILED 等失败记录不阻塞删除。
+_PLAN_ATTACHED_SUBSCRIPTION_STATUSES = frozenset(
     {"ACTIVE", "SYNC_IN_PROGRESS", "PENDING_APPROVAL"}
 )
 _MANAGED_TOP: Mapping[str, object] = {
@@ -1148,7 +1151,7 @@ class AwsCloudFrontAdapter:
         *,
         timeout_seconds: float = 900.0,
     ) -> None:
-        """Cancel Flat-Rate plan, disable, wait, delete distribution, then clean managed WAF."""
+        """Cancel the Flat-Rate plan, wait for it to detach, disable, delete, clean WAF."""
         if not distribution_id:
             raise ValidationError("cloudfront distribution id must not be empty")
         try:
@@ -1161,70 +1164,99 @@ class AwsCloudFrontAdapter:
             raise
         raw_web_acl = config.get("WebACLId")
         web_acl_arn = raw_web_acl if isinstance(raw_web_acl, str) and raw_web_acl else ""
-        # 绑定了 Flat-Rate 套餐的分发无法直接删除，需先取消订阅（Free 套餐立即生效）。
-        # 存量旧权限/旧 CLI 无法 list-subscriptions 时放行到后续删除流程。
-        subscriptions: list[Mapping[str, object]] = []
-        with suppress(CloudApiError):
-            subscriptions = self._list_flat_rate_subscriptions(
-                access_key_id, secret_access_key
-            )
+        # 绑定 Flat-Rate 套餐的分发既不能删除、也不能摘除 Web ACL：先取消订阅并等 AWS
+        # 真正解绑（SYNC_IN_PROGRESS 通常 2-5 分钟），解绑前任何配置改动都会被拒绝。
         dist_suffix = f"/{distribution_id}"
-        for subscription in subscriptions:
-            status = str(subscription.get("status", "")).strip().upper()
-            arns = subscription.get("resourceArns", [])
-            if status not in _CANCELABLE_SUBSCRIPTION_STATUSES or not isinstance(arns, list):
-                continue
-            if not any(isinstance(item, str) and item.endswith(dist_suffix) for item in arns):
-                continue
-            sub_arn = json_string_field(subscription, "arn", "pricing-plan-manager subscription")
-            sub_etag = subscription.get("eTag")
-            if not isinstance(sub_etag, str) or not sub_etag:
-                detail = self._run_aws_json(
+        deadline = self._clock.monotonic() + timeout_seconds
+        canceled: set[str] = set()
+        while True:
+            covering: list[Mapping[str, object]] = []
+            for subscription in self._list_flat_rate_subscriptions(
+                access_key_id, secret_access_key
+            ):
+                arns = subscription.get("resourceArns", [])
+                status = str(subscription.get("status", "")).strip().upper()
+                if status not in _PLAN_ATTACHED_SUBSCRIPTION_STATUSES:
+                    continue
+                if isinstance(arns, list) and any(
+                    isinstance(item, str) and item.endswith(dist_suffix) for item in arns
+                ):
+                    covering.append(subscription)
+            if not covering:
+                break
+            for subscription in covering:
+                status = str(subscription.get("status", "")).strip().upper()
+                change = subscription.get("scheduledChange")
+                if isinstance(change, Mapping):
+                    # 付费套餐的降档/取消要到当期账单结束才生效，本轮不可能删除成功。
+                    raise CloudApiError(
+                        f"cloudfront distribution {distribution_id} keeps its flat-rate plan "
+                        f"until {change.get('effectiveDate', 'the billing cycle ends')}; "
+                        "delete it after that date"
+                    )
+                sub_arn = json_string_field(
+                    subscription, "arn", "pricing-plan-manager subscription"
+                )
+                if sub_arn in canceled or status not in _CANCELABLE_SUBSCRIPTION_STATUSES:
+                    continue
+                sub_etag = subscription.get("eTag")
+                if not isinstance(sub_etag, str) or not sub_etag:
+                    detail = self._run_aws_json(
+                        access_key_id,
+                        secret_access_key,
+                        [
+                            "pricing-plan-manager",
+                            "get-subscription",
+                            "--region",
+                            _AWS_REGION,
+                            "--arn",
+                            sub_arn,
+                        ],
+                    )
+                    sub_etag = (
+                        detail.get("eTag")
+                        if isinstance(detail, Mapping) and isinstance(detail.get("eTag"), str)
+                        else None
+                    )
+                    if not sub_etag:
+                        sub_doc = (
+                            detail.get("subscription")
+                            if isinstance(detail, Mapping)
+                            and isinstance(detail.get("subscription"), Mapping)
+                            else detail
+                        )
+                        sub_etag = json_string_field(
+                            sub_doc, "eTag", "pricing-plan-manager get-subscription"
+                        )
+                self._run_aws_json(
                     access_key_id,
                     secret_access_key,
                     [
                         "pricing-plan-manager",
-                        "get-subscription",
+                        "cancel-subscription",
                         "--region",
                         _AWS_REGION,
                         "--arn",
                         sub_arn,
+                        "--if-match",
+                        sub_etag,
                     ],
                 )
-                sub_etag = (
-                    detail.get("eTag")
-                    if isinstance(detail, Mapping) and isinstance(detail.get("eTag"), str)
-                    else None
+                canceled.add(sub_arn)
+            if self._clock.monotonic() >= deadline:
+                statuses = ", ".join(
+                    str(item.get("status", "")).strip().upper() or "UNKNOWN"
+                    for item in covering
                 )
-                if not sub_etag:
-                    sub_doc = (
-                        detail.get("subscription")
-                        if isinstance(detail, Mapping)
-                        and isinstance(detail.get("subscription"), Mapping)
-                        else detail
-                    )
-                    sub_etag = json_string_field(
-                        sub_doc, "eTag", "pricing-plan-manager get-subscription"
-                    )
-            self._run_aws_json(
-                access_key_id,
-                secret_access_key,
-                [
-                    "pricing-plan-manager",
-                    "cancel-subscription",
-                    "--region",
-                    _AWS_REGION,
-                    "--arn",
-                    sub_arn,
-                    "--if-match",
-                    sub_etag,
-                ],
-            )
+                raise CloudApiError(
+                    f"cloudfront distribution {distribution_id} is still covered by a "
+                    f"flat-rate plan ({statuses}) after {timeout_seconds:g} seconds; "
+                    "cancel the plan and wait for AWS to detach it before deleting"
+                )
+            self._clock.sleep(self._poll_interval)
         try:
-            if config.get("Enabled") is True or web_acl_arn:
+            if config.get("Enabled") is True:
                 config["Enabled"] = False
-                if web_acl_arn:
-                    config["WebACLId"] = ""
                 self._update_distribution(
                     access_key_id,
                     secret_access_key,
