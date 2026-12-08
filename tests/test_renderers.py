@@ -652,8 +652,9 @@ def test_subscription_cdn_modes_render_the_fixed_edge_pool(
     )[0]
     assert "type: url-test" in auto_block
     assert "hidden: true" in auto_block
-    assert "lazy: false" in auto_block
-    assert "tolerance: 25" in auto_block
+    assert "interval: 300" in auto_block
+    assert "lazy: true" in auto_block
+    assert "tolerance: 30" in auto_block
     auto_members = [
         line.strip()[2:].strip('"')
         for line in auto_block.splitlines()
@@ -1073,7 +1074,7 @@ def test_reality_cloudflare_singbox_server_uris_subscription_and_caddy() -> None
     validate_singbox_client_config(all_sb)
     urltest = next(o for o in default_sb["outbounds"] if o["type"] == "urltest")
     assert (
-        urltest["interval"] == "3m"
+        urltest["interval"] == "5m"
         and urltest["tolerance"] == 30
         and urltest["idle_timeout"] == "14m"
     )

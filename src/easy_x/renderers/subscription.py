@@ -48,9 +48,9 @@ def render_subscription_bundle(
     全模式统一使用 sing-box 核心，均产出 Base64、Mihomo YAML 与 sing-box JSON（6 份产物）。
     每个 CDN 模式的 Mihomo ``PROXY`` 都保留两个隐藏的 6 域组：
     ``<CDN 名称>-负载均衡``（``hidden: true`` / ``lazy: true``）与
-    ``<CDN 名称>-自动选优`` url-test 组（``hidden: true``，25ms 容差）；
+    ``<CDN 名称>-自动选优`` url-test 组（``hidden: true`` / ``lazy: true``，30ms 容差）；
     Base64 平铺单 CDN 节点与固定节点（模式 3/4 另含直连）；``singbox{,-all}.json`` 只用
-    ``urltest`` 组（3m / 30ms 容差 / 14m 空闲超时）聚合 6 个固定边缘域。
+    ``urltest`` 组（5m / 30ms 容差 / 14m 空闲超时）聚合 6 个固定边缘域。
     """
     spec = get_topology(state.protocol)
 
@@ -124,9 +124,10 @@ def render_subscription_bundle(
                 "      hidden: true",
                 "      url: 'https://www.gstatic.com/generate_204'",
                 "      interval: 300",
-                # 比当前节点快 25ms 以上才换，兼顾“贴近最优”与避免抖动频繁切。
-                "      tolerance: 25",
-                "      lazy: false",
+                # 比当前节点快 30ms 以上才换，与 sing-box urltest 保持一致，避免抖动频繁切。
+                "      tolerance: 30",
+                # 隐藏组懒加载：仅在使用该组时探测，降低移动端待机功耗与免费额度请求消耗。
+                "      lazy: true",
                 "      proxies:",
                 *(f"        - {json_scalar(name)}" for name in fixed_cdn_names),
             ]
@@ -141,8 +142,7 @@ def render_subscription_bundle(
                 "      hidden: true",
                 "      url: 'https://www.gstatic.com/generate_204'",
                 "      interval: 300",
-                # 懒加载：只在选中该组时探测，避免与可见的自动选优组重复消耗
-                # 免费额度里的请求数（隐藏组的面板延迟也没人看）。
+                # 懒加载：只在选中该组时探测，降低待机功耗并节省免费额度请求数。
                 "      lazy: true",
                 "      proxies:",
                 *(f"        - {json_scalar(name)}" for name in fixed_cdn_names),
@@ -223,7 +223,7 @@ def render_subscription_bundle(
                     "tag": cdn_auto_group,
                     "outbounds": list(fixed_cdn_names),
                     "url": "https://www.gstatic.com/generate_204",
-                    "interval": "3m",
+                    "interval": "5m",
                     "tolerance": 30,
                     "idle_timeout": "14m",
                 }
