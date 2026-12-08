@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from easy_x.cli.app import main
+from easy_x.cli.app import _choose_grub_pc, main
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_DIRECT,
     TOKEN_VALUE_RE,
@@ -1142,6 +1142,48 @@ def test_install_offers_to_retire_the_old_port_and_reboot(tmp_path: Path) -> Non
     assert "sudo ufw allow 22/tcp comment easy_x-managed" in text
 
 
+def test_dying_reboot_offer_never_appends_a_second_json_document(tmp_path: Path) -> None:
+    """收尾重启抛非 EasyXError 时 stdout 已有一份成功文档：再拼 {"error": …} 就是两份。"""
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr", ssh_port=22222)
+    _seed_pending_reboot_and_stale_port(host)
+    host.runner.reboot_oserror = True
+    # SSH 端口：保持现状（22222） / 收尾：立即重启（收掉旧端口后 systemctl reboot 抛 OSError）。
+    io = _FakeIO(tty=True, lines=["2", "1"])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["init", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code != 0
+    # 一份文档才可解析：追加第二份会让 json.loads 报 Extra data。
+    assert json.loads(out.getvalue())["initialized"] is True
+    assert "{" not in out.getvalue().split("}", 1)[1]
+    assert "OSError" in err.getvalue()
+
+
+def test_choose_grub_pc_keeps_the_absolute_path_the_listing_already_returned(
+    tmp_path: Path,
+) -> None:
+    """`lsblk -p` 已经给出 /dev/vda：再拼一次前缀就是 /dev//dev/vda。"""
+    host = _Host(tmp_path / "root")
+    host.runner.lsblk_stdout = "/dev/vda 512110190592\n"
+    io = _FakeIO(tty=True, lines=["2", "/dev/vda"])
+
+    assert _choose_grub_pc(io, host.container) == "/dev/vda"
+
+    shown = "".join(io.written)
+    assert "本机磁盘：/dev/vda" in shown
+    assert "/dev//dev/vda" not in shown
+
+
 def test_install_keeps_the_old_port_when_the_operator_declines(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     _init_host(host, mode="bbr", ssh_port=22222)
@@ -1532,6 +1574,44 @@ def test_edit_sub_re_pastes_the_document_after_a_rejected_config(tmp_path: Path)
 
     assert code == 0, err.getvalue() or out.getvalue()
     assert "订阅配置未通过校验" in "".join(io.written)
+    state = host.state_store.load_state()
+    assert [node.name for node in state.subscription_config.nodes] == ["extra"]
+    io.assert_all_lines_consumed()
+
+
+def test_edit_sub_re_pastes_a_document_without_allowed_tokens(tmp_path: Path) -> None:
+    """少了 allowedTokens 也只重贴一次：不能以退出码 2 中断整轮问答。"""
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_reality_cloudflare_state())
+    _seed_camouflage(host)
+    without_tokens = json.loads(_subscription_document("extra"))
+    del without_tokens["allowedTokens"]
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "",  # 订阅名称：保留
+            "",  # 直连节点名称：保留
+            "",  # CDN 节点名称：保留
+            json.dumps(without_tokens),  # 缺 allowedTokens -> 校验失败
+            _subscription_document("extra"),  # 重新粘贴
+        ],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["edit-sub", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "订阅配置未通过校验" in rendered
+    assert "allowedTokens" in rendered
     state = host.state_store.load_state()
     assert [node.name for node in state.subscription_config.nodes] == ["extra"]
     io.assert_all_lines_consumed()

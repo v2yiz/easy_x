@@ -32,9 +32,9 @@ from tests.workflows.support import (
     _external_node_document,
     _Host,
     _install,
-    _singbox_tags,
     _Skyline,
     _subscription_products,
+    _xray_tags,
 )
 
 
@@ -50,7 +50,7 @@ def test_apply_local_never_calls_the_cloud(tmp_path: Path) -> None:
     assert host.cloudflare.calls == []
     assert host.cloudfront.calls == []
     assert [call for call in host.certbot.calls if call.startswith(("issue:", "delete:"))] == []
-    assert host.runner.count("systemctl", "reload-or-restart", "easy_x-singbox.service") == 1
+    assert host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service") == 1
 
 
 def test_apply_local_still_fails_when_caddy_never_binds(tmp_path: Path) -> None:
@@ -135,7 +135,7 @@ def test_edit_subscription_keeps_a_steady_traffic_block(tmp_path: Path) -> None:
     assert PORT_LOCAL_CDN_BACKEND not in host.runner.listen_ports
     assert _caddy_is_blocked(host)
     reloads_before = host.runner.count(
-        "systemctl", "reload-or-restart", "easy_x-singbox.service"
+        "systemctl", "reload-or-restart", "easy_x-xray.service"
     )
 
     result = lifecycle.edit_subscription(
@@ -145,12 +145,12 @@ def test_edit_subscription_keeps_a_steady_traffic_block(tmp_path: Path) -> None:
     assert result.written_files == tuple(_subscription_products(host))
     assert _caddy_is_blocked(host)
     assert f"'{_BOB_TOKEN}'" in host.paths.caddy_config.read_text(encoding="utf-8")
-    assert _singbox_tags(host) == ["vless-reality-in"]
+    assert _xray_tags(host) == ["vless-reality-in"]
     assert set(host.state_store.load_state().subscription_config.allowed_tokens) == {"bob"}
     usage = traffic_guard.read_traffic_usage(host.container)
     assert usage is not None and usage.blocked and usage.enforced
     assert (
-        host.runner.count("systemctl", "reload-or-restart", "easy_x-singbox.service")
+        host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service")
         == reloads_before
     )
 
@@ -159,7 +159,7 @@ def test_edit_subscription_completes_a_pending_unblock(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFRONT)
     lifecycle.apply_local(host.container, blocked=True)
-    host.runner.fail_matches.append("reload-or-restart easy_x-singbox.service")
+    host.runner.fail_matches.append("reload-or-restart easy_x-xray.service")
     with pytest.raises(ExternalCommandError):
         lifecycle.apply_local(host.container, unblock=True)
     pending = traffic_guard.read_traffic_usage(host.container)
@@ -173,7 +173,7 @@ def test_edit_subscription_completes_a_pending_unblock(tmp_path: Path) -> None:
     )
 
     assert result.written_files == tuple(_subscription_products(host))
-    assert _singbox_tags(host) == ["vless-reality-in", "vless-cdn-in"]
+    assert _xray_tags(host) == ["vless-reality-in", "vless-cdn-in"]
     assert PORT_LOCAL_CDN_BACKEND in host.runner.listen_ports
     assert not _caddy_is_blocked(host)
     assert "reverse_proxy 127.0.0.1:10086" in host.paths.caddy_config.read_text(
@@ -188,12 +188,12 @@ def test_edit_subscription_does_not_persist_a_pending_failure(tmp_path: Path) ->
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFRONT)
     lifecycle.apply_local(host.container, blocked=True)
-    host.runner.fail_matches.append("reload-or-restart easy_x-singbox.service")
+    host.runner.fail_matches.append("reload-or-restart easy_x-xray.service")
     with pytest.raises(ExternalCommandError):
         lifecycle.apply_local(host.container, unblock=True)
     host.runner.fail_matches.clear()
     state_before = host.paths.state_file.read_bytes()
-    host.runner.fail_matches.append("reload-or-restart easy_x-singbox.service")
+    host.runner.fail_matches.append("reload-or-restart easy_x-xray.service")
 
     with pytest.raises(ExternalCommandError):
         lifecycle.edit_subscription(
@@ -243,7 +243,7 @@ def test_edit_subscription_rolls_back_a_pending_publish_when_caddy_reload_fails(
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFRONT)
     lifecycle.apply_local(host.container, blocked=True)
-    host.runner.fail_matches.append("reload-or-restart easy_x-singbox.service")
+    host.runner.fail_matches.append("reload-or-restart easy_x-xray.service")
     with pytest.raises(ExternalCommandError):
         lifecycle.apply_local(host.container, unblock=True)
     host.runner.fail_matches.clear()
@@ -352,19 +352,19 @@ def test_update_cores_reinstalls_and_restarts_services(tmp_path: Path) -> None:
     host.cores.calls.clear()
     host.runner.calls.clear()
     versions = lifecycle.update_cores(host.container)
-    assert host.cores.calls == ["caddy", "sing-box"]
+    assert host.cores.calls == ["caddy", "xray"]
     assert len(versions) == 2
-    assert host.runner.count("systemctl", "reload-or-restart", "easy_x-singbox.service") == 1
+    assert host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service") == 1
     assert host.runner.count("systemctl", "reload-or-restart", "easy_x-caddy.service") == 1
 
 
-def test_update_cores_forwards_a_requested_singbox_version(tmp_path: Path) -> None:
+def test_update_cores_forwards_a_requested_xray_version(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFLARE)
     host.cores.calls.clear()
-    versions = lifecycle.update_cores(host.container, singbox_version="v1.14.8")
-    assert host.cores.calls == ["caddy", "sing-box:v1.14.8"]
-    assert "1.14.8" in versions
+    versions = lifecycle.update_cores(host.container, xray_version="v26.11.9")
+    assert host.cores.calls == ["caddy", "xray:v26.11.9"]
+    assert "26.11.9" in versions
 
 
 def test_update_cores_validates_the_version_before_installing_anything(tmp_path: Path) -> None:
@@ -372,7 +372,7 @@ def test_update_cores_validates_the_version_before_installing_anything(tmp_path:
     _install(host, ProtocolId.REALITY_CLOUDFLARE)
     host.cores.calls.clear()
     with pytest.raises(ValidationError, match="正式稳定版"):
-        lifecycle.update_cores(host.container, singbox_version="1.14")
+        lifecycle.update_cores(host.container, xray_version="26.11")
     assert host.cores.calls == []
 
 
@@ -547,7 +547,7 @@ def test_apply_cloud_without_subscription_skips_the_subscription_record(
 def test_apply_without_subscription_removes_the_leftover_products(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     result = _install(host, ProtocolId.REALITY)
-    assert len(_subscription_products(host)) == 6
+    assert len(_subscription_products(host)) == 4
     host.state_store.save_state(
         replace(result.state, deploy_subscription=False, subscription_domain=None)
     )
@@ -591,8 +591,8 @@ def test_apply_local_rebuilds_pure_reality_without_cloud_side_effects(
     assert host.cloudflare.calls == []
     assert host.cloudfront.calls == []
     assert [call for call in host.certbot.calls if call.startswith(("issue:", "delete:"))] == []
-    assert _singbox_tags(host) == ["vless-reality-in"]
-    assert host.runner.count("systemctl", "reload-or-restart", "easy_x-singbox.service") == 1
+    assert _xray_tags(host) == ["vless-reality-in"]
+    assert host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service") == 1
     assert not _caddy_is_blocked(host)
     assert not host.paths.traffic_state_file.exists()
 
@@ -608,6 +608,6 @@ def test_edit_subscription_publishes_pure_reality_document(tmp_path: Path) -> No
     # 纯 Reality 没有 CDN 节点名：校验时本地节点名只有直连节点。
     assert state.cf_node_prefix is None
     assert f"'{_BOB_TOKEN}'" in host.paths.caddy_config.read_text(encoding="utf-8")
-    assert _singbox_tags(host) == ["vless-reality-in"]
+    assert _xray_tags(host) == ["vless-reality-in"]
     assert not _caddy_is_blocked(host)
     assert not host.paths.traffic_state_file.exists()

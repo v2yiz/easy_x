@@ -1,5 +1,6 @@
 """Tests split from orig_cli.py."""
 
+import argparse
 import json
 from dataclasses import replace
 from io import StringIO
@@ -7,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from easy_x.cli import app as cli_app
 from easy_x.cli.app import main
 from easy_x.domain.constants import (
     CF_MANAGED_COMMENT,
@@ -44,8 +46,9 @@ from tests.cli.support import (
     _run,
     _run_capturing_prompts,
     _seed_camouflage,
-    _singbox_tags,
+    _state_for_protocol,
     _subscription_document,
+    _xray_tags,
 )
 
 
@@ -227,7 +230,7 @@ def test_apply_reports_one_progress_line_per_step(tmp_path: Path) -> None:
         "已完成：流量计数规则\n",
         "已完成：GFW 探针日志规则\n",
         "已完成：重建代理配置\n",
-        "已完成：重启 easy_x-singbox.service\n",
+        "已完成：重启 easy_x-xray.service\n",
         "已完成：发布订阅并验收\n",
     ]
     # 进度走 io（生产环境为 stderr），stdout 只留最终结果，--json 输出不被污染。
@@ -429,7 +432,7 @@ def test_apply_blocked_and_unblock_round_trip(tmp_path: Path) -> None:
     assert blocked_code == 0, blocked_err
     assert json.loads(blocked_out)["written_files"]
     assert _checkpoint(host) == (True, True)
-    assert _singbox_tags(host) == ["vless-reality-in"]
+    assert _xray_tags(host) == ["vless-reality-in"]
     assert "respond 503" in host.paths.caddy_config.read_text(encoding="utf-8")
 
     unblocked_code, unblocked_out, unblocked_err = _run(
@@ -439,7 +442,7 @@ def test_apply_blocked_and_unblock_round_trip(tmp_path: Path) -> None:
     assert unblocked_code == 0, unblocked_err
     assert json.loads(unblocked_out)["written_files"]
     assert _checkpoint(host) == (False, True)
-    assert _singbox_tags(host) == ["vless-reality-in", "vless-cdn-in"]
+    assert _xray_tags(host) == ["vless-reality-in", "vless-cdn-in"]
     caddyfile = host.paths.caddy_config.read_text(encoding="utf-8")
     assert "respond 503" not in caddyfile
     assert f"reverse_proxy 127.0.0.1:{PORT_LOCAL_CDN_BACKEND}" in caddyfile
@@ -466,7 +469,7 @@ def test_apply_blocked_refuses_reality_cloudflare_without_side_effects(tmp_path:
     assert unblock_out == ""
     assert "不使用 CDN 流量保护" in unblock_err
     assert not host.paths.traffic_state_file.exists()
-    assert not host.paths.singbox_config.exists()
+    assert not host.paths.xray_config.exists()
     assert not any(
         entry.startswith(("cloudflare.", "cloudfront.", "certbot.issue:"))
         for entry in host.calls.entries
@@ -643,22 +646,44 @@ def test_cdn_traffic_sync_records_a_checkpoint(tmp_path: Path) -> None:
     assert pending["enforced"] is False
 
 
-def test_update_core_installs_the_latest_singbox_and_pinned_caddy(tmp_path: Path) -> None:
+def test_update_core_installs_the_latest_xray_and_pinned_caddy(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_cloudfront_state())
     code, out, err = _run(["update-core", "--arch", "amd64", "--json"], host=host)
     assert code == 0, err
-    assert json.loads(out)["versions"] == ["2.11.9", "1.14.4"]
+    assert json.loads(out)["versions"] == ["2.11.9", "26.11.9"]
 
 
-def test_update_core_accepts_singbox_version_on_every_topology(tmp_path: Path) -> None:
+@pytest.mark.parametrize("protocol", list(ProtocolId))
+def test_update_core_accepts_xray_version_on_every_topology(
+    tmp_path: Path, protocol: ProtocolId
+) -> None:
     host = _Host(tmp_path / "root")
-    host.state_store.save_state(_cloudfront_state())
+    host.state_store.save_state(_state_for_protocol(protocol))
+    # 用非默认稳定版：默认值是 v26.11.9，与假核心的默认返回值撞车就测不出透传。
     code, out, err = _run(
-        ["update-core", "--singbox-version", "v1.14.8", "--json"], host=host
+        ["update-core", "--arch", "amd64", "--xray-version", "v25.12.8", "--json"],
+        host=host,
     )
     assert code == 0, err
-    assert json.loads(out)["versions"] == ["2.11.9", "1.14.8"]
+    assert json.loads(out)["versions"] == ["2.11.9", "25.12.8"]
+    assert "cores.xray:amd64:v25.12.8" in host.calls.entries
+
+
+def test_update_core_rejects_a_non_stable_xray_version_before_any_download(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_cloudfront_state())
+    code, _, err = _run(
+        ["update-core", "--arch", "amd64", "--xray-version", "v1.15.0-alpha.17", "--json"],
+        host=host,
+    )
+    assert code == 2, err
+    # 版本校验先于两个核心的下载安装：预发布版不得先付一次 Caddy 下载。
+    # 替身把带版本的 Xray 安装记成 `cores.xray:<arch>:<version>`，只能按前缀断言。
+    assert "cores.caddy:amd64" not in host.calls.entries
+    assert all(not entry.startswith("cores.xray:") for entry in host.calls.entries)
 
 
 def test_upgrade_runs_the_installed_bootstrap_and_points_at_apply(tmp_path: Path) -> None:
@@ -1028,6 +1053,164 @@ def test_cleanup_partial_reports_retained_cloud_inventory(tmp_path: Path) -> Non
     assert "uninstall" not in out
 
 
+def test_cleanup_partial_without_local_failures_skips_the_manual_step_hint(
+    tmp_path: Path,
+) -> None:
+    """本机全部回滚成功时只剩云端清单：不得再让用户去看并不存在的“失败步骤”。"""
+    host = _Host(tmp_path / "root")
+    host.state_store.save_progress(
+        InstallProgress(
+            schema_version=INSTALL_PROGRESS_SCHEMA_VERSION,
+            protocol=ProtocolId.REALITY_CLOUDFRONT,
+            stage="cloud",
+            completed_local_steps=(),
+            retained_cloud_inventory=("aws:cloudfront:E1",),
+        )
+    )
+    code, out, err = _run(["cleanup-partial", "--yes"], host=host)
+    assert code == 0, err
+    assert "sudo easy_x purge-cloud" in out
+    assert "失败步骤" not in out
+
+
+def test_cleanup_partial_without_cloud_leftovers_skips_the_purge_hint(tmp_path: Path) -> None:
+    """只剩本机回滚失败时不该提 purge-cloud：没有云端残留可清。"""
+    host = _Host(tmp_path / "root")
+    host.state_store.save_progress(
+        InstallProgress(
+            schema_version=INSTALL_PROGRESS_SCHEMA_VERSION,
+            protocol=ProtocolId.REALITY_CLOUDFRONT,
+            stage="local",
+            completed_local_steps=("ufw_rules",),
+            retained_cloud_inventory=(),
+        )
+    )
+    host.firewall.fail_delete = ExternalCommandError("ufw 不可用")
+    code, out, err = _run(["cleanup-partial", "--yes"], host=host)
+    assert code == 8, err
+    assert "失败步骤" in out
+    assert "purge-cloud" not in out
+
+def test_install_json_keeps_the_result_when_the_reboot_fails(tmp_path: Path) -> None:
+    """重启失败只能在 io 流里报错：stdout 那份安装结果必须已送达且只有一份。"""
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr")
+    host.runner.reboot_returncode = 1
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "4",
+            "1",  # 订阅部署：部署
+            "example.com",
+            "direct.example.com",
+            "node.example.com",
+            "direct-edge",
+            "edge",
+            "main",
+            _OWNER_TOKEN,
+            "203.0.113.10",
+            "1",  # 定时重启策略：每天凌晨 4 点（默认）
+            "1",  # 收尾菜单：立即重启（该命令会失败）
+        ],
+        secrets=[_CF_TOKEN, ""],
+    )
+    out = StringIO()
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=StringIO(),
+    )
+    assert code == 5
+    payload, end = json.JSONDecoder().raw_decode(out.getvalue())
+    # 后面还有剩余字符就说明 stdout 里粘了第二份文档。
+    assert out.getvalue()[end:].strip() == ""
+    # 安装已经成功：结果不能因为重启失败而消失在 {"error": ...} 后面。
+    assert payload["subscription_urls"], payload
+    assert [line for line in io.written if line.startswith("错误：") and "重启" in line]
+
+
+def test_install_json_still_completes_the_reboot_offer(tmp_path: Path) -> None:
+    """选「立即重启」且命令成功时：仍是一份完整 JSON，重启与作业确认照旧执行。"""
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr")
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "4",
+            "1",  # 订阅部署：部署
+            "example.com",
+            "direct.example.com",
+            "node.example.com",
+            "direct-edge",
+            "edge",
+            "main",
+            _OWNER_TOKEN,
+            "203.0.113.10",
+            "1",  # 定时重启策略：每天凌晨 4 点（默认）
+            "1",  # 收尾菜单：立即重启
+        ],
+        secrets=[_CF_TOKEN, ""],
+    )
+    out = StringIO()
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=StringIO(),
+    )
+    assert code == 0
+    payload, end = json.JSONDecoder().raw_decode(out.getvalue())
+    assert out.getvalue()[end:].strip() == ""
+    assert payload["subscription_urls"], payload
+    # 重启请求与其后的作业队列确认照旧执行，JSON 并没有被挪到它们之后。
+    assert "runner:systemctl reboot -i" in host.calls.entries
+    assert "runner:systemctl list-jobs --no-legend" in host.calls.entries
+    assert not [line for line in io.written if line.startswith("错误：")]
+
+
+def test_install_json_is_flushed_before_the_reboot_replaces_the_process(tmp_path: Path) -> None:
+    """重启成功会带走整个进程：安装结果必须已经落在 reboot 之前的 stdout 里。"""
+    host = _Host(tmp_path / "root")
+    _init_host(host, mode="bbr")
+    host.runner.reboot_kills_process = True
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "4",
+            "1",  # 订阅部署：部署
+            "example.com",
+            "direct.example.com",
+            "node.example.com",
+            "direct-edge",
+            "edge",
+            "main",
+            _OWNER_TOKEN,
+            "203.0.113.10",
+            "1",  # 定时重启策略：每天凌晨 4 点（默认）
+            "1",  # 收尾菜单：立即重启
+        ],
+        secrets=[_CF_TOKEN, ""],
+    )
+    out = StringIO()
+    with pytest.raises(SystemExit):
+        main(
+            ["install", "--json"],
+            container=host.container,
+            is_root=lambda: True,
+            io=io,
+            stdout=out,
+            stderr=StringIO(),
+        )
+    payload, end = json.JSONDecoder().raw_decode(out.getvalue())
+    assert out.getvalue()[end:].strip() == ""
+    assert payload["subscription_urls"], payload
+
+
 def test_probe_log_apply_restores_the_rule(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     code, out, err = _run(["probe-log-apply", "--json"], host=host)
@@ -1146,3 +1329,40 @@ def test_pure_cloudflare_status_apply_cloud_renew_and_uninstall(tmp_path: Path) 
     assert uninstall_code == 0, uninstall_err
     assert "cloudflare:ruleset:rs-1" in json.loads(uninstall_out)["cloud_deleted"]
     assert not host.paths.state_file.exists()
+
+
+def test_unexpected_failure_still_honours_json(tmp_path: Path) -> None:
+    """兜底分支同样只能暴露异常类型名，但 --json 下必须仍是可解析的 JSON。"""
+    host = _Host(tmp_path / "root")
+    host.fs.read_error = RuntimeError(f"boom {_OWNER_TOKEN}")
+
+    code, out, err = _run(["status", "--json"], host=host)
+
+    assert code == 1
+    assert json.loads(out) == {"error": "内部错误：RuntimeError"}
+    assert err == ""
+    # 异常文本可能带密钥：兜底分支只回类型名。
+    assert _OWNER_TOKEN not in out
+
+
+def test_json_document_is_marked_before_a_failing_flush(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`flush()` 抛 OSError 时 stdout 上已经有半份文档：失败上报只能走 stderr。
+
+    标记置位晚于 `flush()` 的话，这次失败会再写一份 JSON 文档，解析方按第一份读到成功
+    就再也看不到失败。
+    """
+
+    class _BrokenFlush(StringIO):
+        def flush(self) -> None:
+            raise OSError("disk full")
+
+    monkeypatch.setattr(cli_app, "_JSON_DOCUMENT_WRITTEN", False)
+    out = _BrokenFlush()
+    with pytest.raises(OSError):
+        cli_app._write_json(out, {"initialized": True})
+    err = StringIO()
+    cli_app._report_error(argparse.Namespace(json=True), out, err, "boom")
+    assert err.getvalue() == "错误：boom\n"
+    assert out.getvalue().count("{") == 1

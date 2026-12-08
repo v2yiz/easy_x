@@ -38,7 +38,7 @@ from easy_x.domain.models import (
     SubscriptionConfig,
     VlessXhttpNode,
 )
-from easy_x.domain.topology import ProtocolId
+from easy_x.domain.topology import ProtocolId, get_topology
 from easy_x.paths import PathLayout
 from easy_x.ports.cloud import (
     AcmCertificateSummary,
@@ -77,8 +77,8 @@ _ORIGIN_SECRET = "origin-secret-qzxef-7"
 
 _VLESS_UUID = "0f0e0d0c-0b0a-4909-8807-060504030201"
 
-_SINGBOX_KEYPAIR_STDOUT = (
-    f"PrivateKey: {_REALITY_PRIVATE_KEY}\nPublicKey: {_REALITY_PUBLIC_KEY}\n"
+_XRAY_KEYPAIR_STDOUT = (
+    f"PrivateKey: {_REALITY_PRIVATE_KEY}\nPassword: {_REALITY_PUBLIC_KEY}\n"
 )
 
 """CLI contracts: exit codes, privilege gating, secret masking and workflow dispatch."""
@@ -193,6 +193,12 @@ class _Runner:
         # 收尾重启：模拟 systemctl reboot -i 的返回码与作业队列（list-jobs）输出。
         self.reboot_returncode = 0
         self.reboot_stderr = ""
+        # 置 True 模拟 `systemctl reboot -i` 在启动进程时自己抛 OSError（fork/exec 失败）。
+        self.reboot_oserror = False
+        # `lsblk -dpno NAME,SIZE` 的替身输出（-p 返回的是绝对路径）。
+        self.lsblk_stdout = ""
+        # 置 True 模拟重启真的上手：进程就在 systemctl reboot 这一步消失，后续代码不再执行。
+        self.reboot_kills_process = False
         self.reboot_jobs = "1234 shutdown.target start waiting\n"
         self.reboot_jobs_returncode = 0
 
@@ -210,7 +216,7 @@ class _Runner:
         if args[:2] in {("ss", "-ltnH"), ("ss", "-ltnpH")}:
             listing = ""
             for port in sorted(self.listen_ports):
-                owner = "sshd" if port in self.sshd_owned_ports else "easy-x-singbox"
+                owner = "sshd" if port in self.sshd_owned_ports else "easy-x-xray"
                 suffix = f' users:(("{owner}",pid=1,fd=3))' if args[1] == "-ltnpH" else ""
                 listing += f"LISTEN 0 4096 0.0.0.0:{port} 0.0.0.0:*{suffix}\n"
             return CommandResult(0, listing, "")
@@ -223,11 +229,17 @@ class _Runner:
         if args[:2] == ("sshd", "-T"):
             return CommandResult(0, "".join(f"port {port}\n" for port in self.sshd_ports), "")
         if args[:2] == ("systemctl", "reboot"):
+            if self.reboot_kills_process:
+                raise SystemExit(0)
+            if self.reboot_oserror:
+                raise OSError("exec systemctl: No such file or directory")
             return CommandResult(self.reboot_returncode, "", self.reboot_stderr)
+        if args[:2] == ("lsblk", "-dpno"):
+            return CommandResult(0, self.lsblk_stdout, "")
         if args[:3] == ("systemctl", "list-jobs", "--no-legend"):
             return CommandResult(self.reboot_jobs_returncode, self.reboot_jobs, "")
-        if args[1:] == ("generate", "reality-keypair"):
-            return CommandResult(0, _SINGBOX_KEYPAIR_STDOUT, "")
+        if args[1:] == ("x25519",):
+            return CommandResult(0, _XRAY_KEYPAIR_STDOUT, "")
         return CommandResult(0, "", "")
 
 class _Systemd:
@@ -486,11 +498,11 @@ class _Cores:
             core=core, version=version, binary_path=Path("/fake") / core, arch=resolved
         )
 
-    def install_singbox(self, *, arch: str, version: str | None = None) -> CoreInstallResult:
+    def install_xray(self, *, arch: str, version: str | None = None) -> CoreInstallResult:
         suffix = "" if version is None else f":{version}"
-        self._calls.add(f"cores.sing-box:{arch}{suffix}")
-        resolved = "1.14.4" if version is None else version.removeprefix("v")
-        return self._result("sing-box", resolved, arch)
+        self._calls.add(f"cores.xray:{arch}{suffix}")
+        resolved = "26.11.9" if version is None else version.removeprefix("v")
+        return self._result("xray", resolved, arch)
 
     def install_caddy(self, *, arch: str) -> CoreInstallResult:
         self._calls.add(f"cores.caddy:{arch}")
@@ -993,6 +1005,49 @@ def _reality_cloudflare_state() -> State:
         cloudflare_transform_rule_id="rule-1",
     )
 
+def _state_for_protocol(protocol: ProtocolId) -> State:
+    """按拓扑给出最小的合法 state：调用方只需要 `load_state()` 通过。"""
+    spec = get_topology(protocol)
+    payload: dict[str, object] = {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "protocol": protocol.value,
+        "tcp_acceleration": "bbr",
+        "vps_public_ipv4": "203.0.113.10",
+        "cf_zone": "example.com",
+        "cloudflare_zone_id": "zone-1",
+        "sub_download_name": "main",
+        "owner_token": _OWNER_TOKEN,
+        "subscription_config": _subscription_config().to_json_dict(),
+        "mihomo_template_snapshot": _mihomo_template(),
+        "scheduled_reboot_enabled": False,
+        "deploy_subscription": True,
+        "vless_uuid": _VLESS_UUID,
+        "vless_path": "/edge",
+    }
+    if spec.cdn_provider != "none":
+        payload["cf_node_domain"] = "node.example.com"
+        payload["cf_node_prefix"] = "edge"
+    if spec.cdn_provider in {"cloudfront", "none"}:
+        payload["subscription_domain"] = "sub.example.com"
+    if spec.direct_reality:
+        payload["direct_domain"] = "direct.example.com"
+        payload["direct_node_name"] = "direct-edge"
+        payload["reality_private_key"] = _REALITY_PRIVATE_KEY
+        payload["reality_public_key"] = _REALITY_PUBLIC_KEY
+        payload["reality_short_id"] = "ab12cd34"
+    if spec.cdn_provider == "cloudfront":
+        payload["cf_origin_domain"] = "origin.example.com"
+        payload["aws_cloudfront_distribution_id"] = "dist-1"
+        payload["aws_cloudfront_domain"] = "d111.cloudfront.net"
+        payload["aws_acm_certificate_arn"] = "arn:aws:acm:us-east-1:1:certificate/cert-1"
+        payload["cdn_traffic_protection_gb"] = 985
+    if spec.edge_guard == "origin_secret":
+        payload["origin_header_secret"] = _ORIGIN_SECRET
+    if spec.cf_rule_kind == "transform_rule_header":
+        payload["cloudflare_transform_ruleset_id"] = "rs-1"
+        payload["cloudflare_transform_rule_id"] = "rule-1"
+    return State.from_json_dict(payload)
+
 def _progress(steps: tuple[str, ...]) -> InstallProgress:
     return InstallProgress(
         schema_version=INSTALL_PROGRESS_SCHEMA_VERSION,
@@ -1067,8 +1122,8 @@ def _checkpoint(host: _Host) -> tuple[bool, bool]:
     document = json.loads(host.paths.traffic_state_file.read_text(encoding="utf-8"))
     return bool(document["blocked"]), bool(document["enforced"])
 
-def _singbox_tags(host: _Host) -> list[str]:
-    config = json.loads(host.paths.singbox_config.read_text(encoding="utf-8"))
+def _xray_tags(host: _Host) -> list[str]:
+    config = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
     return [str(inbound["tag"]) for inbound in config["inbounds"]]
 
 def _run_capturing_prompts(

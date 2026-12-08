@@ -66,7 +66,7 @@ _RESUME_UUID = "0f0e0d0c-0b0a-4909-8807-060504030201"
 
 _CAMOUFLAGE_BYTES = b"<html>custom camouflage</html>\n"
 
-_SINGBOX_KEYPAIR_STDOUT = f"PrivateKey: {'A' * 43}\nPublicKey: {'B' * 43}\n"
+_XRAY_KEYPAIR_STDOUT = f"PrivateKey: {'A' * 43}\nPassword: {'B' * 43}\nHash32: {'C' * 43}\n"
 
 _FINGERPRINT = "ab" * 32
 
@@ -120,7 +120,7 @@ class _Runner:
     def __init__(
         self,
         unit_dir: Path,
-        singbox_config: Path,
+        xray_config: Path,
         sshd_dropin: Path,
         *,
         store: _Store,
@@ -160,7 +160,7 @@ class _Runner:
         self._sysctl_file = sysctl_file
         self._ufw_defaults = ufw_defaults
         self._unit_dir = unit_dir
-        self._singbox_config = singbox_config
+        self._xray_config = xray_config
         self._sshd_dropin = sshd_dropin
         self._sshd_config = sshd_config
 
@@ -235,7 +235,7 @@ class _Runner:
             sshd_ports = {*self._dropin_ports(), *self._base_ports()} or {_SSHD_DEFAULT_PORT}
             listing = ""
             for port in sorted({*self.listen_ports, *sshd_ports}):
-                owner = "sshd" if port in sshd_ports else "easy-x-singbox"
+                owner = "sshd" if port in sshd_ports else "easy-x-xray"
                 suffix = f' users:(("{owner}",pid=1,fd=3))' if args[1] == "-ltnpH" else ""
                 listing += f"LISTEN 0 4096 127.0.0.1:{port} 0.0.0.0:*{suffix}\n"
             return CommandResult(0, listing, "")
@@ -339,8 +339,8 @@ class _Runner:
             value = "\t".join(self.sysctl_runtime.get(args[2], "").split())
             return CommandResult(0, f"{value}\n", "")
         binary = Path(args[0]).name
-        if binary == "sing-box" and args[1:] == ("generate", "reality-keypair"):
-            return CommandResult(0, _SINGBOX_KEYPAIR_STDOUT, "")
+        if binary == "xray" and args[1:] == ("x25519",):
+            return CommandResult(0, _XRAY_KEYPAIR_STDOUT, "")
         return CommandResult(0, "", "")
 
     def count(self, *prefix: str) -> int:
@@ -371,7 +371,7 @@ class _Runner:
 
     def _sync_proxy_ports(self, unit: str) -> None:
         """Mirror a successful proxy activation onto the loopback CDN listener."""
-        config_path = {"easy_x-singbox.service": self._singbox_config}.get(unit)
+        config_path = {"easy_x-xray.service": self._xray_config}.get(unit)
         if config_path is None or not config_path.exists():
             return
         config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -760,13 +760,18 @@ class _Cores:
         self._store = AtomicFileStore()
 
     def install_caddy(self, *, arch: str) -> CoreInstallResult:
-        return self._install("caddy", arch)
+        return self._install("caddy", arch, default_version="2.11.9")
 
-    def install_singbox(self, *, arch: str, version: str | None = None) -> CoreInstallResult:
-        return self._install("sing-box", arch, version=version)
+    def install_xray(self, *, arch: str, version: str | None = None) -> CoreInstallResult:
+        return self._install("xray", arch, version=version, default_version="26.11.9")
 
     def _install(
-        self, core: CoreName, arch: str, *, version: str | None = None
+        self,
+        core: CoreName,
+        arch: str,
+        *,
+        default_version: str,
+        version: str | None = None,
     ) -> CoreInstallResult:
         self.calls.append(core if version is None else f"{core}:{version}")
         if core in self.fail_on:
@@ -774,7 +779,7 @@ class _Cores:
         binary = self._etc / core / core
         self._store.write_atomic(binary, b"binary", mode=0o755)
         resolved_arch: ArchName = "arm64" if arch == "arm64" else "amd64"
-        resolved_version = "1.14.4" if version is None else version.removeprefix("v")
+        resolved_version = default_version if version is None else version.removeprefix("v")
         return CoreInstallResult(core, resolved_version, binary, resolved_arch)
 
 class _Clock:
@@ -819,7 +824,7 @@ class _Host:
         self.store = _Store()
         self.runner = _Runner(
             self.paths.systemd_dir,
-            self.paths.singbox_config,
+            self.paths.xray_config,
             root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf",
             store=self.store,
             sysctl_file=root / "etc" / "sysctl.d" / "99-easy_x.conf",
@@ -926,8 +931,8 @@ def _caddy_is_blocked(host: _Host) -> bool:
     """Whether the published Caddyfile carries the 503 CDN-blocking route."""
     return "respond 503" in host.paths.caddy_config.read_text(encoding="utf-8")
 
-def _singbox_tags(host: _Host) -> list[str]:
-    config = json.loads(host.paths.singbox_config.read_text(encoding="utf-8"))
+def _xray_tags(host: _Host) -> list[str]:
+    config = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
     return [str(inbound["tag"]) for inbound in config["inbounds"]]
 
 def _progress(protocol: ProtocolId, steps: tuple[str, ...]) -> InstallProgress:

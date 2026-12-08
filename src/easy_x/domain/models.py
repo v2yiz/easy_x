@@ -239,6 +239,13 @@ class State:
         for name in _TOPOLOGY_CONDITIONAL_FIELDS:
             if name not in required and getattr(self, name) is not None:
                 raise StateError(f"state field is not part of {self.protocol.value}: {name}")
+        # 与 `from_json_dict` 对齐：本机节点名先 strip 再校验，否则 `dataclasses.replace`
+        # 传进 `" edge "` 会得到一个校验通过、但渲染与相等比较都和 `"edge"` 不同的 State。
+        # 归一化放在必填/条件字段判定之后，纯空白值仍然由校验器报 `ValidationError`。
+        for name in ("cf_node_prefix", "direct_node_name"):
+            value = getattr(self, name)
+            if isinstance(value, str):
+                object.__setattr__(self, name, value.strip())
         spec = get_topology(self.protocol)
         if self.cf_node_prefix is not None:
             validators.validate_local_node_name(self.cf_node_prefix, field_name="cf_node_prefix")
@@ -314,14 +321,21 @@ class State:
             if not isinstance(config_raw := _require(raw, "subscription_config"), Mapping):
                 raise TypeError("state key must be an object: subscription_config")
             cf_node_prefix = _as_optional_str(raw, "cf_node_prefix")
-            raw_direct_node_name = _as_optional_str(raw, "direct_node_name")
+            direct_node_name = _as_optional_str(raw, "direct_node_name")
+            # 重名校验必须按写进 State 的归一化名字判定（validate_local_node_name 会 strip）：
+            # 否则手写 `" edge "` 能让真名 `edge-Shopify` 的外部节点穿过加载期校验，
+            # 直到渲染出重名节点才被 Mihomo 拒收。纯空白留在这里，交给校验器报错。
+            if cf_node_prefix is not None:
+                cf_node_prefix = cf_node_prefix.strip()
+            if direct_node_name is not None:
+                direct_node_name = direct_node_name.strip()
             local_names = [
                 name
-                for name in (cf_node_prefix, raw_direct_node_name)
+                for name in (cf_node_prefix, direct_node_name)
                 if name is not None
             ]
             cdn_group_forbidden: list[str] = (
-                [raw_direct_node_name] if raw_direct_node_name is not None else []
+                [direct_node_name] if direct_node_name is not None else []
             )
             cdn_provider = get_topology(_as_str(raw, "protocol")).cdn_provider
             if cf_node_prefix is not None and cdn_provider != "none":
@@ -369,9 +383,9 @@ class State:
                 direct_domain=_optional_fqdn(raw, "direct_domain"),
                 direct_node_name=(
                     None
-                    if raw_direct_node_name is None
+                    if direct_node_name is None
                     else v.validate_local_node_name(
-                        raw_direct_node_name, field_name="direct_node_name"
+                        direct_node_name, field_name="direct_node_name"
                     )
                 ),
                 reality_private_key=_optional_secret(raw, "reality_private_key"),

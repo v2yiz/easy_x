@@ -68,7 +68,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.33.2"
+DEFAULT_VERSION = "0.34.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -92,8 +92,10 @@ _EXIT_CODES: tuple[tuple[type[EasyXError], int], ...] = (
     (CloudApiError, 6),
     (VerificationError, 7),
 )
-
 _Handler = Callable[[argparse.Namespace, ServiceContainer, PromptIO, TextIO], int]
+# stdout 永远最多一份文档：成功文档已写出后，`main()` 的猝死分支不得再拼一份
+# `{"error": …}`，否则解析方按第一份读到成功、再也看不到失败。
+_JSON_DOCUMENT_WRITTEN = False
 
 
 def main(
@@ -106,6 +108,8 @@ def main(
     stderr: TextIO | None = None,
 ) -> int:
     """Run one CLI invocation and return the process exit code."""
+    global _JSON_DOCUMENT_WRITTEN  # 每次调用都面对新的 stdout 文档
+    _JSON_DOCUMENT_WRITTEN = False
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     prompt_io = StdioPromptIO() if io is None else io
@@ -134,12 +138,9 @@ def main(
         return 130
     except EasyXError as exc:
         _report_error(args, out, err, str(exc))
-        for error_type, exit_code in _EXIT_CODES:
-            if isinstance(exc, error_type):
-                return exit_code
-        return 1
+        return _exit_code(exc)
     except Exception as exc:  # 未预期异常只回报类型名，避免异常文本带出密钥
-        err.write(f"内部错误：{type(exc).__name__}\n")
+        _report_error(args, out, err, f"内部错误：{type(exc).__name__}")
         return 1
 
 
@@ -147,14 +148,30 @@ def _service(container: ServiceContainer | None) -> ServiceContainer:
     return ServiceContainer.production() if container is None else container
 
 
+def _exit_code(exc: EasyXError) -> int:
+    """The process exit code ``_EXIT_CODES`` assigns to one domain error."""
+    for error_type, exit_code in _EXIT_CODES:
+        if isinstance(exc, error_type):
+            return exit_code
+    return 1
+
+
 def _write_json(out: TextIO, payload: Mapping[str, object]) -> None:
+    global _JSON_DOCUMENT_WRITTEN  # 标记 stdout 已经有一份文档
+    # 先置位再写：`write`/`flush` 抛 OSError 时 stdout 上可能已经落了一半文档，
+    # 再让 `_report_error` 追加第二份 JSON 文档，解析方会读到两份互相矛盾的结论。
+    _JSON_DOCUMENT_WRITTEN = True
     out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     out.flush()
 
 
 def _report_error(args: argparse.Namespace, out: TextIO, err: TextIO, message: str) -> None:
-    """Report one failure as the structured document --json promises, else as text."""
-    if args.json:
+    """Report one failure as the structured document --json promises, else as text.
+
+    stdout 已经落过一份文档时失败只写 stderr：一次调用最多一份 JSON 文档，否则解析方
+    按第一份读到成功就再也看不到失败。
+    """
+    if args.json and not _JSON_DOCUMENT_WRITTEN:
         _write_json(out, {"error": message})
     else:
         err.write(f"错误：{message}\n")
@@ -231,8 +248,15 @@ def _confirm_dns_takeover(io: PromptIO, record: DnsRecord, new_content: str) -> 
 
 def _choose_grub_pc(io: PromptIO, container: ServiceContainer) -> str | None:
     """Ask which disk grub-pc should install to when it cannot ask for one itself."""
+    # `-p` 已经返回绝对路径（/dev/vda），而下游 debconf 的 `grub-pc/install_devices`
+    # 要的也是绝对路径，所以只给非绝对路径补前缀。
     listing = container.runner.run(["lsblk", "-dpno", "NAME,SIZE"]).stdout
-    disks = [f"/dev/{fields[0]}" for fields in map(str.split, listing.splitlines()) if fields]
+    disks: list[str] = []
+    for fields in map(str.split, listing.splitlines()):
+        if not fields:
+            continue
+        device = fields[0]
+        disks.append(device if device.startswith("/") else f"/dev/{device}")
     return prompt_grub_pc(io, disks=disks)
 
 
@@ -240,8 +264,8 @@ def _offer_reboot(container: ServiceContainer, io: PromptIO, *, required: bool) 
     """Offer the closing reboot, retiring the old sshd ports first when there are any.
 
     ``required`` marks the install path: it always offers the reboot, because a fresh
-    deployment only takes effect after one. ``init`` only asks when it has something to do
-    (a pending kernel activation or ports to retire).
+    deployment only takes effect after one. ``init`` only asks when it still has ports to
+    retire.
     """
     stale = host_init.stale_ssh_ports(container)
     if not required and not stale:
@@ -412,6 +436,9 @@ def _cmd_init(
             )
     marker = result.marker
     if args.json:
+        # 结果先落 stdout：选「立即重启」且命令成功时进程会随机器一起被杀，挪到重启
+        # 之后再写就永远送不达。重启失败也只报在人面向的 io 流里（生产环境就是
+        # stderr），绝不再往 out 追加第二份文档。
         _write_json(
             out,
             {
@@ -422,34 +449,39 @@ def _cmd_init(
                 "warnings": list(result.warnings),
             },
         )
-    else:
-        _write_lines(
-            out,
-            [
-                {
-                    "already_initialized": "服务器初始化已完成（无需变更）",
-                    "ssh_port_changed": f"SSH 端口已迁到 {marker.ssh_port}",
-                    "ssh_port_repaired": (
-                        f"SSH 端口配置已修复为 {marker.ssh_port}（监听端口未变）"
-                    ),
-                    "ssh_port_cleared": (
-                        "已撤销 easy_x 的 SSH 端口托管，sshd 回到镜像自带端口"
-                    ),
-                    "initialized": "服务器初始化已完成",
-                }[result.status],
-                *(
-                    [
-                        f"请保持当前会话，另开一个终端用 ssh -p {marker.ssh_port} "
-                        "<用户>@<IP> 验证；确认可达后再关闭旧会话",
-                        "改端口不会改动代理与订阅，不需要再执行 apply（UFW 与 Fail2ban 已同步）",
-                    ]
-                    if result.status == "ssh_port_changed"
-                    else []
+        try:
+            _offer_reboot(container, io, required=False)
+        except EasyXError as exc:
+            io.write(f"错误：{exc}\n")
+            return _exit_code(exc)
+        return 0
+    _write_lines(
+        out,
+        [
+            {
+                "already_initialized": "服务器初始化已完成（无需变更）",
+                "ssh_port_changed": f"SSH 端口已迁到 {marker.ssh_port}",
+                "ssh_port_repaired": (
+                    f"SSH 端口配置已修复为 {marker.ssh_port}（监听端口未变）"
                 ),
-                *(f"警告：{warning}" for warning in result.warnings),
-                "下一步：sudo easy_x install",
-            ],
-        )
+                "ssh_port_cleared": (
+                    "已撤销 easy_x 的 SSH 端口托管，sshd 回到镜像自带端口"
+                ),
+                "initialized": "服务器初始化已完成",
+            }[result.status],
+            *(
+                [
+                    f"请保持当前会话，另开一个终端用 ssh -p {marker.ssh_port} "
+                    "<用户>@<IP> 验证；确认可达后再关闭旧会话",
+                    "改端口不会改动代理与订阅，不需要再执行 apply（UFW 与 Fail2ban 已同步）",
+                ]
+                if result.status == "ssh_port_changed"
+                else []
+            ),
+            *(f"警告：{warning}" for warning in result.warnings),
+            "下一步：sudo easy_x install",
+        ],
+    )
     _offer_reboot(container, io, required=False)
     return 0
 
@@ -559,6 +591,9 @@ def _cmd_install(
         if getattr(state, name) is not None
     }
     if args.json:
+        # 结果先落 stdout：选「立即重启」且命令成功时进程会随机器一起被杀，挪到重启
+        # 之后再写就永远送不达。重启失败也只报在人面向的 io 流里（生产环境就是
+        # stderr），绝不再往 out 追加第二份文档。
         _write_json(
             out,
             {
@@ -572,27 +607,32 @@ def _cmd_install(
                 "next": _SHOW_HINT,
             },
         )
-    else:
-        _write_lines(
-            out,
-            [
-                f"安装完成：{state.protocol.value}",
-                *(
-                    [
-                        f"SSH 端口已迁到 {ssh_port}（请先在云厂商安全组放行，"
-                        f"并用 ssh -p {ssh_port} <用户>@<IP> 验证）"
-                    ]
-                    # 本次没动端口（沿用已登记端口）时不能报“已迁”。
-                    if port_hint is not None and ssh_port is not None
-                    else []
-                ),
-                *(f"{name}：{value}" for name, value in domains.items()),
-                *(f"警告：{warning}" for warning in result.warnings),
-                *(f"云资源：{entry}" for entry in result.retained_cloud_inventory),
-                *_show_lines(info),
-                _SHOW_HINT,
-            ],
-        )
+        try:
+            _offer_reboot(container, io, required=True)
+        except EasyXError as exc:
+            io.write(f"错误：{exc}\n")
+            return _exit_code(exc)
+        return 0
+    _write_lines(
+        out,
+        [
+            f"安装完成：{state.protocol.value}",
+            *(
+                [
+                    f"SSH 端口已迁到 {ssh_port}（请先在云厂商安全组放行，"
+                    f"并用 ssh -p {ssh_port} <用户>@<IP> 验证）"
+                ]
+                # 本次没动端口（沿用已登记端口）时不能报“已迁”。
+                if port_hint is not None and ssh_port is not None
+                else []
+            ),
+            *(f"{name}：{value}" for name, value in domains.items()),
+            *(f"警告：{warning}" for warning in result.warnings),
+            *(f"云资源：{entry}" for entry in result.retained_cloud_inventory),
+            *_show_lines(info),
+            _SHOW_HINT,
+        ],
+    )
     _offer_reboot(container, io, required=True)
     return 0
 
@@ -834,9 +874,10 @@ def _cmd_edit_sub(
             current, shown = prompt_defaults
             document = prompt_subscription_document(io, current, shown=shown)
         tokens = document.get("allowedTokens")
-        if not isinstance(tokens, Mapping):
-            raise UserInputError("订阅配置必须包含 allowedTokens 对象")
         try:
+            # 交互模式下贴错 allowedTokens 也只重贴一次，不把整轮问答连坐退出。
+            if not isinstance(tokens, Mapping):
+                raise ValidationError("订阅配置必须包含 allowedTokens 对象")
             result = lifecycle.edit_subscription(
                 container,
                 document,
@@ -922,7 +963,7 @@ def _cmd_update_core(
     versions = lifecycle.update_cores(
         container,
         arch=_resolve_arch(args.arch),
-        singbox_version=args.singbox_version,
+        xray_version=args.xray_version,
     )
     if args.json:
         _write_json(out, {"versions": list(versions)})
@@ -1042,11 +1083,17 @@ def _cmd_cleanup_partial(
             *(f"云端残留（需另行清理）：{item}" for item in report.retained_cloud_inventory),
             *(
                 [
-                    "修复本地问题后重跑 sudo easy_x cleanup-partial；确需放弃续装可用 "
-                    "sudo easy_x purge-cloud 清理云端残留"
+                    "回滚记录已清除，cleanup-partial 不能重跑：请按上面的失败步骤手工清理本机残留"
+                ]
+                if report.non_critical_errors
+                else []
+            ),
+            *(
+                [
+                    "云端残留用 sudo easy_x purge-cloud 清理"
                     "（缺 AWS 凭据时不会清理 CloudFront/ACM/WAF）"
                 ]
-                if report.non_critical_errors or report.retained_cloud_inventory
+                if report.retained_cloud_inventory
                 else []
             ),
         ],
@@ -1258,13 +1305,13 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_json(sub.add_parser("probe-log-apply", help="恢复 GFW 探针日志规则（开机单元调用）"))
     update_parser = _add_json(
         sub.add_parser(
-            "update-core", help="更新核心（sing-box 最新稳定版 + 固定版 Caddy）"
+            "update-core", help="更新核心（Xray 最新稳定版 + 固定版 Caddy）"
         )
     )
     update_parser.add_argument("--arch", choices=("amd64", "arm64"))
     update_parser.add_argument(
-        "--singbox-version",
-        help="指定 sing-box 稳定版用于回退或固定，如 v1.14.8",
+        "--xray-version",
+        help="指定 Xray 稳定版用于回退或固定，如 v26.11.9",
     )
 
     upgrade_parser = _add_json(

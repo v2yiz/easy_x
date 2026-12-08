@@ -22,9 +22,9 @@ _SUBSCRIPTION_FILES: tuple[str, ...] = (
     "base64-all.txt",
     "mihomo.yaml",
     "mihomo-all.yaml",
-    "singbox.json",
-    "singbox-all.json",
 )
+# sing-box 订阅已下线：这两个文件只会在旧版本机残留里存在，发布验收成功后删掉。
+_LEGACY_FILES: tuple[str, ...] = ("singbox.json", "singbox-all.json")
 
 
 @dataclass(frozen=True)
@@ -61,16 +61,7 @@ def publish_subscription_transaction(
     if state.deploy_subscription:
         store = StateStore(container.fs, container.paths)
         mihomo_template = store.load_template_text(container.templates_dir, "mihomo.yaml")
-        singbox_template: str | None = None
-        if container.fs.exists(container.templates_dir / "singbox.json"):
-            singbox_template = store.load_template_text(container.templates_dir, "singbox.json")
-        bundle = render_subscription_bundle(
-            state, mihomo_template=mihomo_template, singbox_template=singbox_template
-        )
-        for name in ("singbox.json", "singbox-all.json"):
-            payload = bundle.files.get(name)
-            if payload is not None:
-                container.check_singbox_config(payload, label=f"sing-box 客户端订阅 {name}")
+        bundle = render_subscription_bundle(state, mihomo_template=mihomo_template)
     caddyfile = render_caddyfile(
         state, container.caddy_paths(state), blocked=blocked, subscription_ok=subscription_ok
     )
@@ -92,18 +83,19 @@ def publish_subscription_transaction(
         _restore(container, paths.caddy_config, caddy_snapshot)
         for name, snapshot in stale.items():
             _restore(container, subscription_dir / name, snapshot)
-        with contextlib.suppress(EasyXError):
-            reload_caddy(container)
+        # 只有真的热加载过才需要撤销热加载。`reload_caddyfile=False` 的调用方（install
+        # 首次发布）此刻还没启动过 Caddy：`reload_caddy` 会把 not active 的 Caddy
+        # `enable --now` 起来，等于把一次回滚变成“启动一个跑旧配置的服务”。
+        if reload_caddyfile:
+            with contextlib.suppress(EasyXError):
+                reload_caddy(container)
         raise
-    excluded = bundle.excluded_singbox_nodes
-    warnings: tuple[str, ...] = ()
-    if excluded:
-        summary = "、".join(f"{name}（{reason}）" for name, reason in excluded)
-        warnings = (f"sing-box 订阅已排除 {len(excluded)} 个不兼容外部聚合节点：{summary}",)
-    return SubscriptionPublishResult(
-        written_files=tuple(sorted(bundle.files)),
-        warnings=warnings,
-    )
+    # 收尾删除放在事务区外：删除旧文件失败不得回滚已经验收通过的新配置，
+    # 且这些文件不在 stale 快照里，回滚也无法把它们还原。
+    # 遗留文件不进快照/回滚集合：删它们不是事务的一部分，回滚不应让它们复活。
+    for name in _LEGACY_FILES:
+        fs.remove(subscription_dir / name)
+    return SubscriptionPublishResult(written_files=tuple(sorted(bundle.files)))
 
 
 def _restore(container: ServiceContainer, path: Path, snapshot: bytes | None) -> None:

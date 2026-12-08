@@ -39,13 +39,13 @@ from easy_x.ports.system import (
 )
 from easy_x.renderers import (
     CaddyPaths,
-    render_singbox_server_config,
-    validate_singbox_server_config,
+    render_xray_server_config,
+    validate_xray_server_config,
 )
 
 CADDY_UNIT = "easy_x-caddy.service"
-SINGBOX_UNIT = "easy_x-singbox.service"
-CORE_UNITS: tuple[str, ...] = (CADDY_UNIT, SINGBOX_UNIT)
+XRAY_UNIT = "easy_x-xray.service"
+CORE_UNITS: tuple[str, ...] = (CADDY_UNIT, XRAY_UNIT)
 TRAFFIC_GUARD_SERVICE = "easy_x-cdn-traffic-guard.service"
 TRAFFIC_GUARD_TIMER = "easy_x-cdn-traffic-guard.timer"
 TRAFFIC_GUARD_UNITS: tuple[str, ...] = (TRAFFIC_GUARD_TIMER, TRAFFIC_GUARD_SERVICE)
@@ -195,32 +195,30 @@ class ServiceContainer:
 
     def proxy_unit(self, state: State) -> str:
         """systemd unit of the proxy core this topology runs."""
-        return SINGBOX_UNIT
+        return XRAY_UNIT
 
     def proxy_config_path(self, state: State) -> Path:
         """On-disk server configuration of the proxy core this topology runs."""
-        return self.paths.singbox_config
+        return self.paths.xray_config
 
-    def check_singbox_config(self, payload: bytes, *, label: str) -> None:
-        """Validate a candidate sing-box JSON document with the installed binary."""
-        with tempfile.TemporaryDirectory(prefix="easy_x-sb-check-") as temp_dir:
+    def write_proxy_config(self, state: State, *, blocked: bool = False) -> None:
+        """Render, dry-run with the core, then atomically publish the proxy config."""
+        spec = get_topology(state.protocol)
+        config = render_xray_server_config(state, blocked=blocked)
+        validate_xray_server_config(config, state=state, spec=spec, blocked=blocked)
+        payload = (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        with tempfile.TemporaryDirectory(prefix="easy_x-xray-check-") as temp_dir:
             candidate = Path(temp_dir) / "config.json"
             fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(payload)
-            result = self.runner.run([str(self.paths.singbox_bin), "check", "-c", str(candidate)])
+            result = self.runner.run(
+                [str(self.paths.xray_bin), "run", "-test", "-c", str(candidate)]
+            )
         if result.returncode != 0:
             detail = (result.stderr or result.stdout).strip()
             suffix = f"：{detail}" if detail else f"（退出码 {result.returncode}）"
-            raise ConfigError(f"{label} 未通过 sing-box check 校验{suffix}")
-
-    def write_proxy_config(self, state: State, *, blocked: bool = False) -> None:
-        """Render, validate and atomically publish the sing-box server configuration."""
-        spec = get_topology(state.protocol)
-        config = render_singbox_server_config(state, blocked=blocked)
-        validate_singbox_server_config(config, spec=spec, blocked=blocked)
-        payload = (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        self.check_singbox_config(payload, label="sing-box 服务端配置")
+            raise ConfigError(f"Xray 服务端配置未通过 xray run -test 校验{suffix}")
         self.fs.write_atomic(self.proxy_config_path(state), payload, mode=0o600)
 
     def certbot_lineages(self, protocol: ProtocolId) -> tuple[str, ...]:

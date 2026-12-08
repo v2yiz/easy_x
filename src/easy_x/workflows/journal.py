@@ -22,6 +22,9 @@ from easy_x.workflows.container import (
 )
 from easy_x.workflows.state_store import StateStore
 
+# 旧版内核单元：升级/卸载时一并清掉，否则旧进程会继续占着 443。
+_LEGACY_SINGBOX_UNIT = "easy_x-singbox.service"
+
 # Compensation order for one application deployment. Host initialization is never reverted.
 APPLICATION_STEP_ORDER: tuple[str, ...] = (
     "ufw_rules",
@@ -151,7 +154,7 @@ def _revert_core_services(
     container: ServiceContainer, protocol: ProtocolId
 ) -> tuple[tuple[str, str], ...]:
     warnings: list[tuple[str, str]] = []
-    for unit in CORE_UNITS:
+    for unit in (*CORE_UNITS, _LEGACY_SINGBOX_UNIT):
         try:
             container.systemd.remove_unit(unit)
         except (EasyXError, OSError) as exc:
@@ -159,14 +162,15 @@ def _revert_core_services(
             warnings.append(("core_services", f"{unit}: {exc}"))
     paths = container.paths
     for path in (
-        paths.singbox_bin,
-        paths.singbox_config,
+        paths.xray_bin,
+        paths.xray_config,
         paths.caddy_bin,
         paths.caddy_config,
         container.userinfo_file(),
     ):
         container.fs.remove(path)
     container.fs.remove_tree(paths.subscription_dir)
+    container.fs.remove_tree(paths.etc_dir / "sing-box")
     return tuple(warnings)
 
 

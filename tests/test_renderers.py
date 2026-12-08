@@ -2,11 +2,13 @@
 
 import ast
 import base64
-import ipaddress
+import copy
 import json
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 
@@ -14,6 +16,7 @@ from easy_x.domain.constants import (
     CLOUDFLARE_FIXED_EDGE_ENDPOINTS,
     CLOUDFRONT_FIXED_EDGE_ENDPOINTS,
     PRIVATE_IPV4_CIDRS,
+    PRIVATE_IPV6_CIDRS,
     STATE_SCHEMA_VERSION,
 )
 from easy_x.domain.errors import ConfigError, ValidationError
@@ -29,19 +32,19 @@ from easy_x.renderers import (
     CaddyPaths,
     CamouflageArchetype,
     SubscriptionBundle,
-    build_mihomo_singbox_cdn_yaml,
-    build_mihomo_singbox_reality_yaml,
-    build_singbox_cdn_uri,
-    build_singbox_reality_uri,
-    parse_singbox_reality_keypair_output,
+    build_mihomo_xray_cdn_yaml,
+    build_mihomo_xray_reality_yaml,
+    build_xray_cdn_uri,
+    build_xray_reality_uri,
+    parse_xray_x25519_output,
     render_caddyfile,
     render_camouflage_site,
-    render_singbox_server_config,
     render_subscription_bundle,
+    render_xray_server_config,
     validate_caddyfile,
-    validate_singbox_client_config,
-    validate_singbox_server_config,
+    validate_xray_server_config,
 )
+from easy_x.renderers.caddy import _parse_caddyfile
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _TEMPLATE_DIR = _REPO_ROOT / "src" / "easy_x" / "templates"
@@ -54,6 +57,13 @@ _TOKEN_ALICE = "token-alice-1"
 _TOKEN_BOB = "zbiqp-wmzrt-6"
 _ORIGIN_SECRET = "origin-secret-1234"
 _REALITY_PRIVATE_KEY = "reality-private-key-1"
+
+# REALITY_PUBLIC_KEY_RE 要求 43 位 base64url；样本取 43 个互不相同的字符，
+# 任何「取错字段」的实现都会被字符级差异暴露出来。
+_KEY_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+_SAMPLE_PRIVATE_KEY = _KEY_ALPHABET[:43]
+_SAMPLE_PUBLIC_KEY = _KEY_ALPHABET[-43:]
+_SAMPLE_HASH32 = "0123456789abcdef" * 4
 
 _TOPOLOGIES = ("reality", "cloudflare", "reality-cloudfront", "reality-cloudflare")
 _FORBIDDEN_IMPORTS = frozenset(
@@ -187,10 +197,28 @@ def _no_sub_state(protocol: str) -> State:
 
 def _bundle(protocol: str) -> SubscriptionBundle:
     return render_subscription_bundle(
-        _state(protocol),
-        mihomo_template=_template("mihomo.yaml"),
-        singbox_template=_template("singbox.json"),
+        _state(protocol), mihomo_template=_template("mihomo.yaml")
     )
+
+
+def _uri_query(uri: str) -> dict[str, str]:
+    """The decoded query of one share link, preserving parameter order."""
+    head = uri.split("#", 1)[0]
+    return {
+        key: unquote(value)
+        for key, _, value in (pair.partition("=") for pair in head.split("?", 1)[1].split("&"))
+    }
+
+
+def _inbound(config: dict[str, object], tag: str) -> dict[str, object]:
+    inbounds = config["inbounds"]
+    assert isinstance(inbounds, list)
+    return next(inbound for inbound in inbounds if inbound["tag"] == tag)
+
+
+def _mapping(value: object) -> dict[str, object]:
+    assert isinstance(value, dict)
+    return value
 
 
 def test_renderers_have_no_io_imports() -> None:
@@ -216,24 +244,32 @@ def test_renderers_have_no_io_imports() -> None:
 
 @pytest.mark.parametrize("protocol", _TOPOLOGIES)
 @pytest.mark.parametrize("blocked", [False, True])
-def test_singbox_server_config_modes(protocol: str, blocked: bool) -> None:
+def test_xray_server_config_modes(protocol: str, blocked: bool) -> None:
     spec = get_topology(protocol)
-    config = render_singbox_server_config(_state(protocol), blocked=blocked)
-    validate_singbox_server_config(config, spec=spec, blocked=blocked)
-    assert config["log"] == {"level": "warning", "timestamp": True}
-    dns = config["dns"]
-    assert isinstance(dns, dict)
-    assert dns == {
-        "servers": [{"type": "udp", "tag": "easy_x-ipv4-primary", "server": "8.8.8.8"}],
-        "strategy": "ipv4_only",
+    state = _state(protocol)
+    config = render_xray_server_config(state, blocked=blocked)
+    validate_xray_server_config(config, state=state, spec=spec, blocked=blocked)
+    assert config["log"] == {"loglevel": "warning"}
+    # 单源海外上游 + 只发 A 查询：ECS 就近调度，IPv6 已整条禁用。
+    assert config["dns"] == {"servers": ["8.8.8.8"], "queryStrategy": "UseIPv4"}
+    outbounds = config["outbounds"]
+    assert isinstance(outbounds, list)
+    assert outbounds[0] == {
+        "protocol": "freedom",
+        "tag": "easy_x-direct",
+        "settings": {},
+        "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4"}},
     }
-    route = config["route"]
-    assert isinstance(route, dict)
-    rules = route["rules"]
+    assert outbounds[1] == {"protocol": "blackhole", "tag": "easy_x-block"}
+    routing = config["routing"]
+    assert isinstance(routing, dict)
+    assert routing["domainStrategy"] == "IPIfNonMatch"
+    rules = routing["rules"]
     assert isinstance(rules, list)
-    assert rules[0] == {"action": "resolve"}
-    assert {"ip_is_private": True, "action": "reject"} in rules
-    assert {"ip_cidr": list(PRIVATE_IPV4_CIDRS), "action": "reject"} in rules
+    assert rules[0]["type"] == "field"
+    assert rules[0]["outboundTag"] == "easy_x-block"
+    # SSRF 黑洞必须覆盖私网 IPv4 与私网/保留 IPv6 全集，顺序固定。
+    assert rules[0]["ip"] == [*PRIVATE_IPV4_CIDRS, *PRIVATE_IPV6_CIDRS]
     inbounds = config["inbounds"]
     assert isinstance(inbounds, list)
     by_tag = {inbound["tag"]: inbound for inbound in inbounds}
@@ -243,75 +279,231 @@ def test_singbox_server_config_modes(protocol: str, blocked: bool) -> None:
     assert (cdn is not None) is (spec.cdn_provider != "none" and not blocked)
     if reality is not None:
         assert reality["listen"] == "0.0.0.0"
-        assert reality["listen_port"] == 443
-        assert reality["users"][0]["flow"] == "xtls-rprx-vision"
-        tls = reality["tls"]
-        assert tls["server_name"] == "direct.example.com"
-        reality_cfg = tls["reality"]
-        assert reality_cfg["handshake"] == {"server": "127.0.0.1", "server_port": 9443}
-        assert reality_cfg["private_key"] == _REALITY_PRIVATE_KEY
-        assert reality_cfg["short_id"] == ["ab12cd34"]
-        assert reality_cfg["max_time_difference"] == "2m"
+        assert reality["port"] == 443
+        assert reality["protocol"] == "vless"
+        assert reality["settings"] == {
+            "clients": [{"id": _UUID, "flow": "xtls-rprx-vision"}],
+            "decryption": "none",
+        }
+        stream = reality["streamSettings"]
+        assert stream["method"] == "raw"
+        assert stream["security"] == "reality"
+        reality_cfg = stream["realitySettings"]
+        assert reality_cfg == {
+            "target": "127.0.0.1:9443",
+            "serverNames": ["direct.example.com"],
+            "privateKey": _REALITY_PRIVATE_KEY,
+            "shortIds": ["ab12cd34"],
+            "maxTimeDiff": 120000,
+        }
     if cdn is not None:
         assert cdn["listen"] == "127.0.0.1"
-        assert cdn["listen_port"] == 10086
-        assert cdn["transport"] == {"type": spec.cdn_transport, "path": "/edge"}
+        assert cdn["port"] == 10086
+        assert cdn["protocol"] == "vless"
+        # XHTTP/WS 没有 Vision 流控：CDN 入站不得带 flow。
+        assert cdn["settings"] == {"clients": [{"id": _UUID}], "decryption": "none"}
+        stream = cdn["streamSettings"]
+        assert stream["security"] == "none"
+        if spec.cdn_transport == "xhttp":
+            assert stream["method"] == "xhttp"
+            assert stream["xhttpSettings"] == {"path": "/edge", "mode": "auto"}
+            assert "wsSettings" not in stream
+        else:
+            assert stream["method"] == "websocket"
+            assert stream["wsSettings"] == {"path": "/edge"}
+            assert "xhttpSettings" not in stream
 
 
-def test_singbox_cdn_uris_and_mihomo_follow_transport() -> None:
+def test_validate_xray_server_config_rejects_tampered_identity() -> None:
+    """模式 4 的 Reality 身份与 XHTTP 选项一旦偏离，精确相等断言必须拒绝。"""
+    state = _state("reality-cloudflare")
+    spec = get_topology("reality-cloudflare")
+    pristine = render_xray_server_config(state)
+    validate_xray_server_config(pristine, state=state, spec=spec)
+
+    def reality_settings(config: dict[str, object]) -> dict[str, object]:
+        stream = _mapping(_inbound(config, "vless-reality-in")["streamSettings"])
+        return _mapping(stream["realitySettings"])
+
+    def xhttp_settings(config: dict[str, object]) -> dict[str, object]:
+        stream = _mapping(_inbound(config, "vless-cdn-in")["streamSettings"])
+        return _mapping(stream["xhttpSettings"])
+
+    def foreign_server_names(config: dict[str, object]) -> None:
+        reality_settings(config)["serverNames"] = ["evil.example.com"]
+
+    def foreign_short_ids(config: dict[str, object]) -> None:
+        reality_settings(config)["shortIds"] = ["deadbeef"]
+
+    def extra_xhttp_key(config: dict[str, object]) -> None:
+        xhttp_settings(config)["extra"] = {}
+
+    def client_side_mode(config: dict[str, object]) -> None:
+        xhttp_settings(config)["mode"] = "packet-up"
+
+    def other_path(config: dict[str, object]) -> None:
+        xhttp_settings(config)["path"] = "/other"
+
+    def foreign_cdn_client_id(config: dict[str, object]) -> None:
+        settings = _mapping(_inbound(config, "vless-cdn-in")["settings"])
+        clients = settings["clients"]
+        assert isinstance(clients, list)
+        clients[0]["id"] = "0f0e0d0c-0b0a-4909-8807-060504030209"
+
+    def foreign_private_key(config: dict[str, object]) -> None:
+        reality_settings(config)["privateKey"] = "Uu2h2Xy0p8rZ1sK9z4mQ3nB7vC6xL5kA4jH3gF2dS1q"
+
+    def extra_inbound(config: dict[str, object]) -> None:
+        inbounds = config["inbounds"]
+        assert isinstance(inbounds, list)
+        inbounds.append({"tag": "vless-extra-in", "protocol": "vless"})
+
+    def untagged_inbound(config: dict[str, object]) -> None:
+        inbounds = config["inbounds"]
+        assert isinstance(inbounds, list)
+        inbounds.append({"listen": "0.0.0.0", "port": 1080, "protocol": "socks"})
+
+    def duplicate_tag_inbound(config: dict[str, object]) -> None:
+        # 末尾追加同 tag 的入站：dict 赋值会让后者覆盖前者，校验只看得见其中一份。
+        inbounds = config["inbounds"]
+        assert isinstance(inbounds, list)
+        inbounds.append(copy.deepcopy(inbounds[0]))
+
+    def conflicting_cdn_stream(config: dict[str, object]) -> None:
+        stream = _mapping(_inbound(config, "vless-cdn-in")["streamSettings"])
+        stream["wsSettings"] = {"path": "/edge"}
+
+    def debug_log_level(config: dict[str, object]) -> None:
+        # 键集合不变，只有级别从 warning 变成 info：按 keyset 校验会放行。
+        _mapping(config["log"])["loglevel"] = "info"
+
+    cases: list[tuple[str, Callable[[dict[str, object]], None]]] = [
+        ("realitySettings.serverNames", foreign_server_names),
+        ("realitySettings.shortIds", foreign_short_ids),
+        ("xhttpSettings 多一个键", extra_xhttp_key),
+        ("xhttpSettings.mode", client_side_mode),
+        ("xhttpSettings.path", other_path),
+        ("CDN 入站 clients[0].id", foreign_cdn_client_id),
+        ("realitySettings.privateKey", foreign_private_key),
+        ("多出来的入站", extra_inbound),
+        ("无 tag 的入站", untagged_inbound),
+        ("重复 tag 的入站", duplicate_tag_inbound),
+        ("xhttpSettings 与 wsSettings 并存", conflicting_cdn_stream),
+        ("log.loglevel", debug_log_level),
+    ]
+    for label, mutate in cases:
+        # 每例独立深拷，前一例的篡改不会渗到下一例。
+        config = copy.deepcopy(pristine)
+        mutate(config)
+        assert config != pristine, f"篡改 {label} 未生效"
+        with pytest.raises(ConfigError):
+            validate_xray_server_config(config, state=state, spec=spec)
+    # 循环里改的都是副本，基准配置仍逐字等于重新渲染的结果。
+    assert pristine == render_xray_server_config(state)
+
+
+def test_xray_cdn_uris_and_mihomo_follow_transport() -> None:
     cloudfront = _state("reality-cloudfront")
-    ws_uri = build_singbox_cdn_uri(cloudfront)
+    ws_uri = build_xray_cdn_uri(cloudfront)
     assert "type=ws" in ws_uri
+    assert "type=xhttp" not in ws_uri
     assert "alpn=http%2F1.1" in ws_uri
     assert "@edge.example.com:443" in ws_uri
     assert "sni=sub.example.com" in ws_uri
     assert "host=sub.example.com" in ws_uri
     assert "path=%2Fedge" in ws_uri
+    assert "mode=" not in ws_uri
+    assert "extra=" not in ws_uri
     cloudfront_default = replace(
         cloudfront,
         subscription_config=SubscriptionConfig(
             allowed_tokens=cloudfront.subscription_config.allowed_tokens, nodes=()
         ),
     )
-    assert "@sub.example.com:443" in build_singbox_cdn_uri(cloudfront_default)
+    assert "@sub.example.com:443" in build_xray_cdn_uri(cloudfront_default)
 
     cloudflare = _state("reality-cloudflare")
-    hu_uri = build_singbox_cdn_uri(cloudflare)
-    assert "type=httpupgrade" in hu_uri
-    assert "alpn=http%2F1.1" in hu_uri
-    assert "sni=node.example.com" in hu_uri
-    assert "host=node.example.com" in hu_uri
+    xhttp_uri = build_xray_cdn_uri(cloudflare)
+    assert list(_uri_query(xhttp_uri)) == [
+        "encryption",
+        "security",
+        "type",
+        "alpn",
+        "sni",
+        "fp",
+        "host",
+        "path",
+        "mode",
+        "extra",
+        "packetEncoding",
+    ]
+    query = _uri_query(xhttp_uri)
+    assert query["encryption"] == "none"
+    assert query["type"] == "xhttp"
+    assert query["alpn"] == "h2"
+    assert query["sni"] == "node.example.com"
+    assert query["host"] == "node.example.com"
+    assert query["path"] == "/edge"
+    assert query["mode"] == "stream-up"
+    assert query["packetEncoding"] == "xudp"
+    extra = json.loads(query["extra"])
+    assert list(extra) == ["xmux"]
+    assert extra["xmux"]["maxConcurrency"] == "8-16"
+    assert extra["xmux"]["cMaxReuseTimes"] == "64-128"
+    assert extra["xmux"]["hMaxRequestTimes"] == "400-800"
+    assert extra["xmux"]["hMaxReusableSecs"] == "900-1800"
 
-    assert "#direct-node" in build_singbox_reality_uri(cloudfront)
+    assert "#direct-node" in build_xray_reality_uri(cloudfront)
 
-    ws_yaml = build_mihomo_singbox_cdn_yaml(cloudfront)
+    ws_yaml = build_mihomo_xray_cdn_yaml(cloudfront)
     assert "    network: ws" in ws_yaml
     assert "    ws-opts:" in ws_yaml
-    assert "v2ray-http-upgrade: true" not in ws_yaml
+    assert "      - http/1.1" in ws_yaml
+    assert "v2ray-http-upgrade" not in ws_yaml
     assert '    server: "edge.example.com"' in ws_yaml
-    hu_yaml = build_mihomo_singbox_cdn_yaml(cloudflare)
-    assert "    network: ws" in hu_yaml
-    assert "    ws-opts:" in hu_yaml
-    assert "      v2ray-http-upgrade: true" in hu_yaml
-    assert "      - http/1.1" in hu_yaml
-    assert "support-x25519mlkem768" not in build_mihomo_singbox_reality_yaml(cloudflare)
+    xhttp_yaml = build_mihomo_xray_cdn_yaml(cloudflare)
+    assert "    network: xhttp" in xhttp_yaml
+    assert "    alpn:" in xhttp_yaml
+    assert "      - h2" in xhttp_yaml
+    assert "    xhttp-opts:" in xhttp_yaml
+    assert "      mode: stream-up" in xhttp_yaml
+    assert "      reuse-settings:" in xhttp_yaml
+    for setting in (
+        '        max-concurrency: "8-16"',
+        '        c-max-reuse-times: "64-128"',
+        '        h-max-request-times: "400-800"',
+        '        h-max-reusable-secs: "900-1800"',
+    ):
+        assert setting in xhttp_yaml
+    assert "v2ray-http-upgrade" not in xhttp_yaml
+    assert "support-x25519mlkem768" not in build_mihomo_xray_reality_yaml(cloudflare)
 
 
-def test_parse_singbox_reality_keypair_output_and_errors() -> None:
-    private = "P" * 43
-    public = "Q" * 43
-    keypair = parse_singbox_reality_keypair_output(
-        f"PrivateKey: {private}\nPublicKey: {public}\n"
+def test_parse_xray_x25519_output_and_errors() -> None:
+    private, public = _SAMPLE_PRIVATE_KEY, _SAMPLE_PUBLIC_KEY
+    legacy = parse_xray_x25519_output(f"PrivateKey: {private}\nPublicKey: {public}\n")
+    assert legacy.public_key == public
+    assert legacy.private_key.reveal() == private
+    assert str(legacy.private_key) == "***"
+    current = parse_xray_x25519_output(
+        f"PrivateKey: {private}\nPassword: {public}\nHash32: {_SAMPLE_HASH32}\n"
     )
-    assert keypair.public_key == public
-    assert keypair.private_key.reveal() == private
-    assert str(keypair.private_key) == "***"
+    assert current.public_key == public
+    assert current.public_key != _SAMPLE_HASH32
+    assert current.private_key.reveal() == private
+    merged = parse_xray_x25519_output(
+        f"PrivateKey: {private}\nPassword (PublicKey): {public}\nHash32: {_SAMPLE_HASH32}\n"
+    )
+    assert merged.public_key == public
+    assert merged.public_key != _SAMPLE_HASH32
     with pytest.raises(ValidationError) as missing_public:
-        parse_singbox_reality_keypair_output(f"PrivateKey: {'P' * 43}\nSeed: {'s' * 43}\n")
+        parse_xray_x25519_output(f"PrivateKey: {private}\nHash32: {_SAMPLE_HASH32}\n")
     assert "PrivateKey" in str(missing_public.value)
     with pytest.raises(ValidationError) as silent:
-        parse_singbox_reality_keypair_output("")
+        parse_xray_x25519_output("")
     assert "无输出" in str(silent.value)
+    with pytest.raises(ValidationError, match="密钥格式无效"):
+        parse_xray_x25519_output(f"PrivateKey: too-short\nPassword: {public}\n")
 
 
 @pytest.mark.parametrize("protocol", _TOPOLOGIES)
@@ -346,13 +538,16 @@ def test_caddyfile_full_matrix(
         assert f'attachment; filename={state.sub_download_name}"' in content
         assert f"filename={state.sub_download_name}.yaml" not in content
     if spec.edge_guard == "origin_secret":
+        uses_h2c = spec.cdn_transport == "xhttp" and not blocked
         assert "@easy_x_vless path /edge /edge/*" in content
-        assert ("reverse_proxy 127.0.0.1:10086" in content) is (not blocked)
+        assert ("reverse_proxy" in content) is (not blocked)
+        assert ("h2c://" in content) is uses_h2c
+        assert ("flush_interval -1" in content) is uses_h2c
         assert "X-Easy-X-Origin-Key" in content
         assert "handle @easy_x_valid_origin" in content
-        assert "h2c://" not in content
     else:
         assert "reverse_proxy" not in content
+        assert "h2c://" not in content
         assert "X-Easy-X-Origin-Key" not in content
         assert "handle @easy_x_valid_origin" not in content
     assert ("Subscription-Userinfo" in content) is spec.traffic_guard
@@ -379,6 +574,497 @@ def test_caddyfile_full_matrix(
         assert "/etc/letsencrypt/live/easy_x-cdn/fullchain.pem" in content
         assert content.count("bind 127.0.0.1") == 2
         assert ":8443" not in content
+
+
+def test_validate_caddyfile_rejects_blocked_cdn_handle_that_is_not_503() -> None:
+    """阻断态断言必须落在 @easy_x_vless 块：嵌套的订阅块也有 respond 503，不能替它放行。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(
+        state, _caddy_paths(), blocked=True, subscription_ok=False
+    )
+    validate_caddyfile(content, state=state, blocked=True, subscription_ok=False)
+    marker = "handle @easy_x_vless {"
+    head, _, tail = content.partition(marker)
+    assert head and "respond 503" in tail
+    mutated = f"{head}{marker}{tail.replace('respond 503', 'respond 404', 1)}"
+    # @easy_x_sub 块里的 respond 503 保持原样，只有 CDN handle 被改成 404。
+    assert mutated.count("respond 503") + 1 == content.count("respond 503")
+    with pytest.raises(ConfigError, match="阻断态缺少 503"):
+        validate_caddyfile(mutated, state=state, blocked=True, subscription_ok=False)
+
+
+def test_validate_caddyfile_rejects_subscription_moved_out_of_the_origin_guard() -> None:
+    """订阅块搬出源站头守卫就裸奔到公网：按整份 content 搜会替它放行。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    lines = content.splitlines(keepends=True)
+    sub_start, sub_end = _handle_block_span(lines, "@easy_x_sub")
+    guard_start, guard_end = _handle_block_span(lines, "@easy_x_valid_origin")
+    assert guard_start < sub_start and sub_end <= guard_end, "订阅块本应嵌在守卫块里"
+    # 把整个 handle 块搬到守卫块的闭合花括号之后、伪装站兑底 handle 之前。
+    mutated = "".join(
+        [
+            *lines[:sub_start],
+            *lines[sub_end:guard_end],
+            *lines[sub_start:sub_end],
+            *lines[guard_end:],
+        ]
+    )
+    assert mutated != content
+    assert mutated.count("{") == mutated.count("}")
+    with pytest.raises(ConfigError):
+        validate_caddyfile(mutated, state=state)
+
+
+def test_validate_caddyfile_rejects_a_503_on_a_live_cdn_handle() -> None:
+    """非阻断态也能拦住 503：proxy_target 断言与 503 并不互斥，必须另判一条。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    marker = "handle @easy_x_vless {"
+    head, _, tail = content.partition(marker)
+    assert head and "reverse_proxy" in tail
+    mutated = f"{head}{marker}\n\t\t\t\trespond 503{tail}"
+    assert "respond 503" not in content
+    with pytest.raises(ConfigError, match="非阻断态的 CDN 代理块不得输出 503"):
+        validate_caddyfile(mutated, state=state)
+
+
+def _handle_block_span(lines: list[str], matcher: str) -> tuple[int, int]:
+    """The half-open line range of the `handle <matcher> { ... }` block in ``lines``."""
+    marker = f"handle {matcher} {{"
+    start = next(
+        index for index, line in enumerate(lines) if line.strip().startswith(marker)
+    )
+    depth = 0
+    for index in range(start, len(lines)):
+        depth += lines[index].count("{") - lines[index].count("}")
+        if depth == 0:
+            return start, index + 1
+    raise AssertionError(f"块花括号不平衡：{marker}")
+
+
+def _origin_guard_text() -> str:
+    return (
+        "@easy_x_valid_origin expression "
+        f"{{http.request.header.X-Easy-X-Origin-Key}} == '{_ORIGIN_SECRET}'"
+    )
+
+
+def _token_guard_text() -> str:
+    return (
+        "@easy_x_sub_denied expression "
+        f"!({{query.token}} in ['{_TOKEN_ALICE}','{_TOKEN_BOB}'])"
+    )
+
+
+def test_validate_caddyfile_rejects_a_tautological_origin_guard() -> None:
+    """`expression true || …` 恒真：子串三连查会放行，整行逐字相等必须拒绝。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    guard = _origin_guard_text()
+    assert content.count(guard) == 1
+    tautology = guard.replace("expression ", "expression true || ", 1)
+    mutated = content.replace(guard, tautology)
+    # 守卫的密钥与头部名都还在文本里，只有语义被改成恒真。
+    assert f"'{_ORIGIN_SECRET}'" in mutated
+    assert mutated.count("{") == content.count("{")
+    with pytest.raises(ConfigError, match="源站头守卫"):
+        validate_caddyfile(mutated, state=state)
+
+
+def test_validate_caddyfile_rejects_a_guard_that_only_exists_as_a_comment() -> None:
+    """整行注释能满足子串断言：把它注掉后就再也没有真正的源站头校验。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    guard = _origin_guard_text()
+    assert content.count(guard) == 1
+    mutated = content.replace(f"\t\t{guard}", f"\t\t# {guard}")
+    # 注释里仍然逐字包含着守卫文本，旧的全文本子串查会直接放行。
+    assert guard in mutated
+    with pytest.raises(ConfigError, match="源站头守卫"):
+        validate_caddyfile(mutated, state=state)
+
+
+def test_validate_caddyfile_rejects_a_disabled_token_guard() -> None:
+    """`&& false` 把 403 守卫短路成永不触发：子串查会放行，整行相等必须拒绝。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    guard = _token_guard_text()
+    assert content.count(guard) == 1
+    disabled = content.replace(guard, f"{guard} && false")
+    with pytest.raises(ConfigError, match="订阅鉴权守卫"):
+        validate_caddyfile(disabled, state=state)
+    # 同一个缺口也能用「多一个后门 Token」打开：白名单不再是渲染期那一份。
+    backdoor = content.replace(
+        f"'{_TOKEN_BOB}']", f"'{_TOKEN_BOB}','backdoor-token']"
+    )
+    with pytest.raises(ConfigError, match="订阅鉴权守卫"):
+        validate_caddyfile(backdoor, state=state)
+
+
+def test_validate_caddyfile_rejects_a_duplicate_origin_guard_handle() -> None:
+    """在守卫块之前多塞一个同名空 handle，请求会先被它命中、跳过源站头校验。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    lines = content.splitlines(keepends=True)
+    guard_start, _ = _handle_block_span(lines, "@easy_x_valid_origin")
+    rogue_guard = ["\t\thandle @easy_x_valid_origin {\n", "\t\t}\n"]
+    duplicated_guard = "".join([*lines[:guard_start], *rogue_guard, *lines[guard_start:]])
+    assert duplicated_guard.count("handle @easy_x_valid_origin {") == 2
+    assert duplicated_guard.count("{") == duplicated_guard.count("}")
+    with pytest.raises(ConfigError, match="受保护站点的 route 下必须恰有一个"):
+        validate_caddyfile(duplicated_guard, state=state)
+
+
+def test_validate_caddyfile_rejects_a_duplicate_guard_handle() -> None:
+    """在守卫块之前多塞一份同名 handle，请求会先被它命中。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    lines = content.splitlines(keepends=True)
+    guard_start, _ = _handle_block_span(lines, "@easy_x_valid_origin")
+    rogue_sub = ["\t\thandle @easy_x_sub {\n", "\t\t\tfile_server\n", "\t\t}\n"]
+    duplicated_sub = "".join([*lines[:guard_start], *rogue_sub, *lines[guard_start:]])
+    assert duplicated_sub.count("handle @easy_x_sub {") == 2
+    assert duplicated_sub.count("{") == duplicated_sub.count("}")
+    # handle 闭集是多重集合比较：守卫/订阅/代理三处同名块的计数都没变也要拦住。
+    with pytest.raises(ConfigError, match="handle 块必须恰是本拓扑预期"):
+        validate_caddyfile(duplicated_sub, state=state)
+    rogue_vless = ["\t\thandle @easy_x_vless {\n", "\t\t\trespond 503\n", "\t\t}\n"]
+    duplicated_vless = "".join([*lines[:guard_start], *rogue_vless, *lines[guard_start:]])
+    assert duplicated_vless.count("handle @easy_x_vless {") == 2
+    with pytest.raises(ConfigError, match="handle 块必须恰是本拓扑预期"):
+        validate_caddyfile(duplicated_vless, state=state)
+
+
+def test_validate_caddyfile_rejects_an_appended_site() -> None:
+    """追加的站点：`:80 { file_server }` 一个关键字都不重复，只能靠顶层站点闭集拦住。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    for extra in (
+        # P0-4：没有 reverse_proxy、没有同名 handle，旧的计数/子串断言全都看不见它。
+        ":80 {\n\tfile_server\n}\n",
+        "https://evil.example.com:443 {\n\treverse_proxy 127.0.0.1:10086\n}\n",
+    ):
+        appended = content + extra
+        with pytest.raises(ConfigError, match="顶层站点"):
+            validate_caddyfile(appended, state=state)
+
+
+def test_validate_caddyfile_rejects_a_bind_hidden_in_a_comment() -> None:
+    """回环绑定按站点校验：站点 2 的 bind 换成站点 1 的注释行，总数不变也要拒绝。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    bind = "\tbind 127.0.0.1\n"
+    second_site = "https://node.example.com:9443 {"
+    head, _, tail = content.partition(second_site)
+    assert bind in head and bind in tail
+    mutated = (
+        head.replace(bind, f"\t# bind 127.0.0.1\n{bind}", 1)
+        + second_site
+        + tail.replace(bind, "", 1)
+    )
+    # `bind 127.0.0.1` 的出现次数与原来一样，只有归属变了。
+    assert mutated.count("bind 127.0.0.1") == content.count("bind 127.0.0.1")
+    assert mutated.count("{") == mutated.count("}")
+    with pytest.raises(ConfigError, match="回环绑定"):
+        validate_caddyfile(mutated, state=state)
+
+
+def test_validate_caddyfile_accepts_a_download_name_that_reads_like_file_server() -> None:
+    """`sub_download_name` 允许下划线：叫 `file_server` 时块里会出现 `filename=file_server`。"""
+    state = replace(_state("reality-cloudflare"), sub_download_name="file_server")
+    content = render_caddyfile(state, _caddy_paths())
+    assert 'filename=file_server"' in content
+    validate_caddyfile(content, state=state)
+
+
+def _without_line(content: str, line: str) -> str:
+    """``content`` minus the one line that equals ``line`` once indentation is dropped."""
+    lines = content.splitlines(keepends=True)
+    kept = [entry for entry in lines if entry.strip() != line]
+    assert len(kept) == len(lines) - 1, f"期望恰好一行：{line}"
+    return "".join(kept)
+
+
+def test_validate_caddyfile_rejects_a_missing_token_denial_response() -> None:
+    """matcher 定义本身不拦截任何请求：少了 403 响应，Token 白名单就只剩门牌号。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    assert content.count("respond @easy_x_sub_denied 403") == 1
+    with pytest.raises(ConfigError, match="Token 校验"):
+        validate_caddyfile(
+            _without_line(content, "respond @easy_x_sub_denied 403"), state=state
+        )
+    # 改成放行状态码同样是拆掉守卫：整行不再逐字等于渲染期那一行。
+    with pytest.raises(ConfigError, match="Token 校验"):
+        validate_caddyfile(
+            content.replace("respond @easy_x_sub_denied 403", "respond @easy_x_sub_denied 200"),
+            state=state,
+        )
+
+
+def test_validate_caddyfile_rejects_a_missing_bad_method_response() -> None:
+    """少了 405 响应，非 GET/HEAD 请求会越过方法限制直接落到订阅分发上。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    assert content.count("respond @easy_x_sub_bad_method 405") == 1
+    with pytest.raises(ConfigError, match="GET/HEAD"):
+        validate_caddyfile(
+            _without_line(content, "respond @easy_x_sub_bad_method 405"), state=state
+        )
+
+
+def test_validate_caddyfile_rejects_a_token_denial_after_file_server() -> None:
+    """`route` 保序：403 排到 file_server 之后永远不会执行，等于放行全部 Token。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    lines = content.splitlines(keepends=True)
+    start, end = _handle_block_span(lines, "@easy_x_sub")
+    denied = next(
+        index
+        for index in range(start, end)
+        if lines[index].strip() == "respond @easy_x_sub_denied 403"
+    )
+    file_server = next(
+        index for index in range(start, end) if lines[index].strip() == "file_server"
+    )
+    assert denied < file_server, "403 本应排在 file_server 之前"
+    mutated = "".join(
+        [
+            *lines[:denied],
+            *lines[denied + 1 : file_server + 1],
+            lines[denied],
+            *lines[file_server + 1 :],
+        ]
+    )
+    assert mutated.count("respond @easy_x_sub_denied 403") == 1
+    assert mutated.count("{") == content.count("{")
+    with pytest.raises(ConfigError, match="file_server"):
+        validate_caddyfile(mutated, state=state)
+
+
+def test_validate_caddyfile_rejects_a_wildcard_subscription_path() -> None:
+    """`@easy_x_sub path /*` 把订阅路径放成通配：matcher 不再逐字等于渲染期那一行。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    mutated = content.replace("@easy_x_sub path /subscribe /sub", "@easy_x_sub path /*")
+    assert mutated != content and "@easy_x_sub path /subscribe /sub" not in mutated
+    with pytest.raises(ConfigError, match="订阅路径 matcher"):
+        validate_caddyfile(mutated, state=state)
+
+
+def test_validate_caddyfile_rejects_a_structural_directive_with_extra_whitespace() -> None:
+    """`handle  @easy_x_valid_origin {`（双空格）是多一个空格的同一份指令。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    lines = content.splitlines(keepends=True)
+    guard_start, _ = _handle_block_span(lines, "@easy_x_valid_origin")
+    rogue = ["\t\thandle  @easy_x_valid_origin {\n", "\t\t}\n"]
+    mutated = "".join([*lines[:guard_start], *rogue, *lines[guard_start:]])
+    # 单空格字面量的出现次数没变，只有按 token 比较才看得见这份副本。
+    assert mutated.count("handle @easy_x_valid_origin {") == 1
+    assert mutated.count("{") == mutated.count("}")
+    with pytest.raises(ConfigError, match="受保护站点的 route 下必须恰有一个"):
+        validate_caddyfile(mutated, state=state)
+
+
+def test_validate_caddyfile_rejects_a_file_server_variant_in_the_unavailable_state() -> None:
+    """`file_server browse` 还是 file_server：整行相等会漏掉带参数/块写法的变体。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths(), subscription_ok=False)
+    validate_caddyfile(content, state=state, subscription_ok=False)
+    lines = content.splitlines(keepends=True)
+    start, end = _handle_block_span(lines, "@easy_x_sub")
+    insert_at = next(
+        index for index in range(start, end) if lines[index].strip() == "respond 503"
+    )
+    mutated = "".join(
+        [*lines[:insert_at], "\t\t\t\t\tfile_server browse\n", *lines[insert_at:]]
+    )
+    assert "file_server browse" in mutated
+    assert mutated.count("{") == mutated.count("}")
+    with pytest.raises(ConfigError, match="file_server"):
+        validate_caddyfile(mutated, state=state, subscription_ok=False)
+
+
+def test_validate_caddyfile_accepts_a_download_name_that_reads_like_the_userinfo_header() -> None:
+    """下载名渲染进 `filename=`：叫 `Subscription-Userinfo` 时按子串判会误杀合法模式。"""
+    state = replace(_state("reality-cloudflare"), sub_download_name="Subscription-Userinfo")
+    content = render_caddyfile(state, _caddy_paths())
+    assert 'filename=Subscription-Userinfo"' in content
+    validate_caddyfile(content, state=state)
+
+
+def test_validate_caddyfile_rejects_a_missing_traffic_userinfo_header() -> None:
+    """流量守卫开启时少了 `header Subscription-Userinfo …`，客户端就看不到当月用量。"""
+    state = _state("reality-cloudfront")
+    assert get_topology(state.protocol).traffic_guard
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    kept = "".join(
+        line
+        for line in content.splitlines(keepends=True)
+        if not line.strip().startswith("header Subscription-Userinfo")
+    )
+    assert len(kept.splitlines()) == len(content.splitlines()) - 1
+    with pytest.raises(ConfigError, match="Subscription-Userinfo"):
+        validate_caddyfile(kept, state=state)
+
+
+@pytest.mark.parametrize("protocol", _TOPOLOGIES)
+@pytest.mark.parametrize("blocked", [False, True])
+@pytest.mark.parametrize("deploy_subscription", [True, False])
+@pytest.mark.parametrize("subscription_ok", [True, False])
+def test_caddyfile_parse_matrix(
+    protocol: str, blocked: bool, deploy_subscription: bool, subscription_ok: bool
+) -> None:
+    """解析器与校验器必须吃得下本仓渲染出的每一个产物：24 份快照 + 阻断/订阅可用性变体。
+
+    解析或校验失败说明解析器 / 闭集常量不够用，要改实现，不是改渲染器。
+    """
+    state = _state(protocol) if deploy_subscription else _no_sub_state(protocol)
+    content = render_caddyfile(
+        state, _caddy_paths(), blocked=blocked, subscription_ok=subscription_ok
+    )
+    nodes = _parse_caddyfile(content)
+    validate_caddyfile(
+        content, state=state, blocked=blocked, subscription_ok=subscription_ok
+    )
+    # 首节点是全局选项块（标签为空、行号 1），其余顶层节点都是站点头。
+    assert nodes[0].label == "" and nodes[0].lineno == 1
+    assert all(node.children for node in nodes)
+    assert all(node.label.startswith("https://") for node in nodes[1:])
+
+
+def test_parse_caddyfile_reports_unbalanced_braces_with_line_numbers() -> None:
+    """解析器是花括号平衡检查的替代品：括号问题必须按行号报出来。"""
+    assert _parse_caddyfile("# 只有注释\n\n") == ()
+    for content, pattern in (
+        ("handle {\n}\n}\n", "第 3 行"),
+        ("https://a.test {\n\thandle {\n", "第 2 行"),
+        ("handle { respond 404 }\n", "第 1 行"),
+    ):
+        with pytest.raises(ConfigError, match=pattern):
+            _parse_caddyfile(content)
+
+
+def test_parse_caddyfile_strips_inline_comments_but_keeps_quoted_hashes() -> None:
+    """`#` 起一个 token 时是注释；引号内的 `#` 是正文，`header X "a#b"` 保持完整。"""
+    nodes = _parse_caddyfile('header X "a#b" # 尾巴\nrespond 200 # respond 503\n')
+    assert [node.text for node in nodes] == ['header X "a#b"', "respond 200"]
+
+
+def test_validate_caddyfile_rejects_a_handle_inserted_before_the_guard() -> None:
+    """P0-1：守卫行前插一个自造 `handle /subscribe { … file_server }` 就绕过源站头与 Token。
+
+    改前：三处同名 handle 各一份、reverse_proxy 一份，所有计数断言都过 → 接受。
+    改后：`handle` 闭集的多重集合多一项 → 拒绝。
+    """
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    lines = content.splitlines(keepends=True)
+    guard_line = next(
+        index for index, line in enumerate(lines) if line.strip() == _origin_guard_text()
+    )
+    rogue = [
+        "\t\thandle /subscribe {\n",
+        "\t\t\troot * /var/lib/easy_x/subscriptions\n",
+        "\t\t\trewrite * /base64.txt\n",
+        "\t\t\tfile_server\n",
+        "\t\t}\n",
+    ]
+    mutated = "".join([*lines[:guard_line], *rogue, *lines[guard_line:]])
+    assert mutated.count("{") == mutated.count("}")
+    with pytest.raises(ConfigError, match="handle 块必须恰是本拓扑预期"):
+        validate_caddyfile(mutated, state=state)
+
+
+def test_validate_caddyfile_rejects_responses_moved_into_a_dead_nested_handle() -> None:
+    """P0-2：两条 respond 挪进订阅块内嵌套的 `handle @never`，永不执行。
+
+    行号依旧在 `file_server` 之前，挨行比较顺序的旧断言完全看不出层级变深了。
+    """
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    lines = content.splitlines(keepends=True)
+    start, end = _handle_block_span(lines, "@easy_x_sub")
+    method_at = next(
+        index
+        for index in range(start, end)
+        if lines[index].strip() == "respond @easy_x_sub_bad_method 405"
+    )
+    denied_at = next(
+        index
+        for index in range(start, end)
+        if lines[index].strip() == "respond @easy_x_sub_denied 403"
+    )
+    dead = [
+        "\t\t\t\t\t@never path /__never__\n",
+        "\t\t\t\t\thandle @never {\n",
+        *lines[method_at : denied_at + 1],
+        "\t\t\t\t\t}\n",
+    ]
+    mutated = "".join([*lines[:method_at], *dead, *lines[denied_at + 1 :]])
+    assert mutated.count("respond @easy_x_sub_denied 403") == 1
+    assert mutated.count("{") == mutated.count("}")
+    with pytest.raises(ConfigError, match="直接子节点"):
+        validate_caddyfile(mutated, state=state)
+
+
+def test_validate_caddyfile_rejects_a_rewritten_bad_method_matcher() -> None:
+    """P0-3：`@easy_x_sub_bad_method` 改成 `path /__never__`，405 永不触发。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    mutated = content.replace(
+        "@easy_x_sub_bad_method not method GET HEAD",
+        "@easy_x_sub_bad_method path /__never__",
+    )
+    assert mutated != content
+    assert "respond @easy_x_sub_bad_method 405" in mutated
+    with pytest.raises(ConfigError, match="订阅方法 matcher"):
+        validate_caddyfile(mutated, state=state)
+
+
+def test_validate_caddyfile_rejects_an_inline_comment_disguising_a_response() -> None:
+    """P0-5：`respond 200 # respond 503` 能骗过 `"…" in content` 这类子串断言。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths(), subscription_ok=False)
+    validate_caddyfile(content, state=state, subscription_ok=False)
+    assert content.count("respond 503") == 1
+    mutated = content.replace("respond 503", "respond 200 # respond 503")
+    assert "respond 200 # respond 503" in mutated
+    with pytest.raises(ConfigError, match="503"):
+        validate_caddyfile(mutated, state=state, subscription_ok=False)
+
+
+def test_validate_caddyfile_rejects_a_public_bind_with_extra_whitespace() -> None:
+    """P0-6：`bind  0.0.0.0`（双空格）不是 `bind 0.0.0.0` 的子串，却是同一份公网监听。"""
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    bind = "\tbind 127.0.0.1\n"
+    assert content.count(bind) == 2
+    mutated = content.replace(bind, f"{bind}\tbind  0.0.0.0\n")
+    assert "bind  0.0.0.0" in mutated and "bind 0.0.0.0" not in mutated
+    with pytest.raises(ConfigError, match="回环绑定"):
+        validate_caddyfile(mutated, state=state)
 
 
 @pytest.mark.parametrize("protocol", _TOPOLOGIES)
@@ -432,53 +1118,19 @@ def test_caddyfile_requires_split_cert_for_split_le_topology() -> None:
         render_caddyfile(_state("reality-cloudflare"), paths)
 
 
-def test_caddyfile_validation_rejects_missing_guards() -> None:
-    state = _state("reality-cloudfront")
-    content = render_caddyfile(state, _caddy_paths())
-    without_auth = content.replace("respond @easy_x_sub_denied 403", "respond 418")
-    with pytest.raises(ConfigError):
-        validate_caddyfile(without_auth, state=state)
-    without_method = content.replace("respond @easy_x_sub_bad_method 405", "respond 418")
-    with pytest.raises(ConfigError):
-        validate_caddyfile(without_method, state=state)
-    without_token = content.replace(f",'{_TOKEN_BOB}'", "")
-    with pytest.raises(ConfigError):
-        validate_caddyfile(without_token, state=state)
-
-
 @pytest.mark.parametrize("protocol", _TOPOLOGIES)
-def test_subscription_bundle_has_six_products(protocol: str) -> None:
+def test_subscription_bundle_has_four_products(protocol: str) -> None:
     bundle = _bundle(protocol)
     assert set(bundle.files) == {
         "base64.txt",
         "base64-all.txt",
         "mihomo.yaml",
         "mihomo-all.yaml",
-        "singbox.json",
-        "singbox-all.json",
     }
-    default_sb = json.loads(bundle.files["singbox.json"].decode("utf-8"))
-    validate_singbox_client_config(default_sb)
-    proxy_group = next(o for o in default_sb["outbounds"] if o["tag"] == "PROXY")
-    if protocol == "reality-cloudfront":
-        assert "edge-自动选优" in proxy_group["outbounds"]
-        urltest = next(o for o in default_sb["outbounds"] if o["tag"] == "edge-自动选优")
-        assert urltest["type"] == "urltest"
-        assert urltest["outbounds"] == [
-            "edge-Static",
-            "edge-Assets",
-            "edge-Edge",
-            "edge-Docs",
-            "edge-CLI",
-            "edge-IP-Ranges",
-        ]
-        cdn_out = next(o for o in default_sb["outbounds"] if o["tag"] == "edge-Static")
-        assert cdn_out["server"] == "d1.awsstatic.com"
-        assert cdn_out["transport"] == {
-            "type": "ws",
-            "path": "/edge",
-            "headers": {"Host": "sub.example.com"},
-        }
+    assert not [name for name in bundle.files if name.startswith("singbox")]
+    mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
+    assert "# EASY_X_PROXY_NODE" not in mihomo
+    assert "proxy-groups:" in mihomo
 
 
 def test_subscription_base64_order_and_external_contract() -> None:
@@ -520,9 +1172,7 @@ def test_fixed_edge_node_names_do_not_repeat_a_provider_token() -> None:
     # 前缀常被写成「🇺🇸AWS」这类带厂商标记的名字：标签不应再叠一次 AWS/CF。
     state = replace(_state("reality-cloudfront"), cf_node_prefix="🇺🇸AWS")
     bundle = render_subscription_bundle(
-        state,
-        mihomo_template=_template("mihomo.yaml"),
-        singbox_template=_template("singbox.json"),
+        state, mihomo_template=_template("mihomo.yaml")
     )
     mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
     groups = mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
@@ -562,8 +1212,32 @@ def test_subscription_mihomo_external_nodes() -> None:
     assert '        - "reality-ext"' in proxy_groups
     assert '  - name: "edge-Shopify"' in proxies_section
     assert '    server: "shops.myshopify.com"' in proxies_section
-    assert "      v2ray-http-upgrade: true" in proxies_section
+    # 模式 4 的 CDN 链路已升级为 XHTTP：Mihomo 必须下发 h2 + reuse-settings。
+    assert "    network: xhttp" in proxies_section
+    assert "      reuse-settings:" in proxies_section
+    assert "v2ray-http-upgrade" not in proxies_section
     assert '  - name: "opt-reality-ext"' not in mihomo
+    # 外部 xhttp 节点必须整块走 _xhttp_product 的 Mihomo 分支：断言落在它自己的块范围内，
+    # 免得被 6 个固定边缘域节点的同名字段顶替。
+    proxy_blocks = {
+        block.split("\n", 1)[0].strip('"'): block
+        for block in proxies_section.split("\n  - name: ")[1:]
+    }
+    assert "xhttp-ext" in proxy_blocks
+    xhttp_block = proxy_blocks["xhttp-ext"]
+    for line in (
+        "    type: vless",
+        "    network: xhttp",
+        # VlessXhttpNode.udp 默认 True，udp 为真时才会追加 packet-encoding: xudp。
+        "    udp: true",
+        "    packet-encoding: xudp",
+        "    xhttp-opts:",
+        '      host: "x.example.com"',
+        '      path: "/xhttp"',
+        '      mode: "stream-up"',
+        '      uplink-http-method: "POST"',
+    ):
+        assert line in xhttp_block
     all_mihomo = bundle.files["mihomo-all.yaml"].decode("utf-8")
     assert '  - name: "opt-reality-ext"' in all_mihomo
     decoded = base64.b64decode(bundle.files["base64.txt"]).decode("utf-8")
@@ -673,9 +1347,7 @@ def test_subscription_cdn_modes_render_the_fixed_edge_pool(
         ),
     )
     custom_bundle = render_subscription_bundle(
-        custom_state,
-        mihomo_template=_template("mihomo.yaml"),
-        singbox_template=_template("singbox.json"),
+        custom_state, mihomo_template=_template("mihomo.yaml")
     )
     custom_mihomo = custom_bundle.files["mihomo.yaml"].decode("utf-8")
     custom_groups = custom_mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
@@ -685,27 +1357,10 @@ def test_subscription_cdn_modes_render_the_fixed_edge_pool(
     assert f'        - "{custom_auto}"' in custom_groups
     assert '    - name: "edge-负载均衡"' not in custom_groups
     assert '    - name: "edge-自动选优"' not in custom_groups
-    custom_sb = json.loads(custom_bundle.files["singbox.json"].decode("utf-8"))
-    validate_singbox_client_config(custom_sb)
-    custom_proxy = next(o for o in custom_sb["outbounds"] if o["tag"] == "PROXY")
-    custom_urltest = next(o for o in custom_sb["outbounds"] if o["type"] == "urltest")
-    # sing-box 侧只有一个 urltest 组，组名同样继承 <CDN 名称>-自动选优。
-    assert custom_proxy["outbounds"] == [
-        *(["direct-node"] if has_direct else []),
-        custom_auto,
-        "reality-ext",
-    ]
-    assert custom_urltest["tag"] == custom_auto
-    assert custom_urltest["outbounds"] == fixed_names
     for name in ("mihomo.yaml", "mihomo-all.yaml"):
         text = custom_bundle.files[name].decode("utf-8")
         assert f'    - name: "{custom_lb}"' in text
         assert f'    - name: "{custom_auto}"' in text
-    for name in ("singbox.json", "singbox-all.json"):
-        doc = json.loads(custom_bundle.files[name].decode("utf-8"))
-        assert [o.get("tag") for o in doc["outbounds"] if o.get("type") == "urltest"] == [
-            custom_auto
-        ]
 
 
 def test_subscription_normalizes_a_type_suffixed_cdn_group_name() -> None:
@@ -717,17 +1372,12 @@ def test_subscription_normalizes_a_type_suffixed_cdn_group_name() -> None:
         ),
     )
     bundle = render_subscription_bundle(
-        state,
-        mihomo_template=_template("mihomo.yaml"),
-        singbox_template=_template("singbox.json"),
+        state, mihomo_template=_template("mihomo.yaml")
     )
     mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
     assert '    - name: "🇺🇸AWS-负载均衡"' in mihomo
     assert '    - name: "🇺🇸AWS-自动选优"' in mihomo
     assert "🇺🇸AWS-均载" not in mihomo
-    singbox = json.loads(bundle.files["singbox.json"].decode("utf-8"))
-    urltest = next(o for o in singbox["outbounds"] if o["type"] == "urltest")
-    assert urltest["tag"] == "🇺🇸AWS-自动选优"
 
 
 def test_subscription_mihomo_template_is_unified_low_memory() -> None:
@@ -796,40 +1446,31 @@ def test_mihomo_template_domain_patterns_reject_partial_wildcards() -> None:
 
 def test_subscription_rejects_broken_templates() -> None:
     template = _template("mihomo.yaml")
-    sb_template = _template("singbox.json")
     with pytest.raises(ConfigError):
         render_subscription_bundle(
             _state("reality-cloudfront"),
             mihomo_template=template.replace("# EASY_X_PROXY_GROUP", ""),
-            singbox_template=sb_template,
         )
     duplicated = template.replace(
         "# EASY_X_PROXY_GROUP", "# EASY_X_PROXY_GROUP\n# EASY_X_PROXY_GROUP"
     )
     with pytest.raises(ConfigError):
         render_subscription_bundle(
-            _state("reality-cloudfront"),
-            mihomo_template=duplicated,
-            singbox_template=sb_template,
+            _state("reality-cloudfront"), mihomo_template=duplicated
         )
 
 
 def test_subscription_rejects_secret_leaks() -> None:
-    sb_template = _template("singbox.json")
     polluted = _template("mihomo.yaml") + f"\n# {_ORIGIN_SECRET}\n"
     with pytest.raises(ConfigError) as error:
         render_subscription_bundle(
-            _state("reality-cloudfront"),
-            mihomo_template=polluted,
-            singbox_template=sb_template,
+            _state("reality-cloudfront"), mihomo_template=polluted
         )
     assert _ORIGIN_SECRET not in str(error.value)
     leaked_reality = _template("mihomo.yaml") + f"\n# {_REALITY_PRIVATE_KEY}\n"
     with pytest.raises(ConfigError):
         render_subscription_bundle(
-            _state("reality-cloudflare"),
-            mihomo_template=leaked_reality,
-            singbox_template=sb_template,
+            _state("reality-cloudflare"), mihomo_template=leaked_reality
         )
 
 
@@ -901,48 +1542,6 @@ def test_camouflage_rejects_residual_placeholders() -> None:
         )
 
 
-def _normalized(content: str) -> str:
-    return " ".join(line.strip() for line in content.splitlines() if line.strip())
-
-
-def test_caddyfile_subscription_dispatch_structure() -> None:
-    state = _state("reality-cloudfront")
-    content = render_caddyfile(state, _caddy_paths())
-    normalized = _normalized(content)
-    assert "handle @easy_x_sub_all { handle @easy_x_sub_all" not in normalized
-    assert (
-        "handle @easy_x_sub_all { rewrite * /mihomo-all.yaml } "
-        "handle { rewrite * /mihomo.yaml }"
-    ) in normalized
-    assert (
-        "handle @easy_x_sub_all { rewrite * /base64-all.txt } "
-        "handle { rewrite * /base64.txt } file_server"
-    ) in normalized
-    assert "@easy_x_sub_base64_flag { handle @easy_x_sub_all" in normalized
-
-
-def test_caddyfile_validation_rejects_broken_dispatch() -> None:
-    state = _state("reality-cloudfront")
-    content = render_caddyfile(state, _caddy_paths())
-    without_mihomo_fallback = content.replace("rewrite * /mihomo.yaml", "respond 404")
-    with pytest.raises(ConfigError):
-        validate_caddyfile(without_mihomo_fallback, state=state)
-    nested_all = content.replace(
-        "rewrite * /base64-all.txt",
-        "handle @easy_x_sub_all { rewrite * /base64-all.txt }",
-    )
-    with pytest.raises(ConfigError):
-        validate_caddyfile(nested_all, state=state)
-    swapped_camo = content.replace(
-        "\t\t\thandle @easy_x_camo_bad_method {\n\t\t\t\trespond 405\n\t\t\t}\n"
-        "\t\t\thandle {\n\t\t\t\trespond 404\n\t\t\t}",
-        "\t\t\thandle {\n\t\t\t\trespond 404\n\t\t\t}\n"
-        "\t\t\thandle @easy_x_camo_bad_method {\n\t\t\t\trespond 405\n\t\t\t}",
-    )
-    with pytest.raises(ConfigError, match="伪装站兜底 404"):
-        validate_caddyfile(swapped_camo, state=state)
-
-
 def test_camouflage_h1_matches_the_seeded_title_without_placeholders() -> None:
     template = _template("camouflage-status.html")
     titles = set()
@@ -976,9 +1575,9 @@ def test_local_mihomo_nodes_carry_the_full_shared_schema(protocol: str) -> None:
     spec = get_topology(protocol)
     blocks: list[str] = []
     if spec.direct_reality:
-        blocks.append(build_mihomo_singbox_reality_yaml(state))
+        blocks.append(build_mihomo_xray_reality_yaml(state))
     if spec.cdn_provider != "none":
-        blocks.append(build_mihomo_singbox_cdn_yaml(state))
+        blocks.append(build_mihomo_xray_cdn_yaml(state))
     assert blocks
     for block in blocks:
         assert "    network: " in block
@@ -989,15 +1588,15 @@ def test_local_mihomo_nodes_carry_the_full_shared_schema(protocol: str) -> None:
 def test_no_cdn_topology_has_no_cdn_products() -> None:
     state = _state("reality")
     with pytest.raises(ConfigError):
-        build_singbox_cdn_uri(state)
+        build_xray_cdn_uri(state)
     with pytest.raises(ConfigError):
-        build_mihomo_singbox_cdn_yaml(state)
+        build_mihomo_xray_cdn_yaml(state)
     bundle = _bundle("reality")
     decoded = base64.b64decode(bundle.files["base64.txt"]).decode("utf-8").splitlines()
     assert [uri.split("#", 1)[1] for uri in decoded][:2] == ["direct-node", "reality-ext"]
     mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
     assert '  - name: "edge"' not in mihomo
-    config = render_singbox_server_config(state)
+    config = render_xray_server_config(state)
     inbounds = config["inbounds"]
     assert isinstance(inbounds, list)
     assert [inbound["tag"] for inbound in inbounds] == ["vless-reality-in"]
@@ -1025,79 +1624,47 @@ def test_subscription_rejects_a_secret_hidden_in_the_base64_product() -> None:
         ),
     )
     with pytest.raises(ConfigError):
-        render_subscription_bundle(
-            polluted,
-            mihomo_template=_template("mihomo.yaml"),
-            singbox_template=_template("singbox.json"),
-        )
+        render_subscription_bundle(polluted, mihomo_template=_template("mihomo.yaml"))
 
 
-def test_reality_cloudflare_singbox_server_uris_subscription_and_caddy() -> None:
-    kp = parse_singbox_reality_keypair_output(
-        f"PrivateKey: {'a' * 43}\nPublicKey: {_PBK}\n"
+def test_reality_cloudflare_xray_server_uris_subscription_and_caddy() -> None:
+    kp = parse_xray_x25519_output(
+        f"PrivateKey: {_SAMPLE_PRIVATE_KEY}\nPassword: {_SAMPLE_PUBLIC_KEY}\n"
     )
-    assert kp.public_key == _PBK
+    assert kp.public_key == _SAMPLE_PUBLIC_KEY
     state = _state("reality-cloudflare")
     spec = get_topology(state.protocol)
     assert spec.mode_number == 4
-    assert spec.proxy_core == "sing-box"
-    assert spec.cdn_transport == "httpupgrade"
-    server_cfg = render_singbox_server_config(state)
-    validate_singbox_server_config(server_cfg, spec=spec)
-    validate_singbox_server_config(
-        render_singbox_server_config(state, blocked=True), spec=spec, blocked=True
+    assert spec.proxy_core == "xray"
+    assert spec.cdn_transport == "xhttp"
+    server_cfg = render_xray_server_config(state)
+    validate_xray_server_config(server_cfg, state=state, spec=spec)
+    validate_xray_server_config(
+        render_xray_server_config(state, blocked=True), state=state, spec=spec, blocked=True
     )
-    assert "security=reality" in build_singbox_reality_uri(state)
-    cdn_uri = build_singbox_cdn_uri(state)
-    assert "type=httpupgrade" in cdn_uri and "alpn=http%2F1.1" in cdn_uri
-    assert "support-x25519mlkem768" not in build_mihomo_singbox_reality_yaml(state)
-    cdn_yaml = build_mihomo_singbox_cdn_yaml(state)
-    assert "v2ray-http-upgrade: true" in cdn_yaml and "- http/1.1" in cdn_yaml
-    mihomo_tpl = _template("mihomo.yaml")
-    singbox_tpl = _template("singbox.json")
+    assert "security=reality" in build_xray_reality_uri(state)
+    cdn_uri = build_xray_cdn_uri(state)
+    assert "type=xhttp" in cdn_uri and "alpn=h2" in cdn_uri
+    assert "support-x25519mlkem768" not in build_mihomo_xray_reality_yaml(state)
+    cdn_yaml = build_mihomo_xray_cdn_yaml(state)
+    assert "    network: xhttp" in cdn_yaml and "      - h2" in cdn_yaml
     bundle = render_subscription_bundle(
-        state, mihomo_template=mihomo_tpl, singbox_template=singbox_tpl
+        state, mihomo_template=_template("mihomo.yaml")
     )
     assert set(bundle.files) == {
         "base64.txt",
         "base64-all.txt",
         "mihomo.yaml",
         "mihomo-all.yaml",
-        "singbox.json",
-        "singbox-all.json",
     }
-    assert ("xhttp-ext", "xhttp 传输") in bundle.excluded_singbox_nodes
-    assert ("legacy-ext", "客户端指纹不受支持") in bundle.excluded_singbox_nodes
-    default_sb = json.loads(bundle.files["singbox.json"].decode("utf-8"))
-    all_sb = json.loads(bundle.files["singbox-all.json"].decode("utf-8"))
-    validate_singbox_client_config(default_sb)
-    validate_singbox_client_config(all_sb)
-    urltest = next(o for o in default_sb["outbounds"] if o["type"] == "urltest")
-    assert (
-        urltest["interval"] == "5m"
-        and urltest["tolerance"] == 30
-        and urltest["idle_timeout"] == "14m"
-    )
-    assert default_sb["route"]["default_domain_resolver"] == "dns-cn"
-    assert all(s["tag"] != "dns-dnspod" for s in default_sb["dns"]["servers"])
-    assert len(urltest["outbounds"]) == 6
-    assert "opt-reality-ext" not in [o["tag"] for o in default_sb["outbounds"]]
-    assert "opt-reality-ext" in [o["tag"] for o in all_sb["outbounds"]]
-    fakeip_cidr = next(
-        s["inet4_range"] for s in default_sb["dns"]["servers"] if s["type"] == "fakeip"
-    )
-    tun_cidrs = next(i["address"] for i in default_sb["inbounds"] if i["tag"] == "tun-in")
-    fakeip_net = ipaddress.ip_network(fakeip_cidr, strict=False)
-    for addr in tun_cidrs:
-        assert not fakeip_net.overlaps(ipaddress.ip_network(addr, strict=False))
-    mihomo_range = re.search(r"^\s*fake-ip-range:\s*([^\s#]+)", mihomo_tpl, re.M)
-    assert mihomo_range is not None
-    assert not fakeip_net.overlaps(ipaddress.ip_network(mihomo_range.group(1), strict=False))
     caddy = render_caddyfile(state, _caddy_paths())
     validate_caddyfile(caddy, state=state)
-    assert "/singbox.json" in caddy and "/singbox-all.json" in caddy
-    assert "startsWith('sfa (sing-box ')" in caddy
-    assert "h2c://" not in caddy and "reverse_proxy 127.0.0.1:10086" in caddy
+    assert "/singbox.json" not in caddy
+    assert "/singbox-all.json" not in caddy
+    assert "sing-box" not in caddy
+    assert "h2c://127.0.0.1:10086" in caddy
+    assert "flush_interval -1" in caddy
+    assert "/mihomo.yaml" in caddy and "/base64.txt" in caddy
 
 
 @pytest.mark.parametrize("blocked", [False, True])
@@ -1112,13 +1679,15 @@ def test_reality_cloudflare_caddyfile_matrix_and_without_subscription(
     validate_caddyfile(
         content, state=state, blocked=blocked, subscription_ok=subscription_ok
     )
-    assert ("reverse_proxy 127.0.0.1:10086" in content) is (not blocked)
-    assert "h2c://" not in content
+    assert ("reverse_proxy" in content) is (not blocked)
+    assert ("h2c://" in content) is (not blocked)
+    assert ("flush_interval -1" in content) is (not blocked)
+    assert "/singbox.json" not in content
     if subscription_ok:
-        assert "/singbox.json" in content
-        assert "/singbox-all.json" in content
+        assert "/mihomo.yaml" in content
+        assert "/base64.txt" in content
     else:
-        assert "/singbox.json" not in content
+        assert "/mihomo.yaml" not in content
 
     no_sub = _no_sub_state("reality-cloudflare")
     no_sub_caddy = render_caddyfile(no_sub, _caddy_paths(), blocked=blocked)
@@ -1128,35 +1697,197 @@ def test_reality_cloudflare_caddyfile_matrix_and_without_subscription(
     assert no_sub_caddy.count("bind 127.0.0.1") == 2
 
 
-def test_singbox_server_validation_rejects_tampering() -> None:
+def test_validate_xray_server_config_rejects_tampering() -> None:
     spec = get_topology("reality-cloudflare")
     state = _state("reality-cloudflare")
     # 服务端上游必须钉死在海外单源：客户端用阿里 DoH，两端不得统一。
-    pinned = render_singbox_server_config(state)
-    assert pinned["dns"] == {
-        "servers": [{"type": "udp", "tag": "easy_x-ipv4-primary", "server": "8.8.8.8"}],
-        "strategy": "ipv4_only",
-    }
-    pinned_route = pinned["route"]
-    assert isinstance(pinned_route, dict)
-    assert pinned_route["default_domain_resolver"] == "easy_x-ipv4-primary"
-    bad_dns = render_singbox_server_config(state)
-    bad_dns["dns"] = {"servers": [{"type": "udp", "server": "8.8.8.8"}], "strategy": "prefer_ipv4"}
+    pinned = render_xray_server_config(state)
+    assert pinned["dns"] == {"servers": ["8.8.8.8"], "queryStrategy": "UseIPv4"}
+    domestic_dns = render_xray_server_config(state)
+    domestic_dns["dns"] = {"servers": ["223.5.5.5"], "queryStrategy": "UseIPv4"}
     with pytest.raises(ConfigError):
-        validate_singbox_server_config(bad_dns, spec=spec)
-    bad_route = render_singbox_server_config(state)
-    route = bad_route["route"]
-    assert isinstance(route, dict)
-    route["rules"] = [{"ip_is_private": True, "action": "reject"}]
+        validate_xray_server_config(domestic_dns, state=state, spec=spec)
+    ipv6_dns = render_xray_server_config(state)
+    ipv6_dns["dns"] = {"servers": ["8.8.8.8"], "queryStrategy": "UseIPv6"}
     with pytest.raises(ConfigError):
-        validate_singbox_server_config(bad_route, spec=spec)
-    # 服务端上游不得换成国内 DoH：客户端用 223.5.5.5，服务端必须留在海外出口（ECS 就近调度）。
-    domestic_dns = render_singbox_server_config(state)
-    dns_section = domestic_dns["dns"]
-    assert isinstance(dns_section, dict)
-    upstream_servers = dns_section["servers"]
-    assert isinstance(upstream_servers, list)
-    upstream_servers[0]["type"] = "https"
-    upstream_servers[0]["server"] = "223.5.5.5"
+        validate_xray_server_config(ipv6_dns, state=state, spec=spec)
+
+    no_ssrf = render_xray_server_config(state)
+    routing = no_ssrf["routing"]
+    assert isinstance(routing, dict)
+    routing["rules"] = []
     with pytest.raises(ConfigError):
-        validate_singbox_server_config(domestic_dns, spec=spec)
+        validate_xray_server_config(no_ssrf, state=state, spec=spec)
+    # 只留 IPv4 私网段时，IPv6 里内嵌 IPv4 的映射字面量会绕过黑洞规则。
+    ipv4_only = render_xray_server_config(state)
+    routing = ipv4_only["routing"]
+    assert isinstance(routing, dict)
+    routing["rules"] = [
+        {"type": "field", "ip": list(PRIVATE_IPV4_CIDRS), "outboundTag": "easy_x-block"}
+    ]
+    with pytest.raises(ConfigError) as ipv6_missing:
+        validate_xray_server_config(ipv4_only, state=state, spec=spec)
+    assert "IPv6" in str(ipv6_missing.value)
+
+    # Use* 系列解析失败会回落到系统解析器，把 SSRF 黑洞打开一个口子。
+    weak_strategy = render_xray_server_config(state)
+    outbounds = weak_strategy["outbounds"]
+    assert isinstance(outbounds, list)
+    outbounds[0]["streamSettings"]["sockopt"]["domainStrategy"] = "UseIPv4"
+    with pytest.raises(ConfigError) as fallback:
+        validate_xray_server_config(weak_strategy, state=state, spec=spec)
+    assert "ForceIPv4" in str(fallback.value)
+
+    flow_on_cdn = render_xray_server_config(state)
+    cdn = _inbound(flow_on_cdn, "vless-cdn-in")
+    cdn["settings"]["clients"][0]["flow"] = "xtls-rprx-vision"
+    with pytest.raises(ConfigError):
+        validate_xray_server_config(flow_on_cdn, state=state, spec=spec)
+
+    wide_time_window = render_xray_server_config(state)
+    reality = _inbound(wide_time_window, "vless-reality-in")
+    reality["streamSettings"]["realitySettings"]["maxTimeDiff"] = 600000
+    with pytest.raises(ConfigError):
+        validate_xray_server_config(wide_time_window, state=state, spec=spec)
+
+    # 多出 port 就把「所有私网目标」的黑洞收窄成 443，SSRF 防护漏一大半。
+    narrowed_blackhole = render_xray_server_config(state)
+    routing = narrowed_blackhole["routing"]
+    assert isinstance(routing, dict)
+    rules = routing["rules"]
+    assert isinstance(rules, list)
+    rules[0]["port"] = "443"
+    with pytest.raises(ConfigError, match="outboundTag"):
+        validate_xray_server_config(narrowed_blackhole, state=state, spec=spec)
+
+    # IPIfNonMatch 下第一遍只匹配非 IP 条件：附一条 network=tcp 规则在域名解析之前就命中
+    # 直连出口，私网黑洞根本没机会生效。
+    extra_rule = render_xray_server_config(state)
+    routing = extra_rule["routing"]
+    assert isinstance(routing, dict)
+    appended = routing["rules"]
+    assert isinstance(appended, list)
+    appended.append({"type": "field", "network": "tcp", "outboundTag": "easy_x-direct"})
+    with pytest.raises(ConfigError, match="routing.rules 必须恰好一条"):
+        validate_xray_server_config(extra_rule, state=state, spec=spec)
+
+
+def test_validate_xray_server_config_rejects_outbound_and_routing_extras() -> None:
+    """出站多一个字段、黑洞网段多一段就够绕开 SSRF 黑洞或改掉拨号目标。"""
+    state = _state("reality-cloudflare")
+    spec = get_topology("reality-cloudflare")
+    pristine = render_xray_server_config(state)
+    validate_xray_server_config(pristine, state=state, spec=spec)
+
+    def mapping_list(value: object) -> list[dict[str, object]]:
+        assert isinstance(value, list)
+        return [_mapping(item) for item in value]
+
+    def first_rule(config: dict[str, object]) -> dict[str, object]:
+        return _mapping(mapping_list(_mapping(config["routing"])["rules"])[0])
+
+    def redirecting_freedom(config: dict[str, object]) -> None:
+        mapping_list(config["outbounds"])[0]["settings"] = {"redirect": "127.0.0.1:22"}
+
+    def extra_freedom_outbound(config: dict[str, object]) -> None:
+        outbounds = config["outbounds"]
+        assert isinstance(outbounds, list)
+        outbounds.append({"protocol": "freedom", "tag": "bypass"})
+
+    def dialer_proxy(config: dict[str, object]) -> None:
+        stream = _mapping(mapping_list(config["outbounds"])[0]["streamSettings"])
+        _mapping(stream["sockopt"])["dialerProxy"] = "easy_x-block"
+
+    def blackhole_with_settings(config: dict[str, object]) -> None:
+        mapping_list(config["outbounds"])[1]["settings"] = {}
+
+    def wide_blackhole(config: dict[str, object]) -> None:
+        ip_list = first_rule(config)["ip"]
+        assert isinstance(ip_list, list)
+        ip_list.append("0.0.0.0/0")
+
+    def duplicated_blackhole(config: dict[str, object]) -> None:
+        ip_list = first_rule(config)["ip"]
+        assert isinstance(ip_list, list)
+        ip_list.append(PRIVATE_IPV4_CIDRS[0])
+
+    def non_string_cidr(config: dict[str, object]) -> None:
+        ip_list = first_rule(config)["ip"]
+        assert isinstance(ip_list, list)
+        ip_list[0] = 167772160
+
+    def reality_settings_fallbacks(config: dict[str, object]) -> None:
+        _mapping(_inbound(config, "vless-reality-in")["settings"])["fallbacks"] = []
+
+    def reality_xver(config: dict[str, object]) -> None:
+        stream = _mapping(_inbound(config, "vless-reality-in")["streamSettings"])
+        _mapping(stream["realitySettings"])["xver"] = 2
+
+    def reality_port_float(config: dict[str, object]) -> None:
+        _inbound(config, "vless-reality-in")["port"] = 443.0
+
+    def reality_max_time_diff_float(config: dict[str, object]) -> None:
+        stream = _mapping(_inbound(config, "vless-reality-in")["streamSettings"])
+        _mapping(stream["realitySettings"])["maxTimeDiff"] = 120000.0
+
+    cases: list[tuple[str, Callable[[dict[str, object]], None], str]] = [
+        ("settings.redirect", redirecting_freedom, "settings.redirect"),
+        ("多一条出站", extra_freedom_outbound, "恰好两条"),
+        ("sockopt.dialerProxy", dialer_proxy, "dialerProxy"),
+        ("blackhole 挂 settings", blackhole_with_settings, "protocol=blackhole"),
+        ("0.0.0.0/0", wide_blackhole, "0.0.0.0/0"),
+        ("重复网段", duplicated_blackhole, "重复"),
+        ("非字符串网段", non_string_cidr, "字符串网段"),
+        ("settings.fallbacks", reality_settings_fallbacks, "只能有 clients/decryption"),
+        ("realitySettings.xver", reality_xver, "realitySettings"),
+        ("port=443.0", reality_port_float, "整型"),
+        ("maxTimeDiff=120000.0", reality_max_time_diff_float, "maxTimeDiff"),
+    ]
+    for label, mutate, expected in cases:
+        # 每例独立深拷，前一例的篡改不会渗到下一例。
+        config = copy.deepcopy(pristine)
+        mutate(config)
+        # 443.0 与 443 在 Python 里 ==，所以「改动生效」用序列化结果判，不用 ==。
+        assert json.dumps(config, sort_keys=True) != json.dumps(pristine, sort_keys=True), (
+            f"篡改 {label} 未生效"
+        )
+        with pytest.raises(ConfigError, match=re.escape(expected)):
+            validate_xray_server_config(config, state=state, spec=spec)
+    assert pristine == render_xray_server_config(state)
+
+
+def test_validate_xray_server_config_rejects_top_level_and_inbound_extras() -> None:
+    """`reverse`/`api`/`sniffing` 都能改变流量走向：未封口的键集合就是一条后门。"""
+    state = _state("reality-cloudflare")
+    spec = get_topology("reality-cloudflare")
+    pristine = render_xray_server_config(state)
+    validate_xray_server_config(pristine, state=state, spec=spec)
+
+    def top_level_reverse(config: dict[str, object]) -> None:
+        config["reverse"] = {"bridges": []}
+
+    def inbound_sniffing(config: dict[str, object]) -> None:
+        _inbound(config, "vless-cdn-in")["sniffing"] = {
+            "enabled": True,
+            "destOverride": ["http", "tls"],
+        }
+
+    def client_extra_key(config: dict[str, object]) -> None:
+        clients = _mapping(_inbound(config, "vless-reality-in")["settings"])["clients"]
+        assert isinstance(clients, list)
+        clients[0]["email"] = "ops@example.com"
+
+    cases: list[tuple[str, Callable[[dict[str, object]], None], str]] = [
+        ("顶层 reverse", top_level_reverse, "reverse"),
+        ("入站 sniffing", inbound_sniffing, "sniffing"),
+        ("clients[0] 多一个键", client_extra_key, "clients[0]"),
+    ]
+    for label, mutate, expected in cases:
+        config = copy.deepcopy(pristine)
+        mutate(config)
+        assert json.dumps(config, sort_keys=True) != json.dumps(pristine, sort_keys=True), (
+            f"篡改 {label} 未生效"
+        )
+        with pytest.raises(ConfigError, match=re.escape(expected)):
+            validate_xray_server_config(config, state=state, spec=spec)
+    assert pristine == render_xray_server_config(state)

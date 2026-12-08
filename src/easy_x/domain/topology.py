@@ -22,9 +22,9 @@ class ProtocolId(str, Enum):
     REALITY_CLOUDFLARE = "reality-cloudflare"
 
 
-ProxyCore = Literal["sing-box"]
+ProxyCore = Literal["xray"]
 CdnProvider = Literal["cloudflare", "cloudfront", "none"]
-CdnTransport = Literal["ws", "httpupgrade", "none"]
+CdnTransport = Literal["ws", "xhttp", "none"]
 EdgeGuard = Literal["origin_secret", "none"]
 CfRuleKind = Literal["none", "transform_rule_header"]
 CertTopology = Literal["single_le", "split_le"]
@@ -51,7 +51,7 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
     ProtocolId.REALITY: TopologySpec(
         protocol=ProtocolId.REALITY,
         mode_number=1,
-        proxy_core="sing-box",
+        proxy_core="xray",
         cdn_provider="none",
         direct_reality=True,
         cdn_transport="none",
@@ -64,10 +64,10 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
     ProtocolId.CLOUDFLARE: TopologySpec(
         protocol=ProtocolId.CLOUDFLARE,
         mode_number=2,
-        proxy_core="sing-box",
+        proxy_core="xray",
         cdn_provider="cloudflare",
         direct_reality=False,
-        cdn_transport="httpupgrade",
+        cdn_transport="xhttp",
         edge_guard="origin_secret",
         cf_rule_kind="transform_rule_header",
         cert_topology="single_le",
@@ -77,7 +77,7 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
     ProtocolId.REALITY_CLOUDFRONT: TopologySpec(
         protocol=ProtocolId.REALITY_CLOUDFRONT,
         mode_number=3,
-        proxy_core="sing-box",
+        proxy_core="xray",
         cdn_provider="cloudfront",
         direct_reality=True,
         cdn_transport="ws",
@@ -90,10 +90,10 @@ TOPOLOGIES: Mapping[ProtocolId, TopologySpec] = {
     ProtocolId.REALITY_CLOUDFLARE: TopologySpec(
         protocol=ProtocolId.REALITY_CLOUDFLARE,
         mode_number=4,
-        proxy_core="sing-box",
+        proxy_core="xray",
         cdn_provider="cloudflare",
         direct_reality=True,
-        cdn_transport="httpupgrade",
+        cdn_transport="xhttp",
         edge_guard="origin_secret",
         cf_rule_kind="transform_rule_header",
         cert_topology="split_le",

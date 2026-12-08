@@ -56,7 +56,11 @@ class UfwFirewallManager:
         self._fs.write_atomic(snapshot_path, payload, mode=0o600)
 
     def _rule_entries(self) -> list[tuple[int, int, str, str]]:
-        """Every numbered IPv4 rule as ``(ufw rule number, port, action, comment)``."""
+        """Every numbered IPv4 rule as ``(ufw rule number, port, action, comment)``.
+
+        Only TCP rules are returned: a ``/udp`` target is skipped, while a target with
+        no protocol suffix counts as TCP (that is how ufw itself reads `allow 22`).
+        """
         status = run_checked(self._runner, ["ufw", "status", "numbered"])
         entries: list[tuple[int, int, str, str]] = []
         for line in status.stdout.splitlines():
@@ -74,11 +78,15 @@ class UfwFirewallManager:
             remaining = tokens[action_index + 2 :]
             if "(v6)" in target or "(v6)" in remaining:
                 continue
-            raw_port = target.rsplit("/", 1)[0]
+            # `ufw status` writes `443`, `443/tcp`, `443 on eth0` or `443/tcp on eth0`; the
+            # `on <iface>` clause sits after the port, so it is stripped before the protocol
+            # suffix decides whether this rule has anything to do with the TCP port.
+            raw_port, separator, protocol = target.split(" on ", 1)[0].partition("/")
             marker = remaining.index("#") if "#" in remaining else None
             comment = "" if marker is None else " ".join(remaining[marker + 1 :]).strip()
             if (
                 tokens[action_index + 1] != "IN"
+                or (separator and protocol.split()[:1] != ["tcp"])
                 or not raw_port.isdigit()
                 or not 1 <= int(raw_port) <= 65535
             ):
@@ -89,7 +97,11 @@ class UfwFirewallManager:
         return entries
 
     def managed_allow_ports(self) -> set[int]:
-        """Every TCP port that carries an easy_x-managed ALLOW IN rule."""
+        """Every TCP port that carries an easy_x-managed ALLOW IN rule.
+
+        ``/udp`` rules are ignored, so a stray `22/udp ALLOW` never looks like the
+        managed TCP allow rule the SSH port migration re-checks.
+        """
         return {
             port
             for _, port, action, comment in self._rule_entries()
@@ -97,7 +109,7 @@ class UfwFirewallManager:
         }
 
     def managed_deny_ports(self) -> set[int]:
-        """Every TCP port that carries an easy_x-managed DENY IN rule."""
+        """Every TCP port that carries an easy_x-managed DENY IN rule (``/udp`` ignored)."""
         return {
             port
             for _, port, action, comment in self._rule_entries()
@@ -105,7 +117,10 @@ class UfwFirewallManager:
         }
 
     def open_ports(self) -> set[int]:
-        """Every TCP port that any IN rule still keeps open (``LIMIT`` allows too)."""
+        """Every TCP port that any IN rule still keeps open (``LIMIT`` allows too).
+
+        Only TCP counts: a UDP-only allow (`443/udp`) does not keep the TCP port open.
+        """
         return {
             port
             for _, port, action, _ in self._rule_entries()

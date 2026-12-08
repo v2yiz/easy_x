@@ -39,6 +39,25 @@ PRIVATE_IPV4_CIDRS: tuple[str, ...] = (
     "192.88.99.0/24",
 )
 
+# IPv6 侧同名单（4 条）：`::/128` 未指定地址、`::1/128` 回环、`fc00::/7` ULA、
+# `fe80::/10` 链路本地。
+# 刻意不含 IPv4-mapped（4-in-6）段：Xray 会把 4-in-6 字面量先解映射成 IPv4，再按
+# IPv4 的 /32 上限解析（`common/net/address.go` 的 `IPAddress()` 把 family 改成 IPv4、
+# `maxPrefix=32`，`common/geodata/rule_parser.go` 的 `parseCIDR` 随后报
+# `CIDR prefix length 96 exceeds max 32`）。把该段写进 `routing.rules[].ip` 会让
+# `xray run -test` 拒绝整份配置，所有模式的启动校验一并失败。
+# 不写该段也不留 SSRF 缺口：IPv6 里内嵌 IPv4 的映射字面量（例如链路本地元数据地址
+# 169.254.169.254 的 4-in-6 写法）在解析阶段就变成 `169.254.169.254`，已被
+# `PRIVATE_IPV4_CIDRS` 的 `169.254.0.0/16` 覆盖。
+# `100::/64`（discard-only）、`2001:db8::/32`（文档段）、`ff00::/8`（多播）不入表：
+# 三者都不可能被 freedom 出站以 TCP 拨通，列进去只增加配置噪声。
+PRIVATE_IPV6_CIDRS: tuple[str, ...] = (
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+)
+
 RESERVED_NODE_NAMES: frozenset[str] = frozenset(
     {
         "PROXY",
@@ -59,9 +78,9 @@ REALITY_SHORT_ID_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}){1,8}\Z")
 SUB_DOWNLOAD_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
 REALITY_PUBLIC_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{43}=?\Z")
 
-SINGBOX_RELEASE_BASE = "https://github.com/SagerNet/sing-box/releases/download"
-SINGBOX_RELEASE_API_BASE = "https://api.github.com/repos/SagerNet/sing-box/releases"
-SINGBOX_LATEST_RELEASE_API_URL = f"{SINGBOX_RELEASE_API_BASE}/latest"
+XRAY_RELEASE_BASE = "https://github.com/XTLS/Xray-core/releases/download"
+XRAY_RELEASE_API_BASE = "https://api.github.com/repos/XTLS/Xray-core/releases"
+XRAY_LATEST_RELEASE_API_URL = f"{XRAY_RELEASE_API_BASE}/latest"
 
 CADDY_RELEASE_BASE = "https://github.com/caddyserver/caddy/releases/download"
 CADDY_VERSION = "2.11.9"
@@ -106,7 +125,7 @@ CLOUDFLARE_FIXED_EDGE_ENDPOINTS: tuple[tuple[str, str], ...] = (
 
 # 模式 3 固化的 6 个 AWS 官方 CloudFront 边缘接入域：
 # 收进两个隐藏组：`<cf_node_prefix>-负载均衡`（round-robin）与
-# `<cf_node_prefix>-自动选优`（url-test 自动选最快），另加 sing-box urltest 组；
+# `<cf_node_prefix>-自动选优`（url-test 自动选最快），与模式 2/4 一致；
 # 两个组名都由 cdnGroupName 定基名。
 # 标签与模式 2/4 的 Cloudflare 池一致，只写域名语义，不再重复厂商标记
 # （节点名是 `<cf_node_prefix>-<标签>`，前缀本身常已带 🇺🇸AWS 这类标记）。

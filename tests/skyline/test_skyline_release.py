@@ -18,7 +18,9 @@ from tests.skyline.support import (
     _archives,
     _artifact_archive,
     _healthy_host,
+    _manager,
     _skyline,
+    _source_archive,
     _table,
     _zabbly_key_responder,
 )
@@ -102,6 +104,32 @@ def test_rejects_a_source_archive_with_the_wrong_digest(tmp_path: Path) -> None:
     with pytest.raises(ExternalCommandError):
         skyline.install_and_enable("amd64")
     assert not runner.issued("bash")
+
+
+@pytest.mark.parametrize(
+    "archive",
+    [b"", b"PK\x03\x04not-a-gzip-stream", _source_archive()[:40]],
+    ids=["empty", "wrong-format", "truncated"],
+)
+def test_extract_reports_a_corrupt_archive_as_a_failed_download(
+    tmp_path: Path, archive: bytes
+) -> None:
+    """空包 / 非 gzip / 截断的 gzip 流一律是 `ExternalCommandError`（不是 ConfigError）。"""
+    skyline, _, _ = _manager(tmp_path, _healthy_host())
+    with pytest.raises(ExternalCommandError, match="归档无法解压"):
+        skyline._extract(archive, tmp_path / "unpack")
+    assert not (tmp_path / "unpack").exists()
+
+
+def test_extract_lets_a_filesystem_error_through_instead_of_calling_it_corruption(
+    tmp_path: Path,
+) -> None:
+    """磁盘错误不是归档损坏：errno 必须原样上报，否则重试会去重下一份好包。"""
+    skyline, _, _ = _manager(tmp_path, _healthy_host())
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_bytes(b"x")
+    with pytest.raises(OSError):
+        skyline._extract(_source_archive(), blocked)
 
 
 def test_old_kernel_installs_zabbly_and_defers_to_a_reboot(tmp_path: Path) -> None:

@@ -10,6 +10,7 @@ import json
 import stat
 import tarfile
 import urllib.request
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -23,8 +24,8 @@ from easy_x.adapters.http import _HttpsOnlyRedirectHandler
 from easy_x.domain.constants import (
     CADDY_RELEASE_BASE,
     CADDY_VERSION,
-    SINGBOX_LATEST_RELEASE_API_URL,
-    SINGBOX_RELEASE_BASE,
+    XRAY_LATEST_RELEASE_API_URL,
+    XRAY_RELEASE_BASE,
 )
 from easy_x.paths import PathLayout
 from easy_x.ports.system import CommandResult, HttpResponse
@@ -232,6 +233,13 @@ def _tar_gz(files: Mapping[str, bytes]) -> bytes:
             bundle.addfile(info, io.BytesIO(payload))
     return buffer.getvalue()
 
+def _zip(files: Mapping[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as bundle:
+        for name, payload in files.items():
+            bundle.writestr(name, payload)
+    return buffer.getvalue()
+
 def _installer(
     tmp_path: Path, runner: _RecordingRunner, responses: Mapping[str, HttpResponse]
 ) -> tuple[CoreInstaller, PathLayout, _FakeHttpClient]:
@@ -268,41 +276,57 @@ def _pin_caddy_digest(monkeypatch: pytest.MonkeyPatch, arch: str, digest: str) -
     monkeypatch.setattr(core_installer_module, "CADDY_SHA512", {arch: digest})
 
 
-_SINGBOX_TAG = "v1.14.8"
-_SINGBOX_VERSION = "1.14.8"
+_XRAY_TAG = "v26.11.9"
+_XRAY_VERSION = "26.11.9"
 
 
-def _singbox_archive_url(arch: str, tag: str = _SINGBOX_TAG) -> str:
-    version = tag.removeprefix("v")
-    return f"{SINGBOX_RELEASE_BASE}/{tag}/sing-box-{version}-linux-{arch}.tar.gz"
+def _xray_asset_name(arch: str) -> str:
+    return f"Xray-linux-{'64' if arch == 'amd64' else 'arm64-v8a'}.zip"
 
 
-def _singbox_tag_api_url(tag: str = _SINGBOX_TAG) -> str:
-    return f"{SINGBOX_LATEST_RELEASE_API_URL.removesuffix('/latest')}/tags/{tag}"
+def _xray_archive_url(arch: str, tag: str = _XRAY_TAG) -> str:
+    return f"{XRAY_RELEASE_BASE}/{tag}/{_xray_asset_name(arch)}"
 
 
-def _singbox_responses(
+def _xray_dgst_url(arch: str, tag: str = _XRAY_TAG) -> str:
+    return f"{_xray_archive_url(arch, tag)}.dgst"
+
+
+def _xray_tag_api_url(tag: str = _XRAY_TAG) -> str:
+    return f"{XRAY_LATEST_RELEASE_API_URL.removesuffix('/latest')}/tags/{tag}"
+
+
+def _dgst_document(sha256: str, digest_line: str | None = None) -> bytes:
+    """官方 .dgst 正文：四条摘要各占一行，键与值之间有一个空格。"""
+    line = f"SHA2-256= {sha256}" if digest_line is None else digest_line
+    return f"MD5= {'0' * 32}\nSHA1= {'0' * 40}\n{line}\nSHA2-512= {'0' * 128}\n".encode()
+
+
+def _xray_responses(
     archive: bytes,
     *,
     arch: str = "amd64",
-    tag: str = _SINGBOX_TAG,
+    tag: str = _XRAY_TAG,
     draft: bool = False,
     prerelease: bool = False,
-    digest: str | None = None,
-    body: bytes | None = None,
-    api_url: str = SINGBOX_LATEST_RELEASE_API_URL,
+    digest_line: str | None = None,
+    dgst_body: bytes | None = None,
+    archive_body: bytes | None = None,
+    api_url: str = XRAY_LATEST_RELEASE_API_URL,
     api_status: int = 200,
     api_headers: Mapping[str, str] | None = None,
     api_body: bytes | None = None,
     assets: Sequence[Mapping[str, object]] | None = None,
 ) -> dict[str, HttpResponse]:
-    version = tag.removeprefix("v")
-    asset_name = f"sing-box-{version}-linux-{arch}.tar.gz"
-    resolved_digest = (
-        f"sha256:{hashlib.sha256(archive).hexdigest()}" if digest is None else digest
-    )
+    asset_name = _xray_asset_name(arch)
+    sha256 = hashlib.sha256(archive).hexdigest()
     asset_list = (
-        [{"name": asset_name, "digest": resolved_digest}] if assets is None else list(assets)
+        [
+            {"name": asset_name, "digest": f"sha256:{sha256}"},
+            {"name": f"{asset_name}.dgst"},
+        ]
+        if assets is None
+        else list(assets)
     )
     release_payload = (
         json.dumps(
@@ -318,5 +342,10 @@ def _singbox_responses(
     )
     return {
         api_url: HttpResponse(api_status, dict(api_headers or {}), release_payload),
-        _singbox_archive_url(arch, tag): HttpResponse(200, {}, archive if body is None else body),
+        _xray_dgst_url(arch, tag): HttpResponse(
+            200, {}, _dgst_document(sha256, digest_line) if dgst_body is None else dgst_body
+        ),
+        _xray_archive_url(arch, tag): HttpResponse(
+            200, {}, archive if archive_body is None else archive_body
+        ),
     }

@@ -1,5 +1,6 @@
 """Tests split from test_workflows_e2e.py."""
 
+import base64
 import hashlib
 import json
 from dataclasses import replace
@@ -17,6 +18,7 @@ from easy_x.domain.errors import (
     StateError,
     UserInputError,
     ValidationError,
+    VerificationError,
 )
 from easy_x.domain.models import (
     InstallIdentity,
@@ -33,6 +35,7 @@ from easy_x.workflows import (
     uninstall,
 )
 from easy_x.workflows.journal import APPLICATION_STEP_ORDER
+from easy_x.workflows.subscription_txn import publish_subscription_transaction
 from tests.workflows.support import (
     _AWS_KEY,
     _AWS_SECRET,
@@ -63,7 +66,7 @@ def test_install_every_topology_end_to_end(tmp_path: Path, protocol: ProtocolId)
 
     assert host.paths.caddy_config.exists()
     assert host.container.proxy_config_path(result.state).exists()
-    assert len(_subscription_products(host)) == 6
+    assert len(_subscription_products(host)) == 4
     assert (host.paths.systemd_dir / "easy_x-caddy.service").exists()
     assert (host.paths.systemd_dir / host.container.proxy_unit(result.state)).exists()
     if protocol is ProtocolId.REALITY_CLOUDFRONT:
@@ -227,7 +230,7 @@ def test_install_rejects_unsafe_cloudflare_preflight(tmp_path: Path) -> None:
 
 def test_install_rolls_back_local_steps_without_touching_the_cloud(tmp_path: Path) -> None:
     host = _Host(tmp_path)
-    host.cores.fail_on.add("sing-box")
+    host.cores.fail_on.add("xray")
     with pytest.raises(ExternalCommandError):
         _install(host, ProtocolId.REALITY_CLOUDFRONT)
     assert not host.paths.state_file.exists()
@@ -359,7 +362,7 @@ def test_install_enables_caddy_with_runtime_directory(tmp_path: Path) -> None:
     assert "RuntimeDirectory=easy_x-caddy" in caddy_unit
     # 优雅关闭等长流，不设上限就只能等 systemd 的 90 秒 SIGKILL。
     assert "TimeoutStopSec=15" in caddy_unit
-    assert ("systemctl", "enable", "--now", "easy_x-singbox.service") in host.runner.calls
+    assert ("systemctl", "enable", "--now", "easy_x-xray.service") in host.runner.calls
     assert ("systemctl", "enable", "--now", "easy_x-caddy.service") in host.runner.calls
 
 
@@ -517,7 +520,7 @@ def test_install_migrates_a_non_socket_ssh_port(tmp_path: Path) -> None:
 def test_install_rollback_keeps_the_initialized_host(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _init(host, ssh_port=22222)
-    host.cores.fail_on.add("sing-box")
+    host.cores.fail_on.add("xray")
 
     with pytest.raises(ExternalCommandError):
         _install(host, ProtocolId.REALITY_CLOUDFRONT)
@@ -654,9 +657,7 @@ def test_install_rejects_conflicting_init_options_on_initialized_host(tmp_path: 
     assert not host.paths.state_file.exists()
 
 
-def test_install_reality_cloudflare_singbox_wires_unit_caddy_check_and_warnings(
-    tmp_path: Path,
-) -> None:
+def test_install_reality_cloudflare_xray_wires_unit_caddy_check(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     sub_cfg = SubscriptionConfig(
         allowed_tokens={"alice": SecretStr("alice-token-1234")},
@@ -670,51 +671,105 @@ def test_install_reality_cloudflare_singbox_wires_unit_caddy_check_and_warnings(
             ),
         ),
     )
-    result = _install(
+    _install(
         host,
         ProtocolId.REALITY_CLOUDFLARE,
         subscription_config=sub_cfg,
     )
 
-    unit_file = host.paths.systemd_dir / "easy_x-singbox.service"
+    unit_file = host.paths.systemd_dir / "easy_x-xray.service"
     assert unit_file.exists()
     unit_text = unit_file.read_text(encoding="utf-8")
-    assert f"{host.paths.singbox_bin} run -c {host.paths.singbox_config}" in unit_text
+    assert f"{host.paths.xray_bin} run -c {host.paths.xray_config}" in unit_text
     assert _subscription_products(host) == [
         "base64-all.txt",
         "base64.txt",
         "mihomo-all.yaml",
         "mihomo.yaml",
-        "singbox-all.json",
-        "singbox.json",
     ]
     caddyfile = host.paths.caddy_config.read_text(encoding="utf-8")
-    assert "/singbox.json" in caddyfile
-    assert "/singbox-all.json" in caddyfile
-    assert "reverse_proxy 127.0.0.1:10086" in caddyfile
-    assert "h2c://" not in caddyfile
+    assert "/singbox.json" not in caddyfile
+    assert "/singbox-all.json" not in caddyfile
+    assert "reverse_proxy h2c://127.0.0.1:10086" in caddyfile
+    # 外部聚合节点照旧下发：sing-box 订阅下线不影响它进 Base64/Mihomo。
+    base64_text = base64.b64decode(
+        (host.paths.subscription_dir / "base64.txt").read_bytes()
+    ).decode()
+    assert "#ext-xhttp" in base64_text
+    assert '- name: "ext-xhttp"' in (host.paths.subscription_dir / "mihomo.yaml").read_text(
+        encoding="utf-8"
+    )
     check_calls = [
         call
         for call in host.runner.calls
-        if Path(call[0]).name == "sing-box" and call[1:3] == ("check", "-c")
+        if Path(call[0]).name == "xray" and call[1:3] == ("run", "-test")
     ]
-    # 服务端配置 1 次 + singbox.json / singbox-all.json 各 1 次。
-    assert len(check_calls) == 3
-    assert any("ext-xhttp" in warning and "xhttp" in warning for warning in result.warnings)
+    # 服务端配置 1 次；订阅 0 次（sing-box 订阅与它的客户端校验已下线）。
+    assert len(check_calls) == 1
 
 
-def test_install_reality_cloudflare_singbox_check_failure_aborts_and_rolls_back(
+def test_install_reality_cloudflare_xray_check_failure_aborts_and_rolls_back(
     tmp_path: Path,
 ) -> None:
     host = _Host(tmp_path)
-    host.runner.fail_matches.append("sing-box check -c")
+    host.runner.fail_matches.append("xray run -test")
 
-    with pytest.raises(ConfigError, match="sing-box check"):
+    with pytest.raises(ConfigError, match="xray run -test"):
         _install(host, ProtocolId.REALITY_CLOUDFLARE)
 
     assert not host.paths.state_file.exists()
-    assert not host.paths.singbox_config.exists()
-    assert not host.paths.singbox_bin.exists()
+    assert not host.paths.xray_config.exists()
+    assert not host.paths.xray_bin.exists()
+
+
+def test_write_proxy_config_names_the_label_and_the_failing_command(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    result = _install(host, ProtocolId.REALITY)
+    published = host.paths.xray_config.read_bytes()
+    host.runner.fail_matches.append("xray run -test")
+
+    with pytest.raises(ConfigError, match="Xray 服务端配置未通过 xray run -test 校验"):
+        host.container.write_proxy_config(result.state)
+
+    # dry-run 失败后不得发布未通过校验的配置。
+    assert host.paths.xray_config.read_bytes() == published
+
+
+def test_apply_local_removes_legacy_singbox_subscription_files(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFLARE)
+    # 旧版本机残留：两份 sing-box 订阅与旧内核单元（单元只由卸载/回滚清理）。
+    for name in ("singbox.json", "singbox-all.json"):
+        (host.paths.subscription_dir / name).write_text("{}\n", encoding="utf-8")
+    legacy_unit = host.paths.systemd_dir / "easy_x-singbox.service"
+    legacy_unit.write_text("[Unit]\nDescription=legacy sing-box\n", encoding="utf-8")
+
+    lifecycle.apply_local(host.container)
+
+    assert _subscription_products(host) == [
+        "base64-all.txt",
+        "base64.txt",
+        "mihomo-all.yaml",
+        "mihomo.yaml",
+    ]
+    assert legacy_unit.exists()
+
+
+def test_uninstall_removes_the_legacy_singbox_unit_and_binary_tree(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    legacy_unit = host.paths.systemd_dir / "easy_x-singbox.service"
+    legacy_unit.write_text("[Unit]\nDescription=legacy sing-box\n", encoding="utf-8")
+    legacy_dir = host.paths.etc_dir / "sing-box"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / "sing-box").write_bytes(b"binary")
+
+    uninstall.run_uninstall(host.container)
+
+    assert not legacy_unit.exists()
+    assert not legacy_dir.exists()
 
 
 @pytest.mark.parametrize(
@@ -757,17 +812,51 @@ def test_direct_lineage_domains_requires_cf_node_domain_for_pure_cloudflare() ->
 def test_install_reloads_already_active_units_on_resume(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _init(host)
-    host.runner.active.update({"easy_x-singbox.service", "easy_x-caddy.service"})
+    host.runner.active.update({"easy_x-xray.service", "easy_x-caddy.service"})
     host.runner.calls.clear()
 
     _install(host, ProtocolId.CLOUDFLARE)
 
-    assert ("systemctl", "enable", "easy_x-singbox.service") in host.runner.calls
-    assert ("systemctl", "reload-or-restart", "easy_x-singbox.service") in host.runner.calls
+    assert ("systemctl", "enable", "easy_x-xray.service") in host.runner.calls
+    assert ("systemctl", "reload-or-restart", "easy_x-xray.service") in host.runner.calls
     assert ("systemctl", "enable", "easy_x-caddy.service") in host.runner.calls
     assert ("systemctl", "reload-or-restart", "easy_x-caddy.service") in host.runner.calls
-    assert ("systemctl", "enable", "--now", "easy_x-singbox.service") not in host.runner.calls
+    assert ("systemctl", "enable", "--now", "easy_x-xray.service") not in host.runner.calls
     assert ("systemctl", "enable", "--now", "easy_x-caddy.service") not in host.runner.calls
+
+
+def test_first_publish_rollback_restores_the_files_and_leaves_caddy_alone(
+    tmp_path: Path,
+) -> None:
+    """`reload_caddyfile=False` 的回滚不得补偿式 reload：此刻 Caddy 还从没起来过。
+
+    `reload_caddy` 遇到未激活的 Caddy 会 `enable --now`，那就把“撤销一次发布”变成
+    “启动一个跑旧配置的服务”。回滚只恢复文件。
+    """
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    state = host.state_store.load_state()
+    products_before = {
+        path.name: path.read_bytes() for path in host.paths.subscription_dir.iterdir()
+    }
+    caddy_before = host.paths.caddy_config.read_bytes()
+    reloads_before = host.runner.count(str(host.paths.caddy_bin), "reload")
+    starts_before = host.runner.count("systemctl", "enable", "--now", "easy_x-caddy.service")
+    # 验收看不到监听端口：产物与 Caddyfile 都已写入，失败点落在事务区内的验收。
+    host.runner.listen_ports.clear()
+
+    with pytest.raises(VerificationError):
+        publish_subscription_transaction(host.container, state, reload_caddyfile=False)
+
+    assert host.paths.caddy_config.read_bytes() == caddy_before
+    assert {
+        path.name: path.read_bytes() for path in host.paths.subscription_dir.iterdir()
+    } == products_before
+    assert host.runner.count(str(host.paths.caddy_bin), "reload") == reloads_before
+    assert (
+        host.runner.count("systemctl", "enable", "--now", "easy_x-caddy.service")
+        == starts_before
+    )
 
 
 def test_install_cloudfront_prepares_the_cli_after_host_init_and_surfaces_free_plan_error(

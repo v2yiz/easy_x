@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.33.2 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.34.0 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐时，执行 `sudo easy_x apply-cloud` 会自动安装或跟随最新官方 AWS CLI v2 并校验版本，补齐 IAM 权限后即可收敛）。
@@ -21,15 +21,15 @@ sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/m
 
 ### 1.2 `apply`：重建本机配置
 
-根据 `/etc/easy_x/state.json` 重新渲染并原子生效代理核心（sing-box）、Caddy、防火墙探测规则与订阅产物：
+根据 `/etc/easy_x/state.json` 重新渲染并原子生效代理核心（Xray-Core）、Caddy、防火墙探测规则与订阅产物：
 
 ```bash
 sudo easy_x apply
 ```
 
 - **热重载 Caddy**：通过 admin socket 就地重载配置，保持在途连接不断开。
-- **Skyline 自愈**：`skyline` 模式下只重放 `/etc/sysctl.d/99-easy_x.conf` 与 `fq` 队列并检查服务健康，异常时自动执行一次幂等重装；若 `/etc/sysctl.conf` 仍固定 `tcp_congestion_control = bbr`，`apply` 会在日志中提示注释该行（任何 `sysctl --system` 都会用它覆盖 `skyline_cc`）。
-- **伪装站保护**：保留 `/var/www/easy_x/camouflage/index.html` 中已有的自定义页面。
+- **Skyline 自愈**：`skyline` 模式下只重放 `/etc/sysctl.d/99-easy_x.conf` 与 `fq` 队列并检查服务健康，异常时自动执行一次幂等重装；若 `/etc/sysctl.conf` 仍固定 `tcp_congestion_control = bbr`，`apply` 会在 stderr 打印一条终端提示要求注释该行（任何 `sysctl --system` 都会用它覆盖 `skyline_cc`）；该提示只出现在终端，不写入独立日志文件。
+- **伪装站安全**：`apply` 不会覆写 `/var/www/easy_x/camouflage/`（自定义 `index.html` 的保留与清单保护由 `install` 及 `uninstall` 负责）。
 - **流量熔断控制**（模式 3）：支持 `--blocked` 保持熔断态重建，或 `--unblock` 在配额未耗尽或跨月后解除本机阻断。
 
 ### 1.3 `apply-cloud`：同步云端资源
@@ -40,7 +40,7 @@ sudo easy_x apply
 sudo easy_x apply-cloud
 ```
 
-凭据优先读取环境变量（`EASY_X_CF_TOKEN`、`EASY_X_AWS_ACCESS_KEY_ID` / `EASY_X_AWS_SECRET_ACCESS_KEY`），未设置时从 `/etc/easy_x/cloudflare.token` 读取或通过交互输入。
+凭据优先读取环境变量（`EASY_X_CF_TOKEN`、`EASY_X_AWS_ACCESS_KEY_ID` / `EASY_X_AWS_SECRET_ACCESS_KEY`）；未设置时，Cloudflare Token 从 `/etc/easy_x/cloudflare.token` 读取，AWS 凭据通过交互输入。
 
 - **模式 1**：同步直连与订阅域名的灰云 `A` 记录。
 - **模式 2**：校验 Zone SSL/TLS 为 `Full (strict)`，同步橙云 `A` 记录与 `X-Easy-X-Origin-Key` Transform Rule。
@@ -51,25 +51,27 @@ sudo easy_x apply-cloud
 
 ## 2. 常用命令速查表
 
-所有命令均支持 `--json` 输出结构化结果：
+所有命令均支持 `--json`；`-h` / `--help` 与 `--version` 免 `root`：
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `sudo easy_x init [--force]` | 主机初始化或交互迁移 SSH 端口；`--force` 按当前版本常量重放基线 |
-| `sudo easy_x status` | 查看服务状态、本月 CDN 流量、Skyline 状态与脱敏配置 |
+| `sudo easy_x init [--force] [--arch {amd64,arm64}]` | 主机初始化或交互迁移 SSH 端口；`--force` 重放基线或修复损坏标记 |
+| `sudo easy_x install [--reboot-hour <0-23>] [--camouflage <风格>] [--camouflage-seed <N>] [--verify-public] [--arch {amd64,arm64}]` | 交互式全量部署；`--camouflage` 可选 `studio`（默认）/ `docs` / `login` / `status` |
+| `sudo easy_x status` | 查看服务状态、本月 CDN 流量与 Skyline 状态（`--json` 含脱敏配置） |
 | `sudo easy_x show` | 查看订阅链接与节点 URI（别名 `subscription`） |
-| `sudo easy_x apply` | 纯本机重建配置、重载服务并发布订阅 |
+| `sudo easy_x apply [--blocked \| --unblock]` | 纯本机重建配置、重载服务并发布订阅；`--blocked` / `--unblock` 仅模式 3 可用 |
 | `sudo easy_x apply-cloud` | 同步收敛云端 DNS、CDN 与证书资源 |
-| `sudo easy_x edit-sub [--config-file <path>]` | 修改订阅名称、本机节点名称、多用户 Token、外部聚合节点与 `cdnEdgeAddress` / `cdnGroupName` |
+| `sudo easy_x edit-sub [--config-file <path>]` | 修改订阅名称、节点名称、多用户 Token、外部聚合节点与 `cdnEdgeAddress` / `cdnGroupName` |
 | `sudo easy_x renew-cert` | 通过 Certbot DNS-01 续期本机证书并重载 Caddy |
-| `sudo easy_x hellogfw` | 分析 TCP `443` 主动探测日志（`--log-file` 与 `-h` 免 root） |
+| `sudo easy_x hellogfw [--log-file <path>] [--my-ip <IP>] [--top <N>] [--since <时间>]` | 分析 TCP `443` 主动探测日志（传入 `--log-file` 时免 `root`） |
 | `sudo easy_x cdn-traffic-sync` | （模式 3）采样流量计数器并同步熔断状态 |
+| `sudo easy_x probe-log-apply` | 重建 `GFW_CHK:` iptables `LOG` 规则（开机单元调用入口） |
 | `sudo easy_x upgrade [--ref <ref>]` | 更新 `easy_x` 代码与启动器 |
-| `sudo easy_x update-core [--singbox-version <tag>]` | 更新代理核心（最新稳定版 sing-box，可用 `--singbox-version` 指定稳定版回退）与锁定版 Caddy `2.11.9` 并重启 |
+| `sudo easy_x update-core [--xray-version <tag>] [--arch {amd64,arm64}]` | 更新 Xray-Core（最新稳定版或指定版本）与锁定版 Caddy `2.11.9` 并重启 |
 | `sudo easy_x tcp-resume` | 重启进入 6.12+ 内核后完成 Skyline Speeder 安装 |
-| `sudo easy_x cleanup-partial` | 清理未完成安装的本机残留并列出云端资源清单 |
-| `sudo easy_x purge-cloud [--zone <fqdn> \| --all]` | 无本地状态时清理 `easy_x` 归属的云端资源 |
-| `sudo easy_x uninstall` | 清理关联云端资源并回滚本机节点配置 |
+| `sudo easy_x cleanup-partial [--yes]` | 清理未完成安装的本机残留并列出云端资源清单 |
+| `sudo easy_x purge-cloud [--zone <fqdn> \| --all] [--domain <fqdn>] [--yes]` | 无本地状态时清理 `easy_x` 归属的云端资源 |
+| `sudo easy_x uninstall [--yes]` | 清理关联云端资源并回滚本机节点配置 |
 
 ## 3. 主机初始化、TCP 加速与 SSH 端口
 
@@ -89,7 +91,7 @@ sudo easy_x apply-cloud
 
 - **执行与回滚**：按「UFW 放行新端口 → 写入 `/etc/ssh/sshd_config.d/99-easy_x-port.conf` → 注释主配置已有 `Port` 行（标记 `# easy_x-managed`）→ `sshd -t` 校验并 reload → 核对仅新端口监听 → 同步 Fail2ban → 更新标记」执行；任一步失败自动回滚并保留旧端口。
 - **安全组与旧端口收口**：迁移成功后保持当前会话，先在云安全组放行新端口并另开终端验证 `ssh -p <新端口> <用户>@<IP>` 可达；收尾菜单可将旧端口 UFW 放行替换为拒绝（回滚命令：`sudo ufw allow <旧端口>/tcp comment easy_x-managed`）。
-- **保持现状与退回 `22`**：已登记端口的主机保持现端口，未登记时回到镜像默认 `22` 并清理中断残留。`uninstall` 不还原端口，已登记主机如需退回 `22`，需手工还原主配置并删除 `/var/lib/easy_x/host-init.json` 后重跑 `sudo easy_x init`。
+- **保持现状与退回镜像端口**：已登记端口的主机保持现端口；未登记时“保持现状”回到镜像自带的 `Port` 行（`base_ssh_ports()`，镜像没写 `Port` 时即 `22`；云镜像自带其它端口或写了多行 `Port` 时全部沿用）并清理中断残留。`uninstall` 不还原端口，已登记主机如需退回镜像自带端口，需手工还原主配置并删除 `/var/lib/easy_x/host-init.json` 后重跑 `sudo easy_x init`。
 - **特殊镜像**：启用 `ssh.socket`（部分 Ubuntu 24.04+ 镜像）时需先执行 `systemctl disable --now ssh.socket && systemctl enable --now ssh.service`；若其它 `sshd_config.d/*.conf` 或 `ListenAddress <地址>:22` 仍绑定旧端口，需先手工移除后再迁移。
 
 ### 3.3 UFW 与 Fail2ban 基线
@@ -103,16 +105,20 @@ sudo easy_x apply-cloud
 
 | 单元 | 作用 |
 | :--- | :--- |
-| `easy_x-singbox.service` | sing-box 代理核心（`/etc/easy_x/sing-box/config.json`） |
+| `easy_x-xray.service` | Xray-Core 代理核心（`/etc/easy_x/xray/config.json`） |
 | `easy_x-caddy.service` | Caddy 订阅、回源与伪装站（`/etc/easy_x/caddy/Caddyfile`） |
-| `easy_x-certbot-renew.timer` | 每周自动执行 `easy_x renew-cert` 续期证书 |
-| `easy_x-cdn-traffic-guard.timer` | （模式 3）每 15 秒采样 CDN 流量并同步熔断状态 |
-| `easy_x-reboot.timer` | （可选）每日定时重启 |
+| `easy_x-probe-log.service` | 开机重建 `GFW_CHK:` iptables `LOG` 规则 |
+| `easy_x-skyline-setup.service` | 跨内核重启后自动触发 `easy_x tcp-resume`（完成后自清理） |
+| `easy_x-certbot-renew.timer` | 每周触发 `easy_x-certbot-renew.service` 执行证书续期 |
+| `easy_x-cdn-traffic-guard.timer` | （模式 3）每 15 秒触发 `easy_x-cdn-traffic-guard.service` 同步流量 |
+| `easy_x-reboot.timer` | （可选）每日定时触发 `easy_x-reboot.service` 重启主机 |
+
+（启用 Skyline 时还会注册上游 `skyline-speederd.service` 与 `skyline-speeder-enable.service`。）
 
 实时查看日志：
 
 ```bash
-sudo journalctl -u easy_x-singbox -u easy_x-caddy -u easy_x-cdn-traffic-guard -f
+sudo journalctl -u easy_x-xray -u easy_x-caddy -u easy_x-cdn-traffic-guard -f
 ```
 
 ### 4.2 证书续期
@@ -140,18 +146,18 @@ sudo easy_x edit-sub                            # 交互式修改订阅/节点�
 sudo easy_x edit-sub --config-file sub.json     # 仅从 JSON 文件更新订阅配置（保留当前订阅名与节点名）
 ```
 
-- **配置结构**：顶层支持 `allowedTokens`（用户名到 Token 映射）、`nodes`（外部 VLESS 节点列表，模板见 `src/easy_x/templates/aggregation.example.json`）、可选的 `cdnEdgeAddress`（任意 CDN 模式可设，仅影响 Base64 单 CDN 节点与 `easy_x show` 的单 CDN 链接；存量模式 3 节点升级后若保留旧 `*.cloudfront.182682.xyz`，同样只作用于该单节点，不影响 Mihomo / sing-box 的 6 域固定池，可在 `edit-sub` 中移除）及模式 2/3/4 可选的 `cdnGroupName`（自定义两个 CDN 代理组的 `<CDN 名称>` 基名：负载均衡组渲染为 `<基名>-负载均衡`、自动选优组渲染为 `<基名>-自动选优`，缺省基名沿用安装时填写的 `cf_node_prefix`；填成「均载」「负载」「自动」「-Auto」这类已带类型的名字会自动归一化，不会拼出「均载-负载均衡」）。
-- **可选节点**：节点配置 `"optional": true` 时仅出现在 `&node=all` 订阅中；缺省字段默认 `port=443`、`udp=true`、`fp=chrome`。
-- **模式 2 / 模式 3 / 模式 4 订阅要点**：Base64 平铺输出单 CDN + 6 个固定边缘域（模式 2/4 为 Cloudflare 大厂域，模式 3 为 AWS 边缘域；模式 3/4 额外含 1 个直连）；Mihomo 输出两个隐藏的 6 域组：`<CDN 名称>-负载均衡`（`round-robin` / `hidden: true` / `lazy: true`）与 `<CDN 名称>-自动选优`（`url-test` / `hidden: true` / `lazy: true`），两者只作为 `PROXY` 成员出现、面板不单独展开；sing-box JSON 只输出一个 `urltest` 组，tag 同样是 `<CDN 名称>-自动选优`（详见 [系统架构与技术参考](technical-reference.md#1-四模式拓扑总览)）。未自定义 `cdnGroupName` 时，修改 CDN 节点名会同步变更两个代理组名（`-负载均衡` / `-自动选优`），客户端需在面板重选；外部聚合节点若为 `xhttp` 或不支持的 uTLS 指纹，会自动从 sing-box 订阅排除并告警（仍保留在 Mihomo / Base64 中）。
-- **路径与鉴权**：`/subscribe` 与 `/sub` 校验 Token（非法返回 `403`），其余路径返回 `404`。
+- **配置结构**：顶层支持 `allowedTokens`（用户名 → Token）、`nodes`（外部 VLESS 节点列表，示例见 `src/easy_x/templates/aggregation.example.json`）、`cdnEdgeAddress`（任意 CDN 模式可设，仅替换 Base64 单 CDN 节点与 `show` 的拨号地址，不影响 Mihomo 6 域池）及 `cdnGroupName`（模式 2/3/4 自定义隐藏组 `<基名>-负载均衡` / `<基名>-自动选优` 的基名，缺省继承 `cf_node_prefix`；末尾带「均载」「负载」「自动」「auto」等类型词时会自动归一化）。
+- **可选节点与默认值**：节点 `"optional": true` 仅出现在 `&node=all` 订阅中；未显式填写时默认 `port=443`、`udp=true`、`fp=chrome`。
+- **模式 2 / 3 / 4 订阅要点**：Base64 平铺单 CDN + 6 个固定边缘域（模式 3/4 另含直连）；Mihomo 在 `PROXY` 中嵌入两个隐藏 6 域组（详见 [系统架构与技术参考](technical-reference.md#1-四模式拓扑总览)）。未设置 `cdnGroupName` 时修改 CDN 节点名会同步改变组名，客户端需重选。
+- **路径与鉴权**：`/subscribe` 与 `/sub` 校验 `token`（非法返回 `403`）。模式 2/3/4 的其余路径分两种：**带** `X-Easy-X-Origin-Key` 源站头时返回 `404`；**不带**源站头时报文落到伪装站分支，非 `GET`/`HEAD` 返回 `405`，伪装站内部的未知路径返回 `404`。
 
 ## 6. CDN 流量保护（模式 3）
 
-- **计量口径**：通过 iptables `mangle` 统计回环 `127.0.0.1:10086` 下行字节。为与客户端 `subscription-userinfo` 的二进制显示口径一致，默认阈值设为 `100 GiB`（约 `107.4 GB`，略高于套餐十进制 `100 GB` 基准）；由于 Flat-Rate Free 套餐无超额计费，略微超过 `100 GB` 不会产生额外费用（按 UTC 自然月累计至 `/var/lib/easy_x/cdn-traffic.json`，请求次数由套餐 100 万次月度配额覆盖）。
+- **计量口径**：通过 iptables `mangle` 统计 `127.0.0.1:10086` 下行字节，按 UTC 自然月写入 `/var/lib/easy_x/cdn-traffic.json`。默认阈值 `100 GiB`（约 `107.4 GB`，与客户端二进制显示口径对齐；Flat-Rate Free 套餐无超额计费，请求数由 100 万次月配额覆盖）。
 - **订阅流量头**：定时同步 `/etc/easy_x/caddy/subscription-userinfo`，客户端自动展示当月已用流量与下月 1 日重置时间。
-- **熔断与恢复**：达阈值后自动移除 sing-box CDN 入站并将 CDN 路径设为 `503`（直连与伪装站保持正常）；次月 UTC 零点自动清零恢复。存量节点升级后执行 `sudo easy_x apply-cloud`（自动安装或跟随最新官方 AWS CLI v2）并补齐 IAM 权限，即可将高于 `100 GiB` 的旧上限收敛至 `100 GiB` 并绑定 Flat-Rate Free 套餐（若当月已用超 `100 GiB` 会随即触发熔断，次月 UTC 零点自动恢复）。读不到计数器时会先就地重试（共 3 次、间隔 2 秒），持续失败才熔断；确认配额未满后执行 `sudo easy_x apply --unblock` 恢复。
-- **卸载与重装**：`uninstall` 保留 `/var/lib/easy_x/cdn-traffic.json` 以延续同月账本，同月重装若已达上限会直接按熔断态发布，跨月自动归零；确认配额未满却被旧账本拦住时，删除该文件后执行 `sudo easy_x apply`。
-- **状态查看**：执行 `sudo easy_x status` 查看 `traffic_usage`（`enforced: false` 时执行 `sudo easy_x cdn-traffic-sync` 或 `sudo easy_x apply` 收敛）。
+- **熔断与恢复**：达阈值后移除 Xray-Core CDN 入站并将 CDN 路径设为 `503`（直连与伪装站不受影响），次月 UTC 零点自动清零恢复。存量节点升级后执行 `sudo easy_x apply-cloud` 可自动更新 AWS CLI v2 并收敛至 `100 GiB` 与 Flat-Rate Free 套餐（若当月已超 `100 GiB` 会立即熔断）。采样失败时先就地重试（3 次×2 秒），仍失败才触发熔断；确认配额未满后可执行 `sudo easy_x apply --unblock` 恢复。
+- **卸载与重装**：`uninstall` 保留 `/var/lib/easy_x/cdn-traffic.json` 延续同月账本，跨月自动归零；若确认未满却被旧账本阻断，删除该文件后执行 `sudo easy_x apply`。
+- **状态查看**：执行 `sudo easy_x status --json` 查看 `traffic_usage`（`enforced: false` 时执行 `sudo easy_x cdn-traffic-sync` 或 `sudo easy_x apply` 收敛）。
 
 ## 7. 卸载与云端清理
 
@@ -163,11 +169,11 @@ sudo easy_x uninstall
 
 按「云端资源 → 本机节点组件」顺序幂等清理，并保留主机初始化基线（Swap、sysctl、Skyline、SSH 端口、Fail2ban、UFW 基线与 `host-init.json`）以及用户自定义伪装站文件，卸载后可直接重新安装。
 
-模式 3 需提供 AWS 凭据（环境变量或交互输入），主机上的 AWS CLI v2 由 `easy_x` 自动准备：`uninstall` 复用已达标版本，缺失或低于 `2.36.12` 时自动安装（取消订阅依赖 `pricing-plan-manager`；准备失败时会跳过云端清理并保留 `state.json`）。`uninstall` 会按序取消 Flat-Rate Free 订阅、解绑并删除分发，随后复核清理本节点作用域内的受管 WAF Web ACL（清理失败会保留 `state.json` 供重跑，避免遗留按量计费的孤儿 ACL）并删除 ACM 证书；无本地状态时的孤儿 ACL 由 `purge-cloud` 统一清理。
+模式 3 需提供 AWS 凭据（环境变量或交互输入），`uninstall` 会复用或自动安装不低于 `2.36.12` 的 AWS CLI v2（取消订阅依赖 `pricing-plan-manager`；准备失败时跳过云端清理并保留 `state.json`）。清理按序取消 Flat-Rate Free 订阅、解绑并删除分发，随后清理本节点作用域内带 `easy_x-managed=true` 的受管 WAF Web ACL 并删除 ACM 证书：若列举/清理孤儿 ACL 遇 `AccessDenied`，会跳过并提示「已跳过：缺少 wafv2 权限，未清理受管 WAF Web ACL」（孤儿 ACL 可事后用 `purge-cloud` 清理）；其余云端失败会保留 `state.json` 供重跑。
 
 ### 7.2 独立云端清理（`purge-cloud`）
 
-VPS 已销毁或无本地状态时，清理归属 `easy_x` 的 Cloudflare 与作用域内 CloudFront / ACM / 孤儿受管 WAF Web ACL 资源（清理 AWS 资源共用同一套 AWS CLI v2 自动准备流程，下限 `2.36.12`；`--zone` 会自动携带该 Zone 下命中分发的别名清理对应 WAF ACL，若分发已被手工删除仅剩孤儿 WAF ACL，请把 `--domain <订阅域名>` 与 `--zone` 一起用，或使用 `--all`）：
+VPS 已销毁或无本地状态时，清理归属 `easy_x` 的 Cloudflare 与作用域内 CloudFront / ACM / 孤儿受管 WAF Web ACL 资源（自动准备 ≥ `2.36.12` 的 AWS CLI v2）。`--zone` 会自动关联该 Zone 下命中分发的域名以清理对应 WAF ACL；若分发已被手工删除仅剩孤儿 ACL，需同时传 `--domain <订阅域名>` 或改用 `--all`：
 
 ```bash
 sudo easy_x purge-cloud --zone example.com --domain node.example.com --yes
@@ -175,6 +181,17 @@ sudo easy_x purge-cloud --all --yes
 ```
 
 清理前可通过 `EASY_X_CF_TOKEN`、`EASY_X_AWS_*` 传入对应凭据；未传范围参数时进入交互选择。
+
+### 7.3 从旧版（sing-box 内核）迁移
+
+旧版 sing-box 内核已下线，新版统一使用 Xray-Core，**不支持原地升级**（`apply` 不会转换 `easy_x-singbox.service` 或 `/etc/easy_x/sing-box`）。请先卸载再重装：
+
+```bash
+sudo easy_x uninstall
+sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh) install'
+```
+
+无论先卸载再升级、还是先升级代码再运行新版 `uninstall`，都会一并清理遗留的 `easy_x-singbox.service`、`/etc/easy_x/sing-box` 与整个订阅目录。重装后会重新生成 Reality 密钥对与订阅链接，客户端需重新导入。另外 `--singbox-version` 参数已移除（传入会以退出码 `2` 失败），请改用 `--xray-version`。
 
 ## 8. 主动探测日志分析（`hellogfw`）
 
@@ -190,19 +207,19 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 
 | 现象 | 处理方法 |
 | :--- | :--- |
-| **SSH 无法连接** | 确认端口（`sudo easy_x status` 查看 `ssh_port`）、云安全组放行与 Fail2ban 状态（`fail2ban-client status sshd`）；应急时通过云控制台 VNC 执行 `sudo ufw allow <旧端口>/tcp && sudo systemctl restart ssh`。 |
+| **SSH 无法连接** | 核对 `/var/lib/easy_x/host-init.json`（或 `/etc/ssh/sshd_config.d/99-easy_x-port.conf`）中的 `ssh_port`、云安全组放行与 `fail2ban-client status sshd`；应急时通过云控制台 VNC 执行 `sudo ufw allow <旧端口>/tcp comment easy_x-managed && sudo systemctl restart ssh`。 |
 | **安装后加速未生效** | 执行 `sudo reboot` 完成首次重启，重启后运行 `sudo easy_x status` 复核。 |
-| **安装中断有残留** | 执行 `sudo easy_x cleanup-partial --yes` 清理本机残留，并按提示用 `sudo easy_x purge-cloud` 清理云端资源。 |
+| **安装中断有残留** | 执行 `sudo easy_x cleanup-partial --yes` 清理本机残留，并按提示用 `sudo easy_x purge-cloud` 清理云端资源。部分失败（退出码 `8`）后 `install-progress.json` 已删除，**不能重跑** `cleanup-partial`（重跑必报 `StateError`、退出码 `4`），需按输出里的失败步骤手工清理；云端残留用 `sudo easy_x purge-cloud` 清理。 |
 | **DNS 记录归属冲突** | 在交互终端重跑 `install` 或 `apply-cloud`，按提示选择接管该记录，或在 Cloudflare 控制台清理旧记录。 |
 | **`command not found`** | 重新运行一次 `bootstrap.sh` 重建 `/usr/local/bin/easy_x`。 |
 | **`systemctl` 超时** | 执行 `systemctl status <unit>` 与 `journalctl -u <unit> -n 50` 定位卡点，服务恢复后重跑 `sudo easy_x apply`。 |
 | **CloudFront 返回 502** | 检查安全组 TCP `443` 放行，执行 `sudo easy_x renew-cert` 核对源站证书。 |
-| **CDN 回源返回 503** | 触发本机月度流量熔断，执行 `sudo easy_x status` 查看配额，日常先切换至直连节点。 |
-| **模式 2 / 模式 4 CDN 连不上** | 核对 Cloudflare SSL/TLS 为 `Full (strict)`，执行 `sudo easy_x apply-cloud` 重建 Transform Rule 并用 `journalctl -u easy_x-singbox -n 50` 检查 `10086` 监听。 |
+| **CDN 回源返回 503** | 触发本机月度流量熔断，执行 `sudo easy_x status --json` 查看 `traffic_usage`（`used_bytes`、`blocked`、`enforced`；`null` 表示尚未采样）与 `state.cdn_traffic_protection_gb` 配额：文本模式只印已用字节，不印配额。`enforced: false` 时执行 `sudo easy_x cdn-traffic-sync` 或 `sudo easy_x apply` 收敛，日常先切换至直连节点。 |
+| **模式 2 / 模式 4 CDN 连不上** | 核对 Cloudflare SSL/TLS 为 `Full (strict)` 与 Network → gRPC 开关已开启，执行 `sudo easy_x apply-cloud` 重建 Transform Rule 并用 `journalctl -u easy_x-xray -n 50` 检查 `10086` 监听；服务端配置语法可用 `sudo /etc/easy_x/xray/xray run -test -c /etc/easy_x/xray/config.json` 自检。 |
 | **Reality 直连回落伪装站** | 核对服务端与客户端时间同步（`timedatectl status`），保持两端时钟偏差在 2 分钟内。 |
 | **订阅返回 403 / 404** | 403 核对 Token，404 核对路径（`/subscribe` 或 `/sub`），执行 `sudo easy_x show` 获取正确链接。 |
 | **`apply-cloud` 公网验收失败** | 先执行 `sudo easy_x apply` 确认本机服务与证书正常，再重跑 `sudo easy_x apply-cloud`；未部署订阅时公网探针会请求 `POST /__easy_x_404_check__`（返回 `405` 说明 CDN 未注入源站头），若开启 Cloudflare WAF / Bot Fight Mode 请放行 `/__easy_x_404_check__`，部署订阅时请一并放行 `/subscribe`、`/sub`（避免 WAF 的 `403` 掩盖 Token 守卫校验）。 |
 | **CloudFront 部署等待超时** | AWS 边缘队列繁忙所致，稍后重跑 `sudo easy_x apply-cloud` 即可幂等继续。 |
-| **收尾选“立即重启”后主机没重启** | 收尾会执行 `systemctl reboot -i`（忽略 `unattended-upgrades` 或另开 SSH 终端的多会话锁，仍走优雅关机），校验返回码与完整 stderr，并确认 `systemctl list-jobs` 里确实排上了关机作业；校验不过会以 `触发重启失败（退出码 N）` 或 `重启未生效` 报错退出（退出码 5）。按报错信息排查容器化 VPS（`systemd-detect-virt`）或被屏蔽的 `reboot.target`，再手动执行 `sudo reboot`。 |
-| **Flat-Rate Free 订阅或卸载/清理失败** | 先确认 `aws --version` 输出 ≥ `2.36.12` 且 `/usr/local/bin/aws` 优先（自动安装日志会说明失败步骤，常见原因是 `awscli.amazonaws.com` 不可达、磁盘不足临时峰值约 400 MB 或 `PATH` 里 `/usr/bin/aws` 旧版抢先）；IAM 策略 `EasyXCloudFrontPolicy` 包含 `CloudFrontFlatRateWaf` 与 `CloudFrontFlatRateSubscription`（含 `cloudwatch:GetMetricData`、`freetier:GetAccountPlanState`、`shield:ListProtections`；缺这些只读权限时 `create-subscription` 报 `AccessDeniedException: Unable to verify historical usage because the caller lacks permission to read CloudWatch metrics`），且账号已升级为标准付费计划并有可用 Free 套餐名额（单账号上限 3 个）；安装阶段订阅失败时本机改动会自动回滚，已建云资源保留（可直接重装续用或 `purge-cloud` 清理）；若仅卸载/清理时 WAF 删除失败，请核对 `cloudfront:ListDistributionsByWebACLId` 权限。 |
-| **升级后报节点名冲突（退出码 4）** | 若旧 `/etc/easy_x/state.json` 中 `direct_node_name`、`cdnGroupName` 或外部聚合节点名与 `cf_node_prefix`、固定边缘域节点名相同或仅大小写不同（如 `Edge` 与 `edge`、`edge-Static` 与 `edge-static`），`status` / `show` / `edit-sub` / `apply` 都会在加载状态阶段失败（退出码 4），无法通过 `edit-sub` 修复（它同样需要先加载状态）。常见报错：`direct_node_name must differ from cf_node_prefix`、`direct_node_name must not reuse a fixed edge node name of cf_node_prefix <前缀>`、`CDN proxy group names collide with a local node: <名称>`、`nodes[N] name collides with a local node: <名称>`。手工编辑 `/etc/easy_x/state.json` 改掉冲突名后再执行 `sudo easy_x apply` 即可恢复；改 `cf_node_prefix` 会同步变更单 CDN 节点名、6 个固定节点名与两个代理组名（`-负载均衡` / `-自动选优`），改 `direct_node_name` 只影响直连节点名，两种情况客户端都需重新拉取订阅。 |
+| **收尾选“立即重启”后主机没重启** | 收尾执行 `systemctl reboot -i` 并确认 `systemctl list-jobs` 已排入关机作业；未排入或返回非零时会报 `触发重启失败（退出码 N）` 或 `重启未生效`（退出码 `5`）。请排查容器化虚拟化（`systemd-detect-virt`）或被屏蔽的 `reboot.target`，再手动 `sudo reboot`。 |
+| **Flat-Rate Free 订阅或卸载/清理失败** | 1）核对 `aws --version` ≥ `2.36.12` 且 `/usr/local/bin/aws` 优先（常见失败原因：`awscli.amazonaws.com` 不可达、临时磁盘不足约 400 MB 或 `/usr/bin/aws` 旧版抢先）；2）核对 `EasyXCloudFrontPolicy` 包含 `CloudFrontFlatRateWaf` 与 `CloudFrontFlatRateSubscription`（含 `cloudwatch:GetMetricData`、`freetier:GetAccountPlanState`、`shield:ListProtections`，缺权会报 `AccessDeniedException`），账号已升级标准付费计划且 Free 名额未满 3 个；3）安装阶段订阅失败会自动回滚本机并保留已建云资源（可重装续用或 `purge-cloud` 清理）；仅卸载/清理时 WAF 删除失败需核对 `cloudfront:ListDistributionsByWebACLId`。 |
+| **升级后报节点名冲突（退出码 4）** | 若旧 `state.json` 中 `direct_node_name`、`cdnGroupName` 或外部节点名与 `cf_node_prefix` 或固定边缘节点名重名（不区分大小写），加载状态即以退出码 `4` 失败（如 `direct_node_name must differ from cf_node_prefix`、`direct_node_name must not reuse a fixed edge node name of cf_node_prefix <前缀>`、`CDN proxy group names collide with a local node`、`nodes[N] name collides with a local node`）。需手工编辑 `/etc/easy_x/state.json` 改名后执行 `sudo easy_x apply`（改 `cf_node_prefix` 会同步变动所有 CDN 节点与组名，客户端需重新拉取订阅）。 |

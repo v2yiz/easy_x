@@ -1,10 +1,12 @@
 """Skyline Speeder and Zabbly 6.12+ LTS kernel management, driven only through ports."""
 
+import gzip
 import hashlib
 import io
 import json
 import re
 import tarfile
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -256,7 +258,7 @@ class SkylineManager:
         self.ensure_physical_fq()
         notify("已完成：应用 Skyline TCP 调优与 fq qdisc")
         notify("开始：准备 Skyline Speeder release（下载、校验、解包）")
-        # 与 sing-box 一致：始终跟上游 latest，/releases/latest 会重定向到版本标签。
+        # 与 Xray 一致：始终跟上游 latest，/releases/latest 会重定向到版本标签。
         latest = self._http.request("GET", SKYLINE_LATEST_RELEASE_URL, timeout=30.0)
         tag = latest.final_url.rstrip("/").rsplit("/", 1)[-1]
         if latest.status != 200 or _TAG_RE.fullmatch(tag) is None:
@@ -448,7 +450,9 @@ class SkylineManager:
                         handle.read(),
                         mode=mode,
                     )
-        except tarfile.TarError as exc:
+        except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
+            # 截断的 gzip 流抛 EOFError / zlib.error / gzip.BadGzipFile（都不是 TarError 子类），
+            # 一律归为损坏归档；不收宽泛的 OSError，免得文件系统错误被当成归档损坏。
             raise ExternalCommandError(f"Skyline Speeder 归档无法解压：{exc}") from exc
 
     def _download(self, url: str, *, timeout: float) -> bytes:

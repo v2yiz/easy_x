@@ -7,7 +7,9 @@ from collections import Counter
 from dataclasses import fields
 from pathlib import Path
 
-from easy_x.domain.constants import PRIVATE_IPV4_CIDRS
+import pytest
+
+from easy_x.domain.constants import PRIVATE_IPV4_CIDRS, PRIVATE_IPV6_CIDRS
 from easy_x.domain.models import State
 from easy_x.domain.topology import (
     TOPOLOGIES,
@@ -19,8 +21,11 @@ from easy_x.domain.topology import (
 _SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
 _PACKAGE_ROOT = _SRC_ROOT / "easy_x"
 
+# 包根 `easy_x/__init__.py` 与裸 `import easy_x` 都没有子模块名：层名统一用包名。
+_ROOT_LAYER = "easy_x"
+
 _LAYER_ALLOWED_PACKAGES: dict[str, frozenset[str]] = {
-    "": frozenset(),
+    _ROOT_LAYER: frozenset(),
     "paths": frozenset({"paths"}),
     "domain": frozenset({"domain"}),
     "renderers": frozenset({"domain", "renderers"}),
@@ -30,6 +35,7 @@ _LAYER_ALLOWED_PACKAGES: dict[str, frozenset[str]] = {
 
 _LAYER_FORBIDDEN_PACKAGES: dict[str, frozenset[str]] = {
     "adapters": frozenset({"workflows", "cli"}),
+    "workflows": frozenset({"cli"}),
 }
 
 _LAYER_FORBIDDEN_STDLIB: dict[str, frozenset[str]] = {
@@ -42,6 +48,12 @@ _FORBIDDEN_310_NAMES = frozenset({"StrEnum", "Self", "ExceptionGroup", "BaseExce
 _FORBIDDEN_310_ATTRIBUTES = frozenset(
     {("datetime", "UTC"), ("typing", "Self"), ("enum", "StrEnum")}
 )
+# `datetime.UTC` 是 3.11 新增常量：`from datetime import UTC` 在 3.10 上直接 ImportError，
+# 而属性写法由 `_FORBIDDEN_310_ATTRIBUTES` 管，两条路都要堵。
+_FORBIDDEN_310_FROM_IMPORTS = frozenset({("datetime", "UTC")})
+# `except*`（3.11+ 语法）在 AST 里是 `ast.TryStar`：3.10 没有这个节点类型，而门禁自身
+# 必须能在 3.10 上导入，所以按可缺省取。
+_TRY_STAR = getattr(ast, "TryStar", ())
 
 _SSOT_LITERALS = (
     "169.254.0.0/16",
@@ -78,6 +90,9 @@ def _collect_imports(path: Path, tree: ast.AST) -> tuple[set[str], set[str], set
         root = absolute.split(".")[0]
         if absolute == "easy_x" or absolute.startswith("easy_x."):
             parts = absolute.split(".")
+            # 包根只有一段时没有子模块名可分层：`from easy_x import workflows` 的真正
+            # 对象在 node.names 里，由调用方逐个分类；裸 `import easy_x` 由
+            # `_collect_imports` 自己登记成包根层。
             if len(parts) > 1:
                 layers.add(parts[1])
         elif root in sys.stdlib_module_names:
@@ -88,69 +103,173 @@ def _collect_imports(path: Path, tree: ast.AST) -> tuple[set[str], set[str], set
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                classify(alias.name)
+                if alias.name == _ROOT_LAYER:
+                    # `import easy_x` 只绑定包根：没有子模块名，`classify` 会当成没看见，
+                    # 一条跨层入口就在分层 DAG 里完全隐形（`import easy_x.workflows`
+                    # 照旧分到 workflows 层）。
+                    layers.add(_ROOT_LAYER)
+                else:
+                    classify(alias.name)
         elif isinstance(node, ast.ImportFrom):
             if node.level:
                 base = module_parts[: len(module_parts) - node.level]
                 if node.module:
                     classify(".".join([*base, node.module]))
-                elif len(base) > 1:
-                    layers.add(base[1])
+                else:
+                    # `from .. import domain`：node.module 是 None，被导入的子模块只出现在
+                    # names 里，不逐个分类等于根本没看见这次导入（层级 DAG 直接被绕过）。
+                    for alias in node.names:
+                        classify(".".join([*base, alias.name]))
             elif node.module:
                 classify(node.module)
+                if node.module == "easy_x":
+                    # 绝对导入包根：`from easy_x import workflows` 与相对写法是同一个
+                    # 跨层导入，不逐个分类等于根本没看见这次导入。
+                    for alias in node.names:
+                        classify(f"easy_x.{alias.name}")
     return layers, stdlib_roots, foreign
+
+
+def _layer_violations(path: Path, tree: ast.AST) -> list[str]:
+    """Every layering DAG violation one module's imports commit."""
+    layers, stdlib_roots, foreign = _collect_imports(path, tree)
+    source = path.relative_to(_SRC_ROOT)
+    layer = _own_layer(path) or _ROOT_LAYER
+    violations: list[str] = []
+    for module in sorted(foreign):
+        violations.append(f"{source}: third-party import {module}")
+    for imported_layer in sorted(layers):
+        allowed = _LAYER_ALLOWED_PACKAGES.get(layer)
+        if allowed is not None and imported_layer not in allowed:
+            violations.append(f"{source}: {layer} must not import {imported_layer}")
+        forbidden = _LAYER_FORBIDDEN_PACKAGES.get(layer, frozenset())
+        if imported_layer in forbidden:
+            violations.append(f"{source}: {layer} must not import {imported_layer}")
+    for stdlib_root in sorted(stdlib_roots):
+        forbidden_stdlib = _LAYER_FORBIDDEN_STDLIB.get(layer, frozenset())
+        if stdlib_root in forbidden_stdlib:
+            violations.append(f"{source}: {layer} must not import stdlib {stdlib_root}")
+    return violations
 
 
 def test_layering_import_dag() -> None:
     violations: list[str] = []
     for path in _python_files():
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        layers, stdlib_roots, foreign = _collect_imports(path, tree)
-        source = path.relative_to(_SRC_ROOT)
-        layer = _own_layer(path)
-        for module in sorted(foreign):
-            violations.append(f"{source}: third-party import {module}")
-        for imported_layer in sorted(layers):
-            allowed = _LAYER_ALLOWED_PACKAGES.get(layer or "")
-            if allowed is not None and imported_layer not in allowed:
-                violations.append(f"{source}: {layer} must not import {imported_layer}")
-            forbidden = _LAYER_FORBIDDEN_PACKAGES.get(layer or "", frozenset())
-            if imported_layer in forbidden:
-                violations.append(f"{source}: {layer} must not import {imported_layer}")
-        for stdlib_root in sorted(stdlib_roots):
-            forbidden_stdlib = _LAYER_FORBIDDEN_STDLIB.get(layer or "", frozenset())
-            if stdlib_root in forbidden_stdlib:
-                violations.append(f"{source}: {layer} must not import stdlib {stdlib_root}")
+        violations += _layer_violations(path, tree)
     assert violations == []
+
+
+def test_layering_gate_sees_pure_relative_parent_imports() -> None:
+    """`from .. import workflows` 没有 node.module：不逐个分类就是直接放行。
+
+    源码是合成的，不在真实文件里放违规 import：真实源码必须一直干净。
+    """
+    adapter = _PACKAGE_ROOT / "adapters" / "synthetic_adapter.py"
+    tree = ast.parse("from .. import workflows\nfrom .. import renderers\nfrom . import fs\n")
+    layers, stdlib_roots, foreign = _collect_imports(adapter, tree)
+    assert layers == {"adapters", "renderers", "workflows"}
+    assert stdlib_roots == set() and foreign == set()
+    source = adapter.relative_to(_SRC_ROOT)
+    assert _layer_violations(adapter, tree) == [
+        f"{source}: adapters must not import workflows"
+    ]
+
+
+def test_layering_gate_sees_absolute_package_root_imports() -> None:
+    """`from easy_x import workflows` 走的是 `classify("easy_x")`，别只看到包根。"""
+    adapter = _PACKAGE_ROOT / "adapters" / "synthetic_adapter.py"
+    tree = ast.parse("from easy_x import workflows\nfrom easy_x import renderers\n")
+    layers, _, _ = _collect_imports(adapter, tree)
+    assert layers == {"renderers", "workflows"}
+    source = adapter.relative_to(_SRC_ROOT)
+    assert _layer_violations(adapter, tree) == [
+        f"{source}: adapters must not import workflows"
+    ]
+    # workflows 不得反向依赖 CLI：CLI 只是它的调用方。
+    workflow = _PACKAGE_ROOT / "workflows" / "synthetic_workflow.py"
+    cli_tree = ast.parse("from easy_x import cli\n")
+    cli_source = workflow.relative_to(_SRC_ROOT)
+    assert _layer_violations(workflow, cli_tree) == [
+        f"{cli_source}: workflows must not import cli"
+    ]
+
+
+def test_layering_gate_sees_bare_package_imports() -> None:
+    """`import easy_x` 只绑定包根：不登记层名，这次跨层入口在 DAG 里完全隐形。"""
+    renderer = _PACKAGE_ROOT / "renderers" / "synthetic_renderer.py"
+    tree = ast.parse("import easy_x\n")
+    layers, stdlib_roots, foreign = _collect_imports(renderer, tree)
+    assert layers == {_ROOT_LAYER}
+    assert stdlib_roots == set() and foreign == set()
+    source = renderer.relative_to(_SRC_ROOT)
+    assert _layer_violations(renderer, tree) == [
+        f"{source}: renderers must not import {_ROOT_LAYER}"
+    ]
+
+
+def _python_310_violations(source: Path, tree: ast.AST) -> list[str]:
+    """Every Python 3.11+ construct one module uses, named with the 3.10 failure it causes."""
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] in _FORBIDDEN_310_IMPORTS:
+                    violations.append(f"{source}: imports {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module.split(".")[0] if node.module else ""
+            if module in _FORBIDDEN_310_IMPORTS:
+                violations.append(f"{source}: imports from {node.module}")
+            for alias in node.names:
+                if alias.name in _FORBIDDEN_310_NAMES:
+                    violations.append(f"{source}: imports {alias.name}")
+                if (module, alias.name) in _FORBIDDEN_310_FROM_IMPORTS:
+                    violations.append(f"{source}: imports {alias.name} from {node.module}")
+        elif isinstance(node, ast.Attribute):
+            owner = node.value
+            forbidden_attribute = isinstance(owner, ast.Name) and (
+                owner.id,
+                node.attr,
+            ) in _FORBIDDEN_310_ATTRIBUTES
+            if forbidden_attribute:
+                violations.append(f"{source}: uses {node.attr} attribute")
+        elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_310_NAMES:
+            violations.append(f"{source}: references {node.id}")
+        elif isinstance(node, _TRY_STAR):
+            violations.append(f"{source}: uses except* (Python 3.11+)")
+    return violations
 
 
 def test_python_310_compatibility() -> None:
     violations: list[str] = []
     for path in _python_files():
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        source = path.relative_to(_SRC_ROOT)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name.split(".")[0] in _FORBIDDEN_310_IMPORTS:
-                        violations.append(f"{source}: imports {alias.name}")
-            elif isinstance(node, ast.ImportFrom):
-                if node.module and node.module.split(".")[0] in _FORBIDDEN_310_IMPORTS:
-                    violations.append(f"{source}: imports from {node.module}")
-                for alias in node.names:
-                    if alias.name in _FORBIDDEN_310_NAMES:
-                        violations.append(f"{source}: imports {alias.name}")
-            elif isinstance(node, ast.Attribute):
-                owner = node.value
-                forbidden_attribute = isinstance(owner, ast.Name) and (
-                    owner.id,
-                    node.attr,
-                ) in _FORBIDDEN_310_ATTRIBUTES
-                if forbidden_attribute:
-                    violations.append(f"{source}: uses {node.attr} attribute")
-            elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_310_NAMES:
-                violations.append(f"{source}: references {node.id}")
+        violations += _python_310_violations(path.relative_to(_SRC_ROOT), tree)
     assert violations == []
+
+
+def test_python_310_gate_rejects_the_datetime_utc_import() -> None:
+    """`datetime.UTC` 是 3.11 新增常量：`from datetime import UTC` 在 3.10 上是 ImportError。"""
+    source = Path("easy_x/domain/synthetic_clock.py")
+    assert _python_310_violations(source, ast.parse("from datetime import UTC\n")) == [
+        f"{source}: imports UTC from datetime"
+    ]
+    # 属性写法（`import datetime` + `datetime.UTC`）是同一个 3.10 断裂点的另一条路。
+    assert _python_310_violations(source, ast.parse("import datetime\nx = datetime.UTC\n")) == [
+        f"{source}: uses UTC attribute"
+    ]
+
+
+@pytest.mark.skipif(
+    not hasattr(ast, "TryStar"), reason="3.10 的解释器解析不了 `except*`，也就无从拦"
+)
+def test_python_310_gate_rejects_except_star() -> None:
+    """`except*` 是 3.11 语法（`ast.TryStar`）：3.10 下连解析都过不去。"""
+    source = Path("easy_x/workflows/synthetic_workflow.py")
+    tree = ast.parse("try:\n    pass\nexcept* ValueError:\n    pass\n")
+    assert _python_310_violations(source, tree) == [
+        f"{source}: uses except* (Python 3.11+)"
+    ]
 
 
 def test_topologies_cover_all_protocols() -> None:
@@ -260,6 +379,13 @@ def test_private_ipv4_cidrs_are_canonical_and_complete() -> None:
         assert str(ipaddress.IPv4Network(cidr)) == cidr
 
 
+def test_private_ipv6_cidrs_are_canonical_and_complete() -> None:
+    assert len(PRIVATE_IPV6_CIDRS) == 4
+    assert len(set(PRIVATE_IPV6_CIDRS)) == 4
+    for cidr in PRIVATE_IPV6_CIDRS:
+        assert str(ipaddress.IPv6Network(cidr)) == cidr
+
+
 _MAX_NESTING_DEPTH = 4
 _WHITELIST_SYMBOLS = frozenset(
     {
@@ -270,6 +396,9 @@ _WHITELIST_SYMBOLS = frozenset(
         ("easy_x/adapters/http.py", "redirect_request"),
         ("easy_x/adapters/http.py", "connect"),
         ("easy_x/adapters/http.py", "https_open"),
+        # Caddyfile 块解析器：除了 `validate_caddyfile`，解析矩阵测试也直接调它
+        # （解析失败说明解析器不够用，必须能单独看见那条失败）。
+        ("easy_x/renderers/caddy.py", "_parse_caddyfile"),
     }
 )
 _DISPATCH_TABLES = frozenset({"_HANDLERS", "_STEP_HANDLERS"})

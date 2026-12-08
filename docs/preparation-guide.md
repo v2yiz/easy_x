@@ -12,7 +12,7 @@
 | **模式 4 Reality + CloudFlare** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | — |
 
 > [!NOTE]
-> 订阅访问密码在 `easy_x install` 交互中生成或输入：回车自动生成单用户 Token；多用户可直接粘贴 `{"user1": "token1", "user2": "token2"}`（用户名 1–64 位字母/数字/`._-`，Token 8–128 位字母/数字/`._~-`）。安装后通过 `sudo easy_x edit-sub` 管理用户 Token。
+> 订阅访问密码在 `easy_x install` 中交互生成或输入：回车自动生成单用户 Token；多用户可粘贴 `{"user1": "token1", "user2": "token2"}`（用户名 1–64 位字母/数字/`._-`；Token 8–128 位字母/数字/`._~-`，首字符非 `~`）。部署后用 `sudo easy_x edit-sub` 管理。
 
 ## 1. 域名注册与 Cloudflare 托管
 
@@ -54,9 +54,19 @@
 - 所有模式均使用同一 Cloudflare Zone 下的一级子域名（如 `node.example.com`、`sub.example.com`）。
 - **模式 1**：部署订阅时需 2 个子域名（直连域名 + 订阅域名）；仅输出节点时需 1 个直连域名。
 - **模式 2**：仅需 1 个橙云节点子域名；部署订阅时订阅链接同样走该橙云节点域名。
-- **模式 3**：需 2 个子域名（直连域名 + 订阅/CloudFront 节点域名），回源默认复用直连域名。
+- **模式 3**：需 2 个子域名（直连域名 + 订阅/CloudFront 节点域名），交互安装时回源复用直连域名。
 - **模式 4**：需 2 个子域名（直连域名 + 橙云节点域名）；部署订阅时订阅链接同样走该橙云节点域名。
 - 所有相关子域名 DNS 记录均由 `easy_x` 自动创建与维护；若存在旧记录，安装时可按终端提示确认接管。
+
+### 1.5 Cloudflare 控制台必选项（仅模式 2 / 4）
+
+模式 2 / 4 的 CDN 链路为 `VLESS + XHTTP`，由 Caddy 以 `h2c://` 回源。安装前请在目标 Zone 控制台确认：
+
+1. **SSL/TLS → Overview**：设为 **Full (strict)**（`easy_x` 安装与 `apply-cloud` 时会自动校验）。
+2. **Network → gRPC**：**必须开启**。XHTTP `stream-up` 上行走 HTTP/2 流，关闭会导致上行降级或截断。**该开关程序无法自动校验**，需人工在控制台确认。
+3. **Security → WAF / Bot Fight Mode**（如已开启）：放行 `/__easy_x_404_check__`、`/subscribe` 与 `/sub`，避免拦截公网探活与订阅鉴权。
+
+- 模式 3 走 CloudFront，**无需**开启 Cloudflare **Network → WebSocket**。
 
 ## 2. Cloudflare API Token 准备（全模式）
 
@@ -85,22 +95,13 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
 
 ![Cloudflare Token Zone policy 配置示意图](img/cloudflare/cloudflare-api-token-easy-x.svg)
 
-### 2.3 Cloudflare 控制台必选项（模式 2 / 模式 4）
-
-安装前请在目标 Zone 控制台确认以下设置（`easy_x` 仅校验配置，由操作者在控制台维护 Zone 级开关）：
-
-1. **SSL/TLS → Overview**：加密模式设为 **Full (strict)**。
-2. **Security → WAF / Bot Fight Mode**（如已开启）：放行 `/__easy_x_404_check__`、`/subscribe` 与 `/sub`，确保公网探活与订阅鉴权正常。
-
 ## 3. AWS 凭证准备（模式 3）
 
-模式 3 使用 **AWS CloudFront Flat-Rate Free 套餐（`$0/月`，每月 100 GB 基准流量 + 100 万次请求、无超额计费）**，由 `easy_x` 自动编排 ACM 证书、专属受管 AWS WAF Web ACL（默认 `Allow`、无拦截规则，仅满足套餐绑定前置条件）与 CloudFront 分发。AWS 密钥仅存于进程内存，本机内置 100 GiB（约 107 GB）月度下行字节保护。
+模式 3 使用 **AWS CloudFront Flat-Rate Free 套餐**（`$0/月`，含 100 GB/月基准流量与 100 万次请求、无超额计费），由 `easy_x` 自动编排 ACM 证书、受管 AWS WAF Web ACL（默认 `Allow`、无拦截规则）与全球分发。AWS 密钥仅存于进程内存，本机内置 `100 GiB`（约 `107.4 GB`）月度下行保护。
 
 > [!IMPORTANT]
-> - **账号资格**：需使用具备 Flat-Rate 套餐资格的正式计费 AWS 账号（新号 AWS Free Tier 期间暂不支持开通 Flat-Rate 套餐），单账号支持最多 3 个 CloudFront Free 套餐。
-> - **主机 AWS CLI**：无需手工安装。`easy_x` 在模式 3 的 `install` 与 `apply-cloud` 中自动安装官方 **AWS CLI v2 ≥ `2.36.12`**（内置 `pricing-plan-manager` 子命令），按内嵌的固定指纹 AWS 公钥校验官方安装脚本签名，并跟随官方最新版；`uninstall` 与 `purge-cloud` 只要求不低于该下限。
-
-安装与升级均自动完成，不需要在主机上手动执行命令。需要自检时，安装完成后运行 `aws --version`，输出 `aws-cli/2.36.12` 或更高即可（`/usr/local/bin/aws` 应优先于系统自带的旧版 v1）。
+> - **账号资格**：需使用已升级为标准付费计划的 AWS 账号（新注册 Free Tier 期间不支持开通 Flat-Rate），单账号最多支持 3 个 CloudFront Free 套餐。
+> - **主机 AWS CLI**：无需手工安装。`install` 与 `apply-cloud` 会自动安装或更新至最新官方 **AWS CLI v2 ≥ `2.36.12`**（含 `pricing-plan-manager`，按内嵌固定指纹 AWS 公钥验签安装脚本）；`uninstall` 与 `purge-cloud` 复用已达标的本机版本，缺失或低于 `2.36.12` 时也会自动安装至达标。自检运行 `aws --version`，确认 `/usr/local/bin/aws` 优先且版本达标即可。
 
 ### 3.1 注册与登录
 

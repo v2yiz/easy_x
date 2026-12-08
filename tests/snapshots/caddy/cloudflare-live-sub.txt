@@ -1,0 +1,130 @@
+{
+	admin unix//run/easy_x-caddy/admin.sock
+	auto_https off
+	grace_period 5s
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_body_idle -1s
+			write_idle -1s
+		}
+	}
+}
+
+https://node.example.com:443 {
+	tls /etc/letsencrypt/live/easy_x/fullchain.pem /etc/letsencrypt/live/easy_x/privkey.pem
+	header -Server
+
+	route {
+		@easy_x_valid_origin expression {http.request.header.X-Easy-X-Origin-Key} == 'origin-secret-1234'
+		handle @easy_x_valid_origin {
+			@easy_x_vless path /edge /edge/*
+			handle @easy_x_vless {
+				reverse_proxy h2c://127.0.0.1:10086 {
+					flush_interval -1
+				}
+			}
+
+			@easy_x_sub path /subscribe /sub
+
+			handle @easy_x_sub {
+				route {
+					root * /var/lib/easy_x/subscriptions
+					header Vary "User-Agent"
+					header Cache-Control "no-store, no-cache, must-revalidate, max-age=0"
+					header Pragma "no-cache"
+					header X-Content-Type-Options "nosniff"
+					header X-Robots-Tag "noindex, nofollow, noarchive"
+
+					@easy_x_sub_bad_method not method GET HEAD
+					respond @easy_x_sub_bad_method 405
+					@easy_x_sub_denied expression !({query.token} in ['token-alice-1','zbiqp-wmzrt-6'])
+					respond @easy_x_sub_denied 403
+					@easy_x_sub_yaml_flag expression {query.flag}.lowerAscii() in ['clash','mihomo','meta','stash','yaml']
+					@easy_x_sub_base64_flag expression {query.flag}.lowerAscii() in ['base64','uri','v2ray','shadowrocket']
+					@easy_x_sub_yaml_ua expression {http.request.header.User-Agent}.lowerAscii().matches('.*(clash|mihomo|stash|flclash|verge|bettbox).*')
+					@easy_x_sub_all expression {query.node}.lowerAscii() == 'all'
+					handle @easy_x_sub_yaml_flag {
+						header Content-Disposition "attachment; filename=main"
+						handle @easy_x_sub_all {
+							rewrite * /mihomo-all.yaml
+						}
+						handle {
+							rewrite * /mihomo.yaml
+						}
+					}
+					handle @easy_x_sub_base64_flag {
+						handle @easy_x_sub_all {
+							rewrite * /base64-all.txt
+						}
+						handle {
+							rewrite * /base64.txt
+						}
+					}
+					handle @easy_x_sub_yaml_ua {
+						header Content-Disposition "attachment; filename=main"
+						handle @easy_x_sub_all {
+							rewrite * /mihomo-all.yaml
+						}
+						handle {
+							rewrite * /mihomo.yaml
+						}
+					}
+					handle @easy_x_sub_all {
+						rewrite * /base64-all.txt
+					}
+					handle {
+						rewrite * /base64.txt
+					}
+					file_server
+				}
+			}
+
+			handle {
+				respond 404
+			}
+		}
+		handle {
+			root * /var/www/easy_x/camouflage
+			header Cache-Control "no-store"
+			header X-Frame-Options "DENY"
+			header X-Content-Type-Options "nosniff"
+			header Referrer-Policy "same-origin"
+			@easy_x_camo_dotfiles path */.*
+			handle @easy_x_camo_dotfiles {
+				respond 404
+			}
+			@easy_x_camo_auth {
+				method POST
+				path /login /api/auth/login
+			}
+			handle @easy_x_camo_auth {
+				header Content-Type "application/json; charset=utf-8"
+				respond "{\"error\":\"Invalid email or password\"}" 401
+			}
+			@easy_x_camo_page {
+				method GET HEAD
+				file {
+					try_files {path} {path}/index.html
+				}
+			}
+			handle @easy_x_camo_page {
+				file_server
+			}
+			@easy_x_camo_favicon {
+				method GET HEAD
+				path /favicon.ico
+			}
+			handle @easy_x_camo_favicon {
+				respond 204
+			}
+			@easy_x_camo_bad_method not method GET HEAD
+			handle @easy_x_camo_bad_method {
+				respond 405
+			}
+			handle {
+				respond 404
+			}
+		}
+	}
+}

@@ -154,6 +154,20 @@ def test_state_direct_construction_enforces_invariants() -> None:
         dataclasses.replace(state, schema_version=1)
 
 
+def test_state_direct_construction_strips_local_node_names() -> None:
+    """直接构造与 `from_json_dict` 必须归一化成同一个 State，否则比较与渲染会漂。"""
+    state = State.from_json_dict(_topology_payload("reality-cloudflare"))
+    assert (state.cf_node_prefix, state.direct_node_name) == ("edge", "direct-node")
+    padded = dataclasses.replace(
+        state, cf_node_prefix="\tedge ", direct_node_name=" direct-node\n"
+    )
+    assert (padded.cf_node_prefix, padded.direct_node_name) == ("edge", "direct-node")
+    assert padded == state
+    # 重名校验必须按归一化后的名字判定：`" edge "` 与 `"edge"` 是同一份配置。
+    with pytest.raises(StateError, match="must differ"):
+        dataclasses.replace(state, direct_node_name=" edge ")
+
+
 def test_state_masks_every_secret() -> None:
     state = State.from_json_dict(_topology_payload("reality-cloudfront"))
     masked = state.to_json_dict(include_secrets=False)
@@ -285,6 +299,17 @@ def test_state_rejects_case_insensitive_local_node_conflicts(
     payload["cf_node_prefix"] = cf_node_prefix
     payload["direct_node_name"] = direct_node_name
     with pytest.raises(StateError, match=match):
+        State.from_json_dict(payload)
+
+
+def test_state_strips_local_node_names_before_the_load_time_conflict_check() -> None:
+    """`" edge "` 手写前缀也必须拦住真名 `edge-Shopify` 的外部节点。"""
+    payload = _topology_payload("reality-cloudflare")
+    config, node = _subscription_with_node(0)
+    node["name"] = "edge-Shopify"
+    payload["subscription_config"] = config
+    payload["cf_node_prefix"] = " edge "
+    with pytest.raises(StateError, match=r"nodes\[0\] name collides with a local node"):
         State.from_json_dict(payload)
 
 

@@ -4,7 +4,7 @@ import platform
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
-from easy_x.adapters.core_installer import normalize_singbox_version, resolve_local_arch
+from easy_x.adapters.core_installer import normalize_xray_version, resolve_local_arch
 from easy_x.domain.cdn_edges import fixed_cdn_endpoints
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_CDN,
@@ -30,8 +30,8 @@ from easy_x.domain.validators import (
 )
 from easy_x.ports.cloud import DnsRecord
 from easy_x.renderers import (
-    build_singbox_cdn_uri,
-    build_singbox_reality_uri,
+    build_xray_cdn_uri,
+    build_xray_reality_uri,
 )
 from easy_x.workflows._common import (
     converge_cloudfront_distribution,
@@ -533,18 +533,18 @@ def update_cores(
     container: ServiceContainer,
     *,
     arch: str = "amd64",
-    singbox_version: str | None = None,
+    xray_version: str | None = None,
 ) -> tuple[str, ...]:
-    """Install the pinned Caddy release and sing-box core, then restart both."""
+    """Install the pinned Caddy release and the latest stable Xray, then restart both."""
     with container.lock.acquire(container.paths.runtime_write_lock):
         state = StateStore(container.fs, container.paths).load_state()
         requested_tag: str | None = None
-        if singbox_version is not None:
+        if xray_version is not None:
             # 版本格式在建任何文件之前校验：输错版本不应先付一次 Caddy 下载安装。
-            requested_tag = normalize_singbox_version(singbox_version)
+            requested_tag = normalize_xray_version(xray_version)
         versions = [
             container.core_installer.install_caddy(arch=arch).version,
-            container.core_installer.install_singbox(arch=arch, version=requested_tag).version,
+            container.core_installer.install_xray(arch=arch, version=requested_tag).version,
         ]
         # 两个单元都没有 ExecReload，所以这里真的是重启：新二进制的字节才会被进程加载。
         container.systemd.reload_or_restart(container.proxy_unit(state))
@@ -587,12 +587,12 @@ def get_show_info(container: ServiceContainer) -> ShowSummary:
         }
     uris: list[str] = []
     if spec.direct_reality:
-        uris.append(build_singbox_reality_uri(state))
+        uris.append(build_xray_reality_uri(state))
     if spec.cdn_provider != "none":
-        uris.append(build_singbox_cdn_uri(state))
+        uris.append(build_xray_cdn_uri(state))
         if state.deploy_subscription and state.cf_node_prefix is not None:
             uris.extend(
-                build_singbox_cdn_uri(state, server_override=domain, name_override=name)
+                build_xray_cdn_uri(state, server_override=domain, name_override=name)
                 for name, domain in fixed_cdn_endpoints(state.cf_node_prefix, spec.cdn_provider)
             )
     return ShowSummary(protocol=state.protocol, subscription_urls=urls, node_uris=tuple(uris))

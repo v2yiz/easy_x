@@ -41,7 +41,7 @@ from easy_x.domain.validators import (
 from easy_x.ports.cloud import DnsRecord
 from easy_x.renderers import (
     CamouflageArchetype,
-    parse_singbox_reality_keypair_output,
+    parse_xray_x25519_output,
     render_camouflage_site,
 )
 from easy_x.workflows._common import (
@@ -583,18 +583,18 @@ def run_install(
             progress = journal.record_local_step(progress, "core_services")
             container.core_installer.install_caddy(arch=request.arch)
             notify("已完成：Caddy 安装")
-            container.core_installer.install_singbox(arch=request.arch)
-            notify("已完成：sing-box 安装")
+            container.core_installer.install_xray(arch=request.arch)
+            notify("已完成：Xray 安装")
             # --- state document ---------------------------------------------------
             private_key: SecretStr | None = None
             if spec.direct_reality:
-                key_bin = paths.singbox_bin
-                key_result = container.runner.run([str(key_bin), "generate", "reality-keypair"])
+                key_bin = paths.xray_bin
+                key_result = container.runner.run([str(key_bin), "x25519"])
                 if key_result.returncode != 0:
                     raise ExternalCommandError(
                         f"{key_bin} 生成 Reality 密钥失败，退出码 {key_result.returncode}"
                     )
-                keypair = parse_singbox_reality_keypair_output(key_result.stdout)
+                keypair = parse_xray_x25519_output(key_result.stdout)
                 private_key = keypair.private_key
                 identity = replace(
                     identity,
@@ -753,8 +753,8 @@ def run_install(
                     (
                         container.proxy_unit(state),
                         container.systemd.render_service_unit(
-                            description="easy_x sing-box",
-                            exec_start=f"{paths.singbox_bin} run -c {paths.singbox_config}",
+                            description="easy_x xray",
+                            exec_start=f"{paths.xray_bin} run -c {paths.xray_config}",
                         ),
                     ),
                     (

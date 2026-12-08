@@ -1,10 +1,14 @@
-"""Core installation: pinned Caddy, latest stable sing-box, digest check, self-check."""
+"""Core installation: pinned Caddy, latest stable Xray, published-digest check, self-check."""
 
+import gzip
 import hashlib
 import io
 import json
 import re
+import stat
 import tarfile
+import zipfile
+import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,15 +19,15 @@ from easy_x.domain.constants import (
     CADDY_RELEASE_BASE,
     CADDY_SHA512,
     CADDY_VERSION,
-    SINGBOX_LATEST_RELEASE_API_URL,
-    SINGBOX_RELEASE_API_BASE,
-    SINGBOX_RELEASE_BASE,
+    XRAY_LATEST_RELEASE_API_URL,
+    XRAY_RELEASE_API_BASE,
+    XRAY_RELEASE_BASE,
 )
 from easy_x.domain.errors import ConfigError, ExternalCommandError, ValidationError
 from easy_x.paths import PathLayout
 from easy_x.ports.system import CommandRunner, FileStore, HttpClient
 
-CoreName = Literal["sing-box", "caddy"]
+CoreName = Literal["xray", "caddy"]
 ArchName = Literal["amd64", "arm64"]
 
 _SHA512_DIGEST_RE = re.compile(r"[0-9a-f]{128}")
@@ -33,6 +37,11 @@ _GITHUB_API_HEADERS: Mapping[str, str] = {
     "Accept": "application/vnd.github+json",
     "User-Agent": "easy_x",
     "X-GitHub-Api-Version": "2022-11-28",
+}
+# Xray 的 Linux 资产名与 GOARCH 不同名，且只发布这两个；映射表是唯一翻译点。
+_XRAY_ASSET_NAMES: Mapping[ArchName, str] = {
+    "amd64": "Xray-linux-64.zip",
+    "arm64": "Xray-linux-arm64-v8a.zip",
 }
 
 
@@ -64,7 +73,7 @@ def resolve_local_arch(machine: str) -> ArchName:
         raise ConfigError(f"不支持的 CPU 架构：{machine}") from exc
 
 
-def _archive_member(archive: bytes, member: str) -> bytes:
+def extract_tar_member(archive: bytes, member: str) -> bytes:
     """Read exactly one regular, link-free tar.gz archive member by its base name."""
     try:
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar_bundle:
@@ -87,16 +96,59 @@ def _archive_member(archive: bytes, member: str) -> bytes:
             if tar_handle is None:
                 raise ConfigError(f"archive member is unreadable: {members[found].name}")
             return tar_handle.read()
-    except tarfile.TarError as exc:
+    except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
+        # 解压损坏的 gzip 流会抛 EOFError / zlib.error / gzip.BadGzipFile（都不是 TarError
+        # 子类），一律归为不可读归档；不收宽泛的 OSError，免得文件系统错误被当成归档损坏。
         raise ConfigError(f"download is not a readable archive: {exc}") from exc
 
 
-def normalize_singbox_version(value: str) -> str:
-    """Return the ``vX.Y.Z`` release tag for a user-supplied stable version."""
+def extract_zip_member(archive: bytes, member: str) -> bytes:
+    """Read exactly one regular, link-free zip member stored under ``member`` at the root.
+
+    Entries that are not named ``member`` are skipped instead of rejected, so a release
+    zip may carry extra top-level files (``geoip.dat``, ``docs/``, …) next to the binary.
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+            found: bytes | None = None
+            for info in bundle.infolist():
+                path = safe_archive_path(info.filename, error=ConfigError)
+                if info.filename != member:
+                    continue
+                mode = (info.external_attr >> 16) & 0o170000
+                # 目录条目两种写法都要拒：真实 zip 工具写带尾斜杠的名字（先被上面的名字过滤跳
+                # 过），而 `ZipInfo("xray") + S_IFDIR` 这种无尾斜杠写法 `is_dir()` 认不出来，只能
+                # 看 external_attr。
+                if info.is_dir() or mode in {stat.S_IFLNK, stat.S_IFDIR}:
+                    raise ConfigError(f"archive member is not a regular file: {info.filename}")
+                if path.name != member or found is not None:
+                    raise ConfigError(f"archive contains duplicate members named {member}")
+                data = bundle.read(info)
+                if len(data) != info.file_size:
+                    raise ConfigError(f"archive member is truncated: {info.filename}")
+                found = data
+            if found is None:
+                raise ConfigError(f"archive does not contain {member}")
+            return found
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        RuntimeError,
+        OSError,
+        EOFError,
+        zlib.error,
+    ) as exc:
+        # 中央目录完好但条目 deflate 流被截断/损坏时，`bundle.read` 抛 EOFError 或 zlib.error
+        # （两者都不是 BadZipFile/RuntimeError/OSError 子类），必须一并归为不可读归档。
+        raise ConfigError(f"download is not a readable archive: {exc}") from exc
+
+
+def normalize_xray_version(value: str) -> str:
+    """Return the ``vX.Y.Z`` release tag for a user-supplied stable Xray version."""
     raw = value.strip()
     tag = raw if raw.startswith("v") else f"v{raw}"
     if _STABLE_TAG_RE.fullmatch(tag) is None:
-        raise ValidationError(f"sing-box 版本必须是正式稳定版（如 v1.14.8），实际：{value!r}")
+        raise ValidationError(f"Xray 版本必须是正式稳定版（如 v26.11.9），实际：{value!r}")
     return tag
 
 
@@ -111,20 +163,17 @@ class CoreInstaller:
         self._fs = fs
         self._paths = paths
 
+    def install_xray(self, *, arch: str, version: str | None = None) -> CoreInstallResult:
+        """Install the latest or requested stable Xray release and verify its .dgst digest.
 
-    def install_singbox(
-        self, *, arch: str, version: str | None = None
-    ) -> CoreInstallResult:
-        """Install the latest or requested stable sing-box release and verify its sha256.
-
-        sing-box 不发布独立校验文件，运行时以 GitHub Releases API（2022-11-28）返回的
-        资产 ``digest``（sha256）作为信任锚，并继续执行归档安全提取与版本自检。
+        Xray 为每个 Linux 资产发布同名 ``.dgst``（正文含 ``SHA2-256= <hex>`` 一行），运行时以它作为
+        信任锚：先取摘要与资产清单，再取 zip 并比对，最后做归档安全提取与版本自检。
         """
         resolved_arch = normalize_arch(arch)
         lookup_url = (
-            SINGBOX_LATEST_RELEASE_API_URL
+            XRAY_LATEST_RELEASE_API_URL
             if version is None
-            else f"{SINGBOX_RELEASE_API_BASE}/tags/{normalize_singbox_version(version)}"
+            else f"{XRAY_RELEASE_API_BASE}/tags/{normalize_xray_version(version)}"
         )
         response = self._http.request("GET", lookup_url, headers=_GITHUB_API_HEADERS)
         if response.status != 200:
@@ -134,58 +183,58 @@ class CoreInstaller:
             snippet = " ".join(response.body.decode("utf-8", "replace").split())[:160]
             if response.status in {403, 429} or remaining == "0":
                 raise ConfigError(
-                    f"sing-box release 查询被 GitHub API 限流（HTTP {response.status}，"
+                    f"Xray release 查询被 GitHub API 限流（HTTP {response.status}，"
                     f"remaining={remaining or 'unknown'}，reset={reset or 'unknown'}），"
                     f"请稍后重试或换出口：{snippet}"
                 )
-            raise ConfigError(
-                f"sing-box release 查询失败（HTTP {response.status}）：{snippet}"
-            )
+            raise ConfigError(f"Xray release 查询失败（HTTP {response.status}）：{snippet}")
         try:
             payload: object = json.loads(response.body.decode("utf-8", "replace"))
         except json.JSONDecodeError as exc:
-            raise ConfigError(
-                f"sing-box release response is not valid JSON: {exc.msg}"
-            ) from exc
+            raise ConfigError(f"Xray release response is not valid JSON: {exc.msg}") from exc
         if not isinstance(payload, dict):
-            raise ConfigError("sing-box release response must be a JSON object")
+            raise ConfigError("Xray release response must be a JSON object")
         if payload.get("draft") is not False or payload.get("prerelease") is not False:
-            raise ConfigError("sing-box release must be a published stable release")
+            raise ConfigError("Xray release must be a published stable release")
         tag = payload.get("tag_name")
         if not isinstance(tag, str) or _STABLE_TAG_RE.fullmatch(tag) is None:
-            raise ConfigError("sing-box release lookup did not resolve to a stable version tag")
+            raise ConfigError("Xray release lookup did not resolve to a stable version tag")
         resolved_version = tag.removeprefix("v")
-        archive_name = f"sing-box-{resolved_version}-linux-{resolved_arch}.tar.gz"
+        asset_name = _XRAY_ASSET_NAMES[resolved_arch]
         assets = payload.get("assets")
         if not isinstance(assets, list):
-            raise ConfigError("sing-box release response is missing assets")
-        matched = [
-            item for item in assets if isinstance(item, dict) and item.get("name") == archive_name
+            raise ConfigError("Xray release response is missing assets")
+        published = [item.get("name") for item in assets if isinstance(item, dict)]
+        if published.count(asset_name) != 1 or published.count(f"{asset_name}.dgst") != 1:
+            raise ConfigError(
+                f"Xray release must publish exactly one {asset_name} "
+                f"and exactly one {asset_name}.dgst"
+            )
+        base_url = f"{XRAY_RELEASE_BASE}/{tag}/{asset_name}"
+        dgst_text = download_bytes(self._http, f"{base_url}.dgst", error=ConfigError).decode(
+            "utf-8", "replace"
+        )
+        digests = [
+            value.strip().lower()
+            for key, _, value in [line.partition("=") for line in dgst_text.splitlines()]
+            if key.strip().upper() == "SHA2-256"
         ]
-        if len(matched) != 1:
-            raise ConfigError(f"sing-box release must publish one asset named {archive_name}")
-        digest = matched[0].get("digest")
-        if not isinstance(digest, str) or not digest.lower().startswith("sha256:"):
-            raise ConfigError(f"sing-box asset {archive_name} is missing a sha256 digest")
-        expected_sha256 = digest.split(":", 1)[1].lower()
-        if _SHA256_FULL_RE.fullmatch(expected_sha256) is None:
-            raise ConfigError(f"sing-box asset {archive_name} published an invalid sha256 digest")
-        url = f"{SINGBOX_RELEASE_BASE}/{tag}/{archive_name}"
-        archive = download_bytes(self._http, url, error=ConfigError)
+        if len(digests) != 1 or _SHA256_FULL_RE.fullmatch(digests[0]) is None:
+            raise ConfigError(f"{asset_name}.dgst must publish exactly one valid SHA2-256 digest")
+        expected_sha256 = digests[0]
+        archive = download_bytes(self._http, base_url, error=ConfigError)
         if hashlib.sha256(archive).hexdigest() != expected_sha256:
-            raise ConfigError("sing-box archive does not match the published sha256")
-        binary = _archive_member(archive, "sing-box")
+            raise ConfigError(f"{asset_name} does not match the published .dgst sha256")
+        binary = extract_zip_member(archive, "xray")
         del archive
         self._verify_version(
             binary,
-            command="sing-box",
+            command="xray",
             expected_token=resolved_version,
-            parent_dir=self._paths.singbox_bin.parent,
+            parent_dir=self._paths.xray_bin.parent,
         )
-        self._fs.write_atomic(self._paths.singbox_bin, binary, mode=0o755)
-        return CoreInstallResult(
-            "sing-box", resolved_version, self._paths.singbox_bin, resolved_arch
-        )
+        self._fs.write_atomic(self._paths.xray_bin, binary, mode=0o755)
+        return CoreInstallResult("xray", resolved_version, self._paths.xray_bin, resolved_arch)
 
     def install_caddy(self, *, arch: str) -> CoreInstallResult:
         """Install the pinned Caddy release after checking its pinned sha512 digest."""
@@ -209,7 +258,7 @@ class CoreInstaller:
         archive = download_bytes(self._http, f"{base}/{archive_name}", error=ConfigError)
         if hashlib.sha512(archive).hexdigest() != pinned:
             raise ConfigError("caddy archive does not match the pinned sha512")
-        binary = _archive_member(archive, "caddy")
+        binary = extract_tar_member(archive, "caddy")
         del archive
         self._verify_version(
             binary,
@@ -229,7 +278,7 @@ class CoreInstaller:
         parent_dir: Path | None = None,
     ) -> None:
         """Run the candidate binary from the install directory, never from noexec /tmp."""
-        directory = self._paths.singbox_bin.parent if parent_dir is None else parent_dir
+        directory = self._paths.xray_bin.parent if parent_dir is None else parent_dir
         candidate = directory / f".{command}-self-check"
         try:
             self._fs.write_atomic(candidate, binary, mode=0o755)

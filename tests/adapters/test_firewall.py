@@ -112,6 +112,36 @@ def test_ufw_skips_ipv6_rules(tmp_path: Path) -> None:
     assert [call for call in runner.calls if call[:3] == ("ufw", "--force", "delete")] == []
 
 
+def test_ufw_port_queries_read_only_tcp_rules(tmp_path: Path) -> None:
+    """`/udp` 规则不算 TCP 放行/拒绝；无协议后缀的规则按 ufw 语义算 TCP。"""
+    status = (
+        "Status: active\n"
+        "\n"
+        "     To                         Action      From\n"
+        "     --                         ------      ----\n"
+        "[ 1] 443/udp                    ALLOW IN    Anywhere\n"
+        "[ 2] 22/udp                     DENY IN     Anywhere                   "
+        "# easy_x-managed\n"
+        "[ 3] 443/tcp                    ALLOW IN    Anywhere\n"
+        "[ 4] 22                         ALLOW IN    Anywhere\n"
+        "[ 5] 51820/udp                  ALLOW IN    Anywhere                   "
+        "# easy_x-managed\n"
+        "[ 6] 9443/tcp                   ALLOW IN    Anywhere                   "
+        "# easy_x-managed\n"
+        "[ 7] 2222 on eth0               ALLOW IN    Anywhere\n"
+        "[ 8] 51821/udp on eth0          ALLOW IN    Anywhere\n"
+        "[ 9] 10.0.0.1 8081/tcp          ALLOW IN    Anywhere\n"
+    )
+    runner = _RecordingRunner(_table({("ufw", "status", "numbered"): CommandResult(0, status, "")}))
+    manager = UfwFirewallManager(runner, AtomicFileStore(), tmp_path / "ufw")
+
+    # 51820/51821 只有 UDP 放行：不算；22 与 `2222 on eth0` 无协议后缀：算 TCP；
+    # 带目的地址的 `10.0.0.1 8081/tcp` 目标列不是一个纯端口：跳过。
+    assert manager.open_ports() == {443, 9443, 22, 2222}
+    assert manager.managed_deny_ports() == set()
+    assert manager.managed_allow_ports() == {9443}
+
+
 def test_ufw_delete_stale_rules_removes_every_managed_rule(tmp_path: Path) -> None:
     rules: list[tuple[int, str, str]] = [
         (443, "Anywhere", "easy_x-managed"),

@@ -1,6 +1,6 @@
 # easy_x
 
-面向全新 **Debian 12/13** 与 **Ubuntu 22.04/24.04/26.04 LTS**（amd64 / arm64，IPv4）的单节点代理部署与运维工具。基于 Python 3.10+ 标准库，统一编排 sing-box、Caddy、UFW、Fail2ban 与 TCP 加速。
+面向全新 **Debian 12/13** 与 **Ubuntu 22.04/24.04/26.04 LTS**（amd64 / arm64，IPv4）的单节点代理部署与运维工具。基于 Python 3.10+ 标准库，统一编排 Xray-Core、Caddy、UFW、Fail2ban 与 TCP 加速。
 
 ## 详细文档
 
@@ -28,24 +28,24 @@ Host *
 
 ## 模式选择
 
-全模式统一使用最新稳定版 `sing-box` 并共用单 `443` 端口，均提供 Base64、Mihomo YAML 与官方 sing-box JSON 订阅。模式 1 提供纯 VLESS Reality 直连，模式 2 提供纯 Cloudflare CDN 链路，模式 3/4 提供 Reality 直连 + CDN 备选双链路：
+全模式统一使用最新稳定版 Xray-Core 并共用单 `443` 端口，均提供 Base64 与 Mihomo YAML 两种格式共 4 份订阅产物（`base64.txt`、`base64-all.txt`、`mihomo.yaml`、`mihomo-all.yaml`）。模式 1 提供纯 VLESS Reality 直连，模式 2 提供纯 Cloudflare CDN 链路，模式 3/4 提供 Reality 直连 + CDN 备选双链路：
 
 | 模式 | 选项 | 核心与链路协议 | 所需凭据 |
 | :--- | :--- | :--- | :--- |
-| **1. 纯 Reality** | `1` | sing-box · VLESS Reality | Cloudflare Token |
-| **2. 纯 CloudFlare** | `2` | sing-box · VLESS HTTPUpgrade | Cloudflare Token |
-| **3. Reality + CloudFront** | `3` | sing-box · VLESS Reality + WebSocket | Cloudflare Token + AWS 密钥 |
-| **4. Reality + CloudFlare** | `4` | sing-box · VLESS Reality + HTTPUpgrade | Cloudflare Token |
+| **1. 纯 Reality** | `1` | Xray · VLESS Reality + Vision | Cloudflare Token |
+| **2. 纯 CloudFlare** | `2` | Xray · VLESS XHTTP | Cloudflare Token |
+| **3. Reality + CloudFront** | `3` | Xray · VLESS Reality + WebSocket | Cloudflare Token + AWS 密钥 |
+| **4. Reality + CloudFlare** | `4` | Xray · VLESS Reality + XHTTP | Cloudflare Token |
 
 > [!NOTE]
-> - **模式 2 / 模式 4**：通过 Cloudflare 橙云转发 `VLESS + HTTPUpgrade`，Zone 设为 `Full (strict)`，内置 6 个固定大厂边缘节点；模式 2 仅需 1 个一级子域名，由 Caddy 直接监听公网 `443`。
-> - **模式 3**：使用 AWS CloudFront **Flat-Rate Free 套餐（`$0/月`，含 100 GB/月基准流量与 100 万次请求、无超额计费，需已升级为标准付费计划的 AWS 账号）**，自动编排 ACM 证书、专属受管 AWS WAF Web ACL（默认 `Allow`、无拦截规则）与全球边缘分发；订阅内置 6 个固定 AWS 边缘节点，采用标准 RFC 6455 `WebSocket`（`AllViewerExceptHostHeader` 透传握手头），内置 `100 GiB`（约 `107 GB`，略超 100 GB 基准无额外扣费）月度下行保护。
+> - **模式 2 / 模式 4**：通过 Cloudflare 橙云转发 `VLESS + XHTTP`（服务端 `mode: auto`、客户端 `stream-up`），Zone 设为 `Full (strict)`，内置 6 个固定边缘节点；模式 2 仅需 1 个一级子域名并由 Caddy 监听公网 `443`。Caddy 以 `h2c://` 回源，需在 Cloudflare **Network → gRPC** 手动开启 gRPC。
+> - **模式 3**：使用 AWS CloudFront **Flat-Rate Free 套餐**（`$0/月`，含 100 GB/月基准流量与 100 万次请求、无超额计费，需标准付费计划 AWS 账号），自动编排 ACM 证书、受管 AWS WAF Web ACL（默认 `Allow`）与全球分发；内置 6 个固定 AWS 边缘节点，走 RFC 6455 `WebSocket`（`AllViewerExceptHostHeader`），并提供 `100 GiB`（约 `107.4 GB`）月度下行熔断保护。
 
 **<span style="color:red">模式推荐：</span>**
 
 - **<span style="color:red">线路好 + 不需要备用链路，选模式 1</span>**
 - **<span style="color:red">线路一般 / 仅需 CDN 隐藏源站 IP，选模式 2</span>**
-- **<span style="color:red">线路好 + 有可用信用卡并希望CDN链路的效果也很好，选模式 3</span>**
+- **<span style="color:red">线路好 + 有可用信用卡并希望 CDN 链路的效果也很好，选模式 3</span>**
 - **<span style="color:red">线路好 + 无可用信用卡，选模式 4</span>**
 
 ## 一键安装
@@ -74,7 +74,7 @@ sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/m
 sudo easy_x show
 ```
 
-全模式均支持 **FlClash / Clash Verge Rev / Clash Mi**（Mihomo ≥ 1.19.9）与官方 **sing-box（SFA / SFI / SFM）** 直连导入，亦兼容 **Shadowrocket / v2rayN** 等客户端。详见 [客户端使用指南](docs/client-guide.md)。
+全模式均支持 **FlClash / Clash Verge Rev / Clash Mi**（Mihomo ≥ 1.19.23）与 **v2rayN / v2rayNG / Shadowrocket / Happ / OneXray** 直连导入。详见 [客户端使用指南](docs/client-guide.md)。
 
 ## 常用命令
 
@@ -83,18 +83,18 @@ sudo easy_x show
 | 命令 | 说明 |
 | :--- | :--- |
 | `easy_x init` | 主机初始化；交互迁移 SSH 端口，或修复端口侧漂移 |
-| `easy_x status` | 查看服务状态、本月 CDN 流量与脱敏配置 |
+| `easy_x status` | 查看服务状态与本月 CDN 流量（`--json` 含脱敏配置） |
 | `easy_x show` | 查看订阅链接与节点 URI |
 | `easy_x apply` | 在本机重建代理、Caddy 与订阅配置 |
 | `easy_x apply-cloud` | 同步收敛云端 DNS、CDN 与证书资源 |
 | `easy_x renew-cert` | 续期 TLS 证书并重载 Caddy |
 | `easy_x upgrade` | 更新 easy_x 代码 |
-| `easy_x update-core` | 更新代理核心（sing-box）与 Caddy 并重启 |
+| `easy_x update-core` | 更新 Xray-Core（最新稳定版，可用 `--xray-version` 指定）与锁定版 Caddy `2.11.9` 并重启 |
 | `easy_x uninstall` | 清理关联云端资源并回滚本机部署 |
 
 ## 核心特性
 
 - **单端口复用**：公网仅开放 TCP `443`，统一承载代理、CDN 回源、订阅与伪装站分流。
 - **源站保护**：模式 2/3/4 通过 `X-Easy-X-Origin-Key` 校验回源请求，其余流量静默展示伪装站；全模式集成 UFW、Fail2ban 与内网 SSRF 阻断。
-- **流量熔断**：模式 3 内置 100 GiB（约 107 GB）月度下行保护（Flat-Rate Free 套餐无超额计费），达阈值自动切换阻断态，次月 UTC 零点自动恢复。
+- **流量熔断**：模式 3 内置 `100 GiB`（约 `107.4 GB`）月度下行保护（Flat-Rate Free 套餐无超额计费），达阈值自动切换阻断态，次月 UTC 零点自动恢复。
 - **探测分析**：自动记录 `443` 端口主动探测日志，可通过 `sudo easy_x hellogfw` 统计分析。
