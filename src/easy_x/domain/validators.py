@@ -5,7 +5,7 @@ import re
 from collections.abc import Collection, Mapping, Sequence
 from typing import Literal
 
-from easy_x.domain.cdn_edges import fixed_cdn_endpoints
+from easy_x.domain.cdn_edges import cdn_group_names, fixed_cdn_endpoints
 from easy_x.domain.constants import (
     PRIVATE_IPV4_CIDRS,
     REALITY_PUBLIC_KEY_RE,
@@ -236,8 +236,13 @@ def validate_local_node_conflict(
     direct_node_name: str | None,
     cf_node_prefix: str | None,
     cdn_provider: CdnProvider,
+    check_group_names: bool = True,
 ) -> None:
-    """Reject a CDN node name that collides with the direct node or its fixed edge pool."""
+    """Reject a CDN node name that collides with the direct node or its fixed edge pool.
+
+    ``check_group_names=False`` 用于编辑交互：组名取决于后面粘贴的 cdnGroupName，
+    交给 ``validate_subscription_config`` 按最终基名判定，避免把合法配置锁死。
+    """
     if direct_node_name is None or cf_node_prefix is None:
         return
     if direct_node_name.lower() == cf_node_prefix.lower():
@@ -249,6 +254,13 @@ def validate_local_node_conflict(
             f"直连节点名称（{direct_node_name}）不能占用 CDN 节点名称（{cf_node_prefix}）"
             "下的固定边缘域节点名，请修改直连节点名称或换一个 CDN 节点名称"
         )
+    if check_group_names and cdn_provider != "none":
+        group_names = cdn_group_names(cf_node_prefix, None)
+        if direct_node_name.lower() in {name.lower() for name in group_names}:
+            raise ValidationError(
+                f"直连节点名称（{direct_node_name}）不能占用 CDN 代理组名称"
+                f"（{' / '.join(group_names)}）"
+            )
 
 
 def validate_ipv4(value: str, *, field_name: str = "ipv4") -> str:
@@ -332,6 +344,7 @@ def validate_subscription_config(
     local_node_names: Collection[str] = (),
     *,
     cdn_group_forbidden_names: Collection[str] = (),
+    cdn_node_prefix: str | None = None,
 ) -> SubscriptionConfig:
     """Validate an external subscription document and build its immutable model."""
     if not isinstance(raw, Mapping):
@@ -358,13 +371,21 @@ def validate_subscription_config(
         if not isinstance(group_name, str):
             raise ValidationError("cdnGroupName must be a string")
         cdn_group_name = validate_local_node_name(group_name, field_name="cdnGroupName")
-        forbidden_lower = {name.lower() for name in cdn_group_forbidden_names}
-        if cdn_group_name.lower() in forbidden_lower:
-            raise ValidationError(f"cdnGroupName collides with a local node: {cdn_group_name}")
+    # 组名是渲染时才拼出来的 <CDN 名称>-负载均衡 / -自动选优，重名校验得按它们算。
+    group_names = (
+        cdn_group_names(cdn_node_prefix, cdn_group_name)
+        if cdn_node_prefix is not None
+        else ()
+    )
+    forbidden_lower = {name.lower() for name in cdn_group_forbidden_names}
+    clashing = [name for name in group_names if name.lower() in forbidden_lower]
+    if clashing:
+        raise ValidationError(
+            f"CDN proxy group names collide with a local node: {', '.join(clashing)}"
+        )
     reserved_names = _RESERVED_NODE_NAMES_LOWER
     local_names = {name.lower() for name in local_node_names}
-    if cdn_group_name is not None:
-        local_names.add(cdn_group_name.lower())
+    local_names.update(name.lower() for name in group_names)
     seen_names: set[str] = set()
     nodes: list[ExternalNode] = []
     for index, entry in enumerate(nodes_raw):

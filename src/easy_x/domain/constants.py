@@ -90,8 +90,9 @@ ZABBLY_SUPPORTED_CODENAMES: frozenset[str] = frozenset(
     {"bookworm", "trixie", "jammy", "noble", "resolute"}
 )
 
-# 模式 2 / 模式 4 固化的 6 个大厂 Cloudflare 边缘接入域（不参与官方段交集，收进隐藏均载组，
-# 组名默认沿用 cf_node_prefix 并可由 cdnGroupName 自定义）：
+# 模式 2 / 模式 4 固化的 6 个大厂 Cloudflare 边缘接入域（不参与官方段交集）：
+# 收进隐藏的 `<cf_node_prefix>-负载均衡` 组，并在面板可见的
+# `<cf_node_prefix>-自动选优` url-test 组里自动选最快；两个组名都由 cdnGroupName 定基名。
 # 涵盖 2 个独立企业/BYOIP 段（23.227.38.x、208.103.161.x，不在公开 ips-v4 内）与
 # 4 组互不重叠的官方边缘段（104.18 / 104.16 / 104.19，以及 time.is 同时解析的 104.26 与 172.67）。
 CLOUDFLARE_FIXED_EDGE_ENDPOINTS: tuple[tuple[str, str], ...] = (
@@ -103,8 +104,9 @@ CLOUDFLARE_FIXED_EDGE_ENDPOINTS: tuple[tuple[str, str], ...] = (
     ("TimeIS", "time.is"),
 )
 
-# 模式 3 固化的 6 个 AWS 官方 CloudFront 边缘接入域（收进隐藏均载组 / urltest 组，
-# 组名默认沿用 cf_node_prefix 并可由 cdnGroupName 自定义）：
+# 模式 3 固化的 6 个 AWS 官方 CloudFront 边缘接入域：
+# 收进隐藏 `<cf_node_prefix>-负载均衡` 组 + 面板可见的 `<cf_node_prefix>-自动选优`
+# url-test 组 + sing-box urltest 组；两个组名都由 cdnGroupName 定基名。
 # 标签与模式 2/4 的 Cloudflare 池一致，只写域名语义，不再重复厂商标记
 # （节点名是 `<cf_node_prefix>-<标签>`，前缀本身常已带 🇺🇸AWS 这类标记）。
 # 全部为 AWS 自有基础设施域名；2026-12 人工核对 A 记录均落入 AWS 官方 ip-ranges.json

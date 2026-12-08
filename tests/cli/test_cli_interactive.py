@@ -1582,24 +1582,25 @@ def test_edit_sub_pure_reality_skips_cdn_node_name_prompt(tmp_path: Path) -> Non
 def test_edit_sub_warns_about_node_name_collisions_before_the_json_prompt(
     tmp_path: Path,
 ) -> None:
-    """重名只提示不硬拦：同一轮改本机节点名后，重名的 nodes/cdnGroupName 可在 JSON 里一并改掉。"""
+    """重名只在 JSON 编辑前提示；本轮改完即通过，保留冲突则在写入时被硬拦。"""
     host = _Host(tmp_path / "root")
     state = _reality_cloudflare_state()
-    # 改名前完全合法（不与现有机名或彼此冲突），改名后外部节点与 cdnGroupName 同时触发重名提示。
-    colliding_node = replace(state.subscription_config.nodes[0], name="cdn-renamed")
+    # 改名前完全合法（不与现有机名或彼此冲突），改名后外部节点与 CDN 代理组名同时触发重名提示。
+    colliding_node = replace(state.subscription_config.nodes[0], name="prefix-2")
     host.state_store.save_state(
         replace(
             state,
             subscription_config=replace(
                 state.subscription_config,
                 nodes=(colliding_node,),
-                cdn_group_name="direct-renamed",
+                cdn_group_name="cdn-renamed",
             ),
         )
     )
     _seed_camouflage(host)
     io = _FakeIO(
-        tty=True, lines=["", "direct-renamed", "cdn-renamed", _subscription_document("extra")]
+        tty=True,
+        lines=["", "cdn-renamed-自动选优", "prefix-2", _subscription_document("extra")],
     )
     out = StringIO()
     err = StringIO()
@@ -1615,13 +1616,114 @@ def test_edit_sub_warns_about_node_name_collisions_before_the_json_prompt(
 
     assert code == 0, err.getvalue() or out.getvalue()
     rendered = "".join(io.written)
-    assert "当前外部聚合节点与本机节点重名（cdn-renamed）" in rendered
-    assert "当前 cdnGroupName（direct-renamed）与本机节点重名" in rendered
+    assert "当前外部聚合节点与本机节点或代理组重名（prefix-2）" in rendered
+    assert "当前 CDN 代理组名（cdn-renamed-自动选优）与本机节点重名" in rendered
     # 提示必须出现在 JSON 问题之前，否则用户看不到就该决定怎么粘贴了。
-    assert rendered.index("cdnGroupName（direct-renamed）") < rendered.index("订阅配置 JSON（")
+    assert rendered.index("cdn-renamed-自动选优") < rendered.index("订阅配置 JSON（")
     config = host.state_store.load_state().subscription_config
     assert [node.name for node in config.nodes] == ["extra"]
     assert config.cdn_group_name is None
+    io.assert_all_lines_consumed()
+
+
+def test_edit_sub_allows_a_direct_node_named_after_the_default_group_of_a_custom_base(
+    tmp_path: Path,
+) -> None:
+    """自定义 cdnGroupName 时，直连名与默认派生组名同名是合法的，不能被预检锁死。"""
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_reality_cloudflare_state())
+    _seed_camouflage(host)
+    document = json.loads(_subscription_document("extra"))
+    document["cdnGroupName"] = "MyCDN"
+    io = _FakeIO(
+        tty=True,
+        lines=["", "edge-自动选优", "edge", json.dumps(document, ensure_ascii=False)],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["edit-sub", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    config = host.state_store.load_state().subscription_config
+    assert config.cdn_group_name == "MyCDN"
+    mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
+    assert '    - name: "MyCDN-负载均衡"' in mihomo
+    assert '    - name: "MyCDN-自动选优"' in mihomo
+    io.assert_all_lines_consumed()
+
+
+def test_edit_sub_warns_when_an_external_node_collides_with_a_derived_group(
+    tmp_path: Path,
+) -> None:
+    """改前缀后旧外部节点可能撞上新前缀的派生组名，JSON 编辑前应提示。"""
+    host = _Host(tmp_path / "root")
+    state = _reality_cloudflare_state()
+    node = replace(state.subscription_config.nodes[0], name="new-自动选优")
+    host.state_store.save_state(
+        replace(state, subscription_config=replace(state.subscription_config, nodes=(node,)))
+    )
+    _seed_camouflage(host)
+    io = _FakeIO(tty=True, lines=["", "", "new", _subscription_document("extra")])
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["edit-sub", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    assert "本机节点或代理组重名（new-自动选优）" in "".join(io.written)
+    io.assert_all_lines_consumed()
+
+
+def test_edit_sub_reprompts_when_a_node_collides_with_a_derived_cdn_group(
+    tmp_path: Path,
+) -> None:
+    """撞上 `<CDN 名称>-自动选优` / `-负载均衡` 时应提示重贴，而不是抛 StateError 中止。"""
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_reality_cloudflare_state())
+    _seed_camouflage(host)
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "",
+            "",
+            "edge",
+            _subscription_document("edge-自动选优"),
+            _subscription_document("extra"),
+        ],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["edit-sub", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "订阅配置未通过校验" in rendered
+    assert "collides with a local node: edge-自动选优" in rendered
+    config = host.state_store.load_state().subscription_config
+    assert [node.name for node in config.nodes] == ["extra"]
     io.assert_all_lines_consumed()
 
 
@@ -1829,6 +1931,50 @@ def test_install_reprompts_a_cdn_node_name_colliding_with_a_fixed_edge_name(
     rendered = "".join(io.written)
     assert "直连节点名称（edge-Visa-SG）不能占用 CDN 节点名称（edge）" in rendered
     assert host.state_store.load_state().cf_node_prefix == "edge2"
+    io.assert_all_lines_consumed()
+
+
+def test_install_reprompts_a_cdn_node_name_colliding_with_a_derived_group_name(
+    tmp_path: Path,
+) -> None:
+    """直连名占用了 <前缀>-自动选优 / -负载均衡：安装问答当场报错重问。"""
+    host = _Host(tmp_path / "root")
+    _init_host(host)
+    io = _FakeIO(
+        tty=True,
+        lines=[
+            "4",  # reality-cloudflare
+            "1",  # 订阅部署：部署
+            "example.com",
+            "direct.example.com",
+            "node.example.com",
+            "cdn-自动选优",  # 直连名撞上默认派生组名
+            "cdn",  # 与上面的直连名冲突 -> 报错重问
+            "cdn2",
+            "main",
+            _OWNER_TOKEN,
+            "203.0.113.10",
+            "",
+            "",
+        ],
+        secrets=[_CF_TOKEN],
+    )
+    out = StringIO()
+    err = StringIO()
+
+    code = main(
+        ["install", "--json"],
+        container=host.container,
+        is_root=lambda: True,
+        io=io,
+        stdout=out,
+        stderr=err,
+    )
+
+    assert code == 0, err.getvalue() or out.getvalue()
+    rendered = "".join(io.written)
+    assert "直连节点名称（cdn-自动选优）不能占用 CDN 代理组名称" in rendered
+    assert host.state_store.load_state().cf_node_prefix == "cdn2"
     io.assert_all_lines_consumed()
 
 

@@ -344,12 +344,16 @@ def _validate_cdn_node_name(
     *,
     direct_node_name: str | None,
     cdn_provider: CdnProvider,
+    check_group_names: bool = True,
 ) -> str:
     normalized = validate_local_node_name(value, field_name="CDN 节点名称")
+    # 安装问答里组名就是前缀，当场拦截；编辑路径的组名取决于稍后粘贴的
+    # cdnGroupName，传 check_group_names=False，交给 validate_subscription_config。
     validate_local_node_conflict(
         direct_node_name=direct_node_name,
         cf_node_prefix=normalized,
         cdn_provider=cdn_provider,
+        check_group_names=check_group_names,
     )
     return normalized
 
@@ -360,6 +364,7 @@ def prompt_cf_node_prefix(
     *,
     direct_node_name: str | None,
     cdn_provider: CdnProvider,
+    check_group_names: bool = True,
 ) -> str:
     """Ask the CDN node display name, keeping ``default`` on Enter."""
     return prompt_text(
@@ -367,7 +372,10 @@ def prompt_cf_node_prefix(
         "CDN 节点名称（客户端显示名，如 cdn）",
         default=default,
         validator=lambda value: _validate_cdn_node_name(
-            value, direct_node_name=direct_node_name, cdn_provider=cdn_provider
+            value,
+            direct_node_name=direct_node_name,
+            cdn_provider=cdn_provider,
+            check_group_names=check_group_names,
         ),
     )
 

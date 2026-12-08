@@ -423,10 +423,14 @@ def edit_subscription(
             )
         else:
             effective_cf_node_prefix = state.cf_node_prefix
+        # 派生组名取决于文档里的 cdnGroupName：交给紧接其后的
+        # validate_subscription_config 按最终基名判定（它同时还查外部节点与组名冲突），
+        # 这里只查前缀与固定边缘域的不变量。
         validate_local_node_conflict(
             direct_node_name=effective_direct_node_name,
             cf_node_prefix=effective_cf_node_prefix,
             cdn_provider=spec.cdn_provider,
+            check_group_names=False,
         )
         local_names = tuple(
             name
@@ -450,6 +454,7 @@ def edit_subscription(
             raw,
             local_node_names=local_names,
             cdn_group_forbidden_names=forbidden_group_names,
+            cdn_node_prefix=effective_cf_node_prefix,
         )
         updated = replace(
             state,

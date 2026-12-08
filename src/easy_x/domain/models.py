@@ -267,25 +267,9 @@ class State:
         cdn_group_name = self.subscription_config.cdn_group_name
         if cdn_group_name is not None:
             validators.validate_local_node_name(cdn_group_name, field_name="cdnGroupName")
-            if (
-                self.direct_node_name is not None
-                and cdn_group_name.lower() == self.direct_node_name.lower()
-            ):
-                raise StateError("cdnGroupName must differ from direct_node_name")
-            if (
-                spec.cdn_provider != "none"
-                and self.cf_node_prefix is not None
-                and cdn_group_name.lower() in {
-                    name.lower()
-                    for name, _domain in fixed_cdn_endpoints(
-                        self.cf_node_prefix, spec.cdn_provider
-                    )
-                }
-            ):
-                raise StateError(
-                    "cdnGroupName must not reuse a fixed edge node name of"
-                    f" cf_node_prefix {self.cf_node_prefix}"
-                )
+        # 派生组名（<CDN 名称>-负载均衡 / -自动选优）的撞名校验统一在
+        # validators.validate_subscription_config 里做（它知道 cf_node_prefix），
+        # 避免两份实现漂移；这里只保留加载期的本机节点不变量。
         if self.cf_node_domain is not None and self.direct_domain == self.cf_node_domain:
             raise StateError("direct_domain must differ from cf_node_domain")
         if self.cdn_traffic_protection_gb is not None and self.cdn_traffic_protection_gb <= 0:
@@ -362,6 +346,7 @@ class State:
                     config_raw,
                     local_node_names=local_names,
                     cdn_group_forbidden_names=cdn_group_forbidden,
+                    cdn_node_prefix=cf_node_prefix,
                 ),
                 mihomo_template_snapshot=_as_str(raw, "mihomo_template_snapshot"),
                 scheduled_reboot_enabled=v.parse_bool(

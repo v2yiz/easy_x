@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from easy_x.domain.cdn_edges import fixed_cdn_endpoints
+from easy_x.domain.cdn_edges import cdn_group_names, fixed_cdn_endpoints
 from easy_x.domain.errors import ConfigError
 from easy_x.domain.models import State, VlessRealityNode, VlessXhttpNode
 from easy_x.domain.topology import get_topology
@@ -46,8 +46,9 @@ def render_subscription_bundle(
     """Render every subscription product once per node for both default and -all variants.
 
     全模式统一使用 sing-box 核心，均产出 Base64、Mihomo YAML 与 sing-box JSON（6 份产物）。
-    模式 2/3/4 的 Mihomo ``PROXY`` 保留隐藏均载组（6 个固定边缘域，模式 3/4 另含直连），
-    Base64 平铺单 CDN 节点与固定节点（模式 3/4 另含直连）；``singbox{,-all}.json`` 用
+    每个 CDN 模式的 Mihomo ``PROXY`` 都保留隐藏的 ``<CDN 名称>-负载均衡`` 组（``hidden: true``）
+    与面板可见的 ``<CDN 名称>-自动选优`` url-test 组（``hidden: false``，25ms 容差）；
+    Base64 平铺单 CDN 节点与固定节点（模式 3/4 另含直连）；``singbox{,-all}.json`` 只用
     ``urltest`` 组（3m / 30ms 容差 / 14m 空闲超时）聚合 6 个固定边缘域。
     """
     spec = get_topology(state.protocol)
@@ -62,9 +63,11 @@ def render_subscription_bundle(
             raise ConfigError(f"{state.protocol.value} 缺少直连节点名")
         direct = (build_singbox_reality_uri(state), build_mihomo_singbox_reality_yaml(state))
         products.append((False, direct_node_name, *direct))
-    # 模式 2/3/4 的固定边缘域节点进 Mihomo 隐藏均载组，单 CDN 节点只服务 Base64。
+    # 模式 2/3/4 的固定边缘域节点进 Mihomo 两个 CDN 组（隐藏负载均衡 + 可见自动选优），
+    # 单 CDN 节点只服务 Base64。
     cdn_prefix: str | None = None
     cdn_load_balance_group: str | None = None
+    cdn_auto_group: str | None = None
     if spec.cdn_provider != "none":
         cdn_prefix = state.cf_node_prefix
         if cdn_prefix is None:
@@ -78,7 +81,9 @@ def render_subscription_bundle(
                 build_mihomo_singbox_cdn_yaml(state),
             )
         )
-        cdn_load_balance_group = state.subscription_config.cdn_group_name or cdn_prefix
+        cdn_load_balance_group, cdn_auto_group = cdn_group_names(
+            cdn_prefix, state.subscription_config.cdn_group_name
+        )
         for name, domain in fixed_cdn_endpoints(cdn_prefix, spec.cdn_provider):
             fixed_cdn_names.append(name)
             products.append(
@@ -109,8 +114,24 @@ def render_subscription_bundle(
             raise ConfigError(f"Mihomo 模板占位符必须且只能出现一次：{marker}")
     files: dict[str, bytes] = {}
     groups: list[str] = []
+    if cdn_auto_group is not None:
+        # 面板可见的自动测速组：6 个固定边缘域按 url-test 选最快，结果直接进 PROXY。
+        groups.extend(
+            [
+                f"    - name: {json_scalar(cdn_auto_group)}",
+                "      type: url-test",
+                "      hidden: false",
+                "      url: 'https://www.gstatic.com/generate_204'",
+                "      interval: 300",
+                # 比当前节点快 25ms 以上才换，兼顾“贴近最优”与避免抖动频繁切。
+                "      tolerance: 25",
+                "      lazy: false",
+                "      proxies:",
+                *(f"        - {json_scalar(name)}" for name in fixed_cdn_names),
+            ]
+        )
     if cdn_load_balance_group is not None:
-        # 隐藏均载组：6 个固定边缘域按 round-robin 打散，直接作为 PROXY 备选成员，面板不展开。
+        # 隐藏负载均衡组：6 个固定边缘域按 round-robin 打散，直接作为 PROXY 备选成员，面板不展开。
         groups.extend(
             [
                 f"    - name: {json_scalar(cdn_load_balance_group)}",
@@ -119,7 +140,9 @@ def render_subscription_bundle(
                 "      hidden: true",
                 "      url: 'https://www.gstatic.com/generate_204'",
                 "      interval: 300",
-                "      lazy: false",
+                # 懒加载：只在选中该组时探测，避免与可见的自动选优组重复消耗
+                # 免费额度里的请求数（隐藏组的面板延迟也没人看）。
+                "      lazy: true",
                 "      proxies:",
                 *(f"        - {json_scalar(name)}" for name in fixed_cdn_names),
             ]
@@ -132,14 +155,17 @@ def render_subscription_bundle(
         mihomo_chosen = [entry for entry in chosen if entry[1] not in cdn_node_set]
         names = [name for _, name, _, _ in mihomo_chosen]
         if cdn_load_balance_group is not None:
-            # 6 个固定边缘节点收进隐藏均载组（默认沿用 cf_node_prefix，可由 cdnGroupName 覆盖），
-            # 不平铺进 PROXY；Mihomo PROXY 保留直连与该均载组（外加外部聚合节点）。
+            # 6 个固定边缘节点收进隐藏负载均衡组（组名 = `<CDN 名称>-负载均衡`），
+            # 不平铺进 PROXY；Mihomo PROXY 保留直连、两个 CDN 组（外加外部聚合节点）。
             non_grouped = [name for name in names if name not in fixed_cdn_set]
+            head = [cdn_load_balance_group]
+            if cdn_auto_group is not None:
+                head.append(cdn_auto_group)
             if direct_node_name is not None and direct_node_name in non_grouped:
                 rest = [name for name in non_grouped if name != direct_node_name]
-                names = [direct_node_name, cdn_load_balance_group, *rest]
+                names = [direct_node_name, *head, *rest]
             else:
-                names = [cdn_load_balance_group, *non_grouped]
+                names = [*head, *non_grouped]
         blocks = [block for _, _, _, block in mihomo_chosen]
         files[f"base64{suffix}.txt"] = base64.b64encode("\n".join(uris).encode()) + b"\n"
         output: list[str] = []
@@ -189,11 +215,11 @@ def render_subscription_bundle(
         proxy_members: list[str] = []
         if direct_node_name is not None:
             proxy_members.append(direct_node_name)
-        if cdn_load_balance_group is not None:
+        if cdn_auto_group is not None:
             cdn_group_outbounds.append(
                 {
                     "type": "urltest",
-                    "tag": cdn_load_balance_group,
+                    "tag": cdn_auto_group,
                     "outbounds": list(fixed_cdn_names),
                     "url": "https://www.gstatic.com/generate_204",
                     "interval": "3m",
@@ -201,7 +227,7 @@ def render_subscription_bundle(
                     "idle_timeout": "14m",
                 }
             )
-            proxy_members.append(cdn_load_balance_group)
+            proxy_members.append(cdn_auto_group)
         proxy_members.extend(node.name for node in supported_nodes)
         outbounds: list[dict[str, object]] = [
             {

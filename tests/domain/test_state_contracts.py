@@ -238,8 +238,14 @@ def test_state_rejects_a_reality_public_key_that_is_not_43_characters(value: str
             "collides with a local node",
         ),
         (
-            lambda p: p["subscription_config"].__setitem__("cdnGroupName", "edge-static"),
-            "cdnGroupName collides with a local node",
+            lambda p: p["subscription_config"]["nodes"][0].__setitem__(
+                "name", "edge-自动选优"
+            ),
+            "nodes[0] name collides with a local node",
+        ),
+        (
+            lambda p: p.__setitem__("direct_node_name", "edge-负载均衡"),
+            "CDN proxy group names collide with a local node",
         ),
     ],
     ids=[
@@ -248,7 +254,8 @@ def test_state_rejects_a_reality_public_key_that_is_not_43_characters(value: str
         "quota-zero",
         "local-name-collision",
         "edge-pool-node-collision",
-        "cdn-group-edge-pool-collision",
+        "external-node-vs-cdn-group",
+        "direct-node-vs-cdn-group",
     ],
 )
 def test_state_rejects_legacy_documents_with_a_locatable_error(
