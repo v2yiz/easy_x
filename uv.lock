@@ -81,7 +81,7 @@ wheels = [
 
 [[package]]
 name = "easy-x"
-version = "0.34.1"
+version = "0.34.2"
 source = { editable = "." }
 
 [package.dev-dependencies]

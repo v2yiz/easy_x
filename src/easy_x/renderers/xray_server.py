@@ -579,7 +579,13 @@ def build_xray_cdn_uri(
 
 
 def build_mihomo_xray_reality_yaml(state: State) -> str:
-    """Mihomo proxy entry for the Xray Reality node (classic X25519, without ML-KEM)."""
+    """Mihomo proxy entry for the Xray Reality node (X25519MLKEM768, Xray 25+ 密钥族).
+
+    ``xray x25519`` 自 25.x 起生成的是 X25519MLKEM768 可用的密钥（输出标签变成
+    ``Password (PublicKey)`` 并附带 ``Hash32``）；Mihomo 若不显式置
+    ``support-x25519mlkem768: true``，就只会跑经典 X25519 握手，与这种密钥族协商不上。
+    本仓的 Xray 始终跟随最新稳定版，所以直连节点固定下发这一开关。
+    """
     domain, node_name, public_key, short_id = _reality_identity(state)
     return render_vless_mihomo_yaml(
         name=node_name,
@@ -593,6 +599,7 @@ def build_mihomo_xray_reality_yaml(state: State) -> str:
             "    reality-opts:",
             f"      public-key: {json_scalar(public_key)}",
             f"      short-id: {json_scalar(short_id)}",
+            "      support-x25519mlkem768: true",
         ],
     )
 

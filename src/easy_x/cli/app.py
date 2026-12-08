@@ -68,7 +68,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.34.1"
+DEFAULT_VERSION = "0.34.2"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -317,6 +317,11 @@ def _offer_reboot(container: ServiceContainer, io: PromptIO, *, required: bool) 
         raise ExternalCommandError(
             f"触发重启失败（退出码 {result.returncode}）{detail}：请手动执行 sudo reboot"
         )
+    # systemd 接单后要十几秒才真正进入关机，期间终端无响应是正常的。
+    io.write(
+        "已提交重启：systemd 通常需要 10-20 秒才开始关机，期间终端会短暂无响应，"
+        "请勿重复执行 sudo reboot。\n"
+    )
     # 返回码 0 只代表请求已交给 systemd：容器化 VPS、屏蔽的 reboot.target 或被取消的作业
     # 都会静默不重启，所以再确认作业队列里真有关机作业；查询失败说明已在关机。
     try:

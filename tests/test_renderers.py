@@ -476,7 +476,9 @@ def test_xray_cdn_uris_and_mihomo_follow_transport() -> None:
     ):
         assert setting in xhttp_yaml
     assert "v2ray-http-upgrade" not in xhttp_yaml
-    assert "support-x25519mlkem768" not in build_mihomo_xray_reality_yaml(cloudflare)
+    # 直连节点必须显式声明 X25519MLKEM768：Xray 25+ 的 x25519 密钥族默认走混合握手。
+    reality_yaml = build_mihomo_xray_reality_yaml(cloudflare)
+    assert "      support-x25519mlkem768: true" in reality_yaml
 
 
 def test_parse_xray_x25519_output_and_errors() -> None:
@@ -1166,6 +1168,11 @@ def test_subscription_base64_order_and_external_contract() -> None:
     all_uris = base64.b64decode(bundle.files["base64-all.txt"]).decode("utf-8").splitlines()
     assert len(all_uris) == 12
     assert "#opt-reality-ext" in all_uris[11]
+    # 真正下发给客户端的 Mihomo 产物也得带上 ML-KEM 开关，否则直连节点仍只跑经典握手。
+    assert (
+        "      support-x25519mlkem768: true"
+        in bundle.files["mihomo.yaml"].decode("utf-8")
+    )
 
 
 def test_fixed_edge_node_names_do_not_repeat_a_provider_token() -> None:
@@ -1645,7 +1652,7 @@ def test_reality_cloudflare_xray_server_uris_subscription_and_caddy() -> None:
     assert "security=reality" in build_xray_reality_uri(state)
     cdn_uri = build_xray_cdn_uri(state)
     assert "type=xhttp" in cdn_uri and "alpn=h2" in cdn_uri
-    assert "support-x25519mlkem768" not in build_mihomo_xray_reality_yaml(state)
+    assert "      support-x25519mlkem768: true" in build_mihomo_xray_reality_yaml(state)
     cdn_yaml = build_mihomo_xray_cdn_yaml(state)
     assert "    network: xhttp" in cdn_yaml and "      - h2" in cdn_yaml
     bundle = render_subscription_bundle(

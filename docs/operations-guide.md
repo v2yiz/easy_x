@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.34.1 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.34.2 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐时，执行 `sudo easy_x apply-cloud` 会自动安装或跟随最新官方 AWS CLI v2 并校验版本，补齐 IAM 权限后即可收敛）。
@@ -220,6 +220,6 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 | **订阅返回 403 / 404** | 403 核对 Token，404 核对路径（`/subscribe` 或 `/sub`），执行 `sudo easy_x show` 获取正确链接。 |
 | **`apply-cloud` 公网验收失败** | 先执行 `sudo easy_x apply` 确认本机服务与证书正常，再重跑 `sudo easy_x apply-cloud`；未部署订阅时公网探针会请求 `POST /__easy_x_404_check__`（返回 `405` 说明 CDN 未注入源站头），若开启 Cloudflare WAF / Bot Fight Mode 请放行 `/__easy_x_404_check__`，部署订阅时请一并放行 `/subscribe`、`/sub`（避免 WAF 的 `403` 掩盖 Token 守卫校验）。 |
 | **CloudFront 部署等待超时** | AWS 边缘队列繁忙所致，稍后重跑 `sudo easy_x apply-cloud` 即可幂等继续。 |
-| **收尾选“立即重启”后主机没重启** | 收尾执行 `systemctl reboot -i` 并确认 `systemctl list-jobs` 已排入关机作业；未排入或返回非零时会报 `触发重启失败（退出码 N）` 或 `重启未生效`（退出码 `5`）。请排查容器化虚拟化（`systemd-detect-virt`）或被屏蔽的 `reboot.target`，再手动 `sudo reboot`。 |
+| **收尾选“立即重启”后主机没重启** | 收尾执行 `systemctl reboot -i` 并确认 `systemctl list-jobs` 已排入关机作业；未排入或返回非零时会报 `触发重启失败（退出码 N）` 或 `重启未生效`（退出码 `5`）。该命令提交后 systemd 通常要 `10-20` 秒才真正开始关机，期间终端无响应、回到提示符属正常，请勿重复执行或中断；超过半分钟仍未重启再排查容器化虚拟化（`systemd-detect-virt`）或被屏蔽的 `reboot.target`，然后手动 `sudo reboot`。 |
 | **Flat-Rate Free 订阅或卸载/清理失败** | 1）核对 `aws --version` ≥ `2.36.12` 且 `/usr/local/bin/aws` 优先（常见失败原因：`awscli.amazonaws.com` 不可达、临时磁盘不足约 400 MB 或 `/usr/bin/aws` 旧版抢先）；2）核对 `EasyXCloudFrontPolicy` 包含 `CloudFrontFlatRateWaf` 与 `CloudFrontFlatRateSubscription`（含 `cloudwatch:GetMetricData`、`freetier:GetAccountPlanState`、`shield:ListProtections`，缺权会报 `AccessDeniedException`），账号已升级标准付费计划且 Free 名额未满 3 个；3）安装阶段订阅失败会自动回滚本机并保留已建云资源（可重装续用或 `purge-cloud` 清理）；仅卸载/清理时 WAF 删除失败需核对 `cloudfront:ListDistributionsByWebACLId`；4）若报 `still covered by a flat-rate plan` 或 `keeps its flat-rate plan until`，说明订阅尚未解绑（`SYNC_IN_PROGRESS` 通常 2–5 分钟）或仍绑着付费套餐（取消要到账期结束才生效），等解绑完成后重跑 `sudo easy_x uninstall`，勿在套餐生效期间手工改分发配置。 |
 | **升级后报节点名冲突（退出码 4）** | 若旧 `state.json` 中 `direct_node_name`、`cdnGroupName` 或外部节点名与 `cf_node_prefix` 或固定边缘节点名重名（不区分大小写），加载状态即以退出码 `4` 失败（如 `direct_node_name must differ from cf_node_prefix`、`direct_node_name must not reuse a fixed edge node name of cf_node_prefix <前缀>`、`CDN proxy group names collide with a local node`、`nodes[N] name collides with a local node`）。需手工编辑 `/etc/easy_x/state.json` 改名后执行 `sudo easy_x apply`（改 `cf_node_prefix` 会同步变动所有 CDN 节点与组名，客户端需重新拉取订阅）。 |

@@ -1227,6 +1227,8 @@ def test_install_always_offers_the_closing_reboot(tmp_path: Path) -> None:
     # 安装完成后重启是必做项，与是否待激活内核无关。
     assert "安装完成后需要重启一次" in text
     assert "runner:systemctl reboot -i" in host.calls.entries
+    # systemd 接单后要十几秒才关机，提示必须说清楚，避免用户当卡住又重发一次 reboot。
+    assert "10-20 秒才开始关机" in text
     assert not any(entry.startswith("firewall.deny") for entry in host.calls.entries)
 
 
