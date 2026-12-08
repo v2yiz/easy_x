@@ -5,7 +5,7 @@ import re
 from collections.abc import Collection, Mapping, Sequence
 from typing import Literal
 
-from easy_x.domain.cdn_edges import cdn_group_names, fixed_cdn_endpoints
+from easy_x.domain.cdn_edges import cdn_auto_group_name, fixed_cdn_endpoints
 from easy_x.domain.constants import (
     PRIVATE_IPV4_CIDRS,
     REALITY_PUBLIC_KEY_RE,
@@ -255,11 +255,10 @@ def validate_local_node_conflict(
             "下的固定边缘域节点名，请修改直连节点名称或换一个 CDN 节点名称"
         )
     if check_group_names and cdn_provider != "none":
-        group_names = cdn_group_names(cf_node_prefix, None)
-        if direct_node_name.lower() in {name.lower() for name in group_names}:
+        group_name = cdn_auto_group_name(cf_node_prefix, None)
+        if direct_node_name.lower() == group_name.lower():
             raise ValidationError(
-                f"直连节点名称（{direct_node_name}）不能占用 CDN 代理组名称"
-                f"（{' / '.join(group_names)}）"
+                f"直连节点名称（{direct_node_name}）不能占用 CDN 代理组名称（{group_name}）"
             )
 
 
@@ -371,21 +370,21 @@ def validate_subscription_config(
         if not isinstance(group_name, str):
             raise ValidationError("cdnGroupName must be a string")
         cdn_group_name = validate_local_node_name(group_name, field_name="cdnGroupName")
-    # 组名是渲染时才拼出来的 <CDN 名称>-负载均衡 / -自动选优，重名校验得按它们算。
-    group_names = (
-        cdn_group_names(cdn_node_prefix, cdn_group_name)
+    # 组名是渲染时才拼出来的 <CDN 名称>-自动选优，重名校验得按它算。
+    derived_group = (
+        cdn_auto_group_name(cdn_node_prefix, cdn_group_name)
         if cdn_node_prefix is not None
-        else ()
+        else None
     )
     forbidden_lower = {name.lower() for name in cdn_group_forbidden_names}
-    clashing = [name for name in group_names if name.lower() in forbidden_lower]
-    if clashing:
+    if derived_group is not None and derived_group.lower() in forbidden_lower:
         raise ValidationError(
-            f"CDN proxy group names collide with a local node: {', '.join(clashing)}"
+            f"CDN proxy group name collides with a local node: {derived_group}"
         )
     reserved_names = _RESERVED_NODE_NAMES_LOWER
     local_names = {name.lower() for name in local_node_names}
-    local_names.update(name.lower() for name in group_names)
+    if derived_group is not None:
+        local_names.add(derived_group.lower())
     seen_names: set[str] = set()
     nodes: list[ExternalNode] = []
     for index, entry in enumerate(nodes_raw):

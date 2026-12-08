@@ -1737,8 +1737,8 @@ def test_edit_sub_allows_a_direct_node_named_after_the_default_group_of_a_custom
     config = host.state_store.load_state().subscription_config
     assert config.cdn_group_name == "MyCDN"
     mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
-    assert '    - name: "MyCDN-负载均衡"' in mihomo
     assert '    - name: "MyCDN-自动选优"' in mihomo
+    assert "负载均衡" not in mihomo
     io.assert_all_lines_consumed()
 
 
@@ -1774,7 +1774,7 @@ def test_edit_sub_warns_when_an_external_node_collides_with_a_derived_group(
 def test_edit_sub_reprompts_when_a_node_collides_with_a_derived_cdn_group(
     tmp_path: Path,
 ) -> None:
-    """撞上 `<CDN 名称>-自动选优` / `-负载均衡` 时应提示重贴，而不是抛 StateError 中止。"""
+    """撞上 `<CDN 名称>-自动选优` 时应提示重贴，而不是抛 StateError 中止。"""
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_reality_cloudflare_state())
     _seed_camouflage(host)
@@ -2019,7 +2019,7 @@ def test_install_reprompts_a_cdn_node_name_colliding_with_a_fixed_edge_name(
 def test_install_reprompts_a_cdn_node_name_colliding_with_a_derived_group_name(
     tmp_path: Path,
 ) -> None:
-    """直连名占用了 <前缀>-自动选优 / -负载均衡：安装问答当场报错重问。"""
+    """直连名占用了 <前缀>-自动选优：安装问答当场报错重问。"""
     host = _Host(tmp_path / "root")
     _init_host(host)
     io = _FakeIO(

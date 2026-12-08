@@ -37,7 +37,7 @@
 - **模式 3（Reality + CloudFront）**：Reality 直连 + CloudFront `VLESS + WebSocket`（`alpn=http/1.1`），搭配 6 个固定 AWS 边缘域。
 - **模式 4（Reality + CloudFlare）**：Reality 直连 + 橙云 `VLESS + XHTTP`（参数同模式 2）。
 - **CDN 订阅聚合结构（模式 2 / 3 / 4 共用）**：
-  - **Mihomo**：`PROXY` 内挂两个隐藏的 6 域优选组——`<CDN 名称>-负载均衡`（`round-robin`）与 `<CDN 名称>-自动选优`（`url-test`），均设为 `hidden: true`、`lazy: true`（不在面板单独展开，也不输出单 CDN 节点）。基名继承 `cf_node_prefix`，可在 `sudo easy_x edit-sub` 中通过 `cdnGroupName` 自定义。
+  - **Mihomo**：`PROXY` 内挂一个隐藏的 6 域优选组——`<CDN 名称>-自动选优`（`url-test`，`hidden: true`、`lazy: true`，不在面板单独展开，也不输出单 CDN 节点）。基名继承 `cf_node_prefix`，可在 `sudo easy_x edit-sub` 中通过 `cdnGroupName` 自定义。
   - **Base64**：平铺输出单 CDN 节点 + 6 个固定边缘域（模式 3 / 4 另含直连节点），不带分组。
   - **自定义节点与接入地址**：`cdnEdgeAddress` 在任意 CDN 模式可设，仅替换 Base64 单 CDN 节点的连接地址（SNI 与 `Host` 保持原域名）；外部聚合节点同时写入 Base64 与 Mihomo。
 - **时钟同步**：Reality 校验 2 分钟时间窗，客户端需开启系统自动网络校时。

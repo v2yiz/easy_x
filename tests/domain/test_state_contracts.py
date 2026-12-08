@@ -258,8 +258,8 @@ def test_state_rejects_a_reality_public_key_that_is_not_43_characters(value: str
             "nodes[0] name collides with a local node",
         ),
         (
-            lambda p: p.__setitem__("direct_node_name", "edge-负载均衡"),
-            "CDN proxy group names collide with a local node",
+            lambda p: p.__setitem__("direct_node_name", "edge-自动选优"),
+            "CDN proxy group name collides with a local node",
         ),
     ],
     ids=[

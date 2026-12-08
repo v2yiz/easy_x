@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from easy_x.domain.cdn_edges import cdn_group_names, fixed_cdn_endpoints
+from easy_x.domain.cdn_edges import cdn_auto_group_name, fixed_cdn_endpoints
 from easy_x.domain.errors import ConfigError
 from easy_x.domain.models import State, VlessRealityNode, VlessXhttpNode
 from easy_x.domain.topology import get_topology
@@ -40,8 +40,7 @@ def render_subscription_bundle(
     """Render every subscription product once per node for both default and -all variants.
 
     全模式统一使用 Xray 核心，均产出 ``base64{,-all}.txt`` 与 ``mihomo{,-all}.yaml``
-    四份产物。每个 CDN 模式的 Mihomo ``PROXY`` 都保留两个隐藏的 6 域组：
-    ``<CDN 名称>-负载均衡``（``hidden: true`` / ``lazy: true``，round-robin）与
+    四份产物。每个 CDN 模式的 Mihomo ``PROXY`` 保留一个隐藏的 6 域优选组：
     ``<CDN 名称>-自动选优``（``hidden: true`` / ``lazy: true``，30ms 容差的 url-test）；
     Base64 是纯链接列表，平铺单 CDN 节点与固定节点（模式 3/4 另含直连）。
     """
@@ -57,10 +56,9 @@ def render_subscription_bundle(
             raise ConfigError(f"{state.protocol.value} 缺少直连节点名")
         direct = (build_xray_reality_uri(state), build_mihomo_xray_reality_yaml(state))
         products.append((False, direct_node_name, *direct))
-    # 模式 2/3/4 的固定边缘域节点进 Mihomo 两个 CDN 组（负载均衡与自动选优都 `hidden: true`），
+    # 模式 2/3/4 的固定边缘域节点进 Mihomo 隐藏自动选优组（`hidden: true`），
     # 单 CDN 节点只服务 Base64。
     cdn_prefix: str | None = None
-    cdn_load_balance_group: str | None = None
     cdn_auto_group: str | None = None
     if spec.cdn_provider != "none":
         cdn_prefix = state.cf_node_prefix
@@ -75,7 +73,7 @@ def render_subscription_bundle(
                 build_mihomo_xray_cdn_yaml(state),
             )
         )
-        cdn_load_balance_group, cdn_auto_group = cdn_group_names(
+        cdn_auto_group = cdn_auto_group_name(
             cdn_prefix, state.subscription_config.cdn_group_name
         )
         for name, domain in fixed_cdn_endpoints(cdn_prefix, spec.cdn_provider):
@@ -123,22 +121,6 @@ def render_subscription_bundle(
                 *(f"        - {json_scalar(name)}" for name in fixed_cdn_names),
             ]
         )
-    if cdn_load_balance_group is not None:
-        # 隐藏负载均衡组：6 个固定边缘域按 round-robin 打散，直接作为 PROXY 备选成员，面板不展开。
-        groups.extend(
-            [
-                f"    - name: {json_scalar(cdn_load_balance_group)}",
-                "      type: load-balance",
-                "      strategy: round-robin",
-                "      hidden: true",
-                "      url: 'https://www.gstatic.com/generate_204'",
-                "      interval: 300",
-                # 懒加载：只在选中该组时探测，降低待机功耗并节省免费额度请求数。
-                "      lazy: true",
-                "      proxies:",
-                *(f"        - {json_scalar(name)}" for name in fixed_cdn_names),
-            ]
-        )
     cdn_node_set = set(cdn_node_names)
     fixed_cdn_set = set(fixed_cdn_names)
     for suffix, include_optional in (("", False), ("-all", True)):
@@ -146,18 +128,15 @@ def render_subscription_bundle(
         uris = [uri for _, _, uri, _ in chosen]
         mihomo_chosen = [entry for entry in chosen if entry[1] not in cdn_node_set]
         names = [name for _, name, _, _ in mihomo_chosen]
-        if cdn_load_balance_group is not None:
-            # 6 个固定边缘节点收进隐藏负载均衡组（组名 = `<CDN 名称>-负载均衡`），
-            # 不平铺进 PROXY；Mihomo PROXY 保留直连、两个 CDN 组（外加外部聚合节点）。
+        if cdn_auto_group is not None:
+            # 6 个固定边缘节点收进隐藏自动选优组（组名 = `<CDN 名称>-自动选优`），
+            # 不平铺进 PROXY；Mihomo PROXY 保留直连、自动选优组（外加外部聚合节点）。
             non_grouped = [name for name in names if name not in fixed_cdn_set]
-            head = [cdn_load_balance_group]
-            if cdn_auto_group is not None:
-                head.append(cdn_auto_group)
             if direct_node_name is not None and direct_node_name in non_grouped:
                 rest = [name for name in non_grouped if name != direct_node_name]
-                names = [direct_node_name, *head, *rest]
+                names = [direct_node_name, cdn_auto_group, *rest]
             else:
-                names = [*head, *non_grouped]
+                names = [cdn_auto_group, *non_grouped]
         blocks = [block for _, _, _, block in mihomo_chosen]
         files[f"base64{suffix}.txt"] = base64.b64encode("\n".join(uris).encode()) + b"\n"
         output: list[str] = []

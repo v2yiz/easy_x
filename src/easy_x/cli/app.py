@@ -38,7 +38,7 @@ from easy_x.cli.prompts import (
     prompt_text,
     prompt_zone_setting_retry,
 )
-from easy_x.domain.cdn_edges import cdn_group_names, fixed_cdn_endpoints
+from easy_x.domain.cdn_edges import cdn_auto_group_name, fixed_cdn_endpoints
 from easy_x.domain.errors import (
     CloudApiError,
     ConfigError,
@@ -68,7 +68,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.34.2"
+DEFAULT_VERSION = "0.34.3"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -829,12 +829,11 @@ def _cmd_edit_sub(
             if name is not None
         }
         if spec.cdn_provider != "none" and cf_node_prefix is not None:
-            # 外部节点也不能撞上渲染出来的两个 CDN 代理组名。
-            local_lower.update(
-                name.lower()
-                for name in cdn_group_names(
+            # 外部节点也不能撞上渲染出来的 CDN 代理组名。
+            local_lower.add(
+                cdn_auto_group_name(
                     cf_node_prefix, state.subscription_config.cdn_group_name
-                )
+                ).lower()
             )
         collisions = [
             node.name
@@ -851,14 +850,10 @@ def _cmd_edit_sub(
             occupied = {
                 name.lower() for name in (direct_node_name, *fixed_names) if name is not None
             }
-            clashing = [
-                name
-                for name in cdn_group_names(cf_node_prefix, group_name)
-                if name.lower() in occupied
-            ]
-            if clashing:
+            derived_group = cdn_auto_group_name(cf_node_prefix, group_name)
+            if derived_group.lower() in occupied:
                 io.write(
-                    f"提示：当前 CDN 代理组名（{', '.join(clashing)}）与本机节点重名（代理组与节点"
+                    f"提示：当前 CDN 代理组名（{derived_group}）与本机节点重名（代理组与节点"
                     "同名会被 Mihomo 拒绝），请在下方订阅配置 JSON 中改用其他组名\n"
                 )
         prompt_defaults = (

@@ -1183,10 +1183,10 @@ def test_fixed_edge_node_names_do_not_repeat_a_provider_token() -> None:
     )
     mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
     groups = mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
-    lb_group = groups.split('- name: "🇺🇸AWS-负载均衡"', 1)[1]
+    auto_group = groups.split('- name: "🇺🇸AWS-自动选优"', 1)[1]
     members = [
         line.strip()[2:].strip('"')
-        for line in lb_group.splitlines()
+        for line in auto_group.splitlines()
         if line.strip().startswith("- ")
     ]
     assert members == [
@@ -1209,10 +1209,10 @@ def test_subscription_mihomo_external_nodes() -> None:
     assert '  - name: "direct-node"' in proxies_section
     assert '  - name: "edge"' not in proxies_section
     assert '        - "direct-node"' in proxy_groups
-    assert '        - "edge-负载均衡"' in proxy_groups
     assert '        - "edge-自动选优"' in proxy_groups
-    assert '    - name: "edge-负载均衡"' in proxy_groups
     assert '    - name: "edge-自动选优"' in proxy_groups
+    assert "load-balance" not in proxy_groups
+    assert "负载均衡" not in mihomo
     assert "备用-CDN-固定" not in mihomo
     assert "备用-CDN-均衡" not in mihomo
     assert "备用-CDN-AUTO" not in mihomo
@@ -1266,10 +1266,9 @@ def test_subscription_cdn_modes_render_the_fixed_edge_pool(
     endpoints: tuple[tuple[str, str], ...],
     custom_base: str,
 ) -> None:
-    # 直连节点有无由拓扑决定；两个 CDN 组每个 CDN 模式都有，组名都继承 <CDN 名称>。
+    # 直连节点有无由拓扑决定；每个 CDN 模式均保留一个隐藏自动选优组，组名继承 <CDN 名称>。
     spec = get_topology(protocol)
     has_direct = spec.direct_reality
-    lb_group_name = "edge-负载均衡"
     auto_group = "edge-自动选优"
     bundle = _bundle(protocol)
     fixed_names = [f"edge-{suffix}" for suffix, _domain in endpoints]
@@ -1295,7 +1294,7 @@ def test_subscription_cdn_modes_render_the_fixed_edge_pool(
         for line in proxies.splitlines()
         if line.strip().startswith("- name:")
     ]
-    # 单 CDN 节点在 Mihomo 里是均载组的组名，不再是一份可直连的 proxy 块。
+    # 单 CDN 节点只输出给 Base64，Mihomo 仅暴露 6 个固定边缘域并收进自动选优组。
     assert "edge" not in proxy_blocks
     assert first_name in proxy_blocks
     assert f'    server: "{first_domain}"' in proxies
@@ -1308,25 +1307,14 @@ def test_subscription_cdn_modes_render_the_fixed_edge_pool(
     ]
     expected_proxy_members = [
         *(["direct-node"] if has_direct else []),
-        lb_group_name,
         auto_group,
         "reality-ext",
         "xhttp-ext",
         "legacy-ext",
     ]
     assert proxy_members == expected_proxy_members
-    lb_group = proxy_groups.split(f'- name: "{lb_group_name}"', 1)[1].split("\n    - name:", 1)[0]
-    assert "type: load-balance" in lb_group
-    assert "strategy: round-robin" in lb_group
-    assert "hidden: true" in lb_group
-    # 隐藏组懒加载：只在被选中时探测，避免与可见的自动选优组重复打满请求额度。
-    assert "lazy: true" in lb_group
-    lb_members = [
-        line.strip()[2:].strip('"')
-        for line in lb_group.splitlines()
-        if line.strip().startswith("- ")
-    ]
-    assert lb_members == fixed_names
+    assert "type: load-balance" not in proxy_groups
+    assert "strategy: round-robin" not in proxy_groups
 
     auto_block = proxy_groups.split(f'- name: "{auto_group}"', 1)[1].split(
         "\n    - name:", 1
@@ -1343,8 +1331,7 @@ def test_subscription_cdn_modes_render_the_fixed_edge_pool(
     ]
     assert auto_members == fixed_names
 
-    # cdnGroupName 只提供 <CDN 名称> 基名，两个组名都按标准后缀拼出来。
-    custom_lb = f"{custom_base}-负载均衡"
+    # cdnGroupName 只提供 <CDN 名称> 基名，组名按标准后缀拼出来。
     custom_auto = f"{custom_base}-自动选优"
     base_state = _state(protocol)
     custom_state = replace(
@@ -1358,15 +1345,11 @@ def test_subscription_cdn_modes_render_the_fixed_edge_pool(
     )
     custom_mihomo = custom_bundle.files["mihomo.yaml"].decode("utf-8")
     custom_groups = custom_mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
-    assert f'    - name: "{custom_lb}"' in custom_groups
     assert f'    - name: "{custom_auto}"' in custom_groups
-    assert f'        - "{custom_lb}"' in custom_groups
     assert f'        - "{custom_auto}"' in custom_groups
-    assert '    - name: "edge-负载均衡"' not in custom_groups
     assert '    - name: "edge-自动选优"' not in custom_groups
     for name in ("mihomo.yaml", "mihomo-all.yaml"):
         text = custom_bundle.files[name].decode("utf-8")
-        assert f'    - name: "{custom_lb}"' in text
         assert f'    - name: "{custom_auto}"' in text
 
 
@@ -1375,16 +1358,15 @@ def test_subscription_normalizes_a_type_suffixed_cdn_group_name() -> None:
     state = replace(
         base_state,
         subscription_config=replace(
-            base_state.subscription_config, cdn_group_name="🇺🇸AWS-均载"
+            base_state.subscription_config, cdn_group_name="🇺🇸AWS-Auto"
         ),
     )
     bundle = render_subscription_bundle(
         state, mihomo_template=_template("mihomo.yaml")
     )
     mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
-    assert '    - name: "🇺🇸AWS-负载均衡"' in mihomo
     assert '    - name: "🇺🇸AWS-自动选优"' in mihomo
-    assert "🇺🇸AWS-均载" not in mihomo
+    assert "🇺🇸AWS-Auto" not in mihomo
 
 
 def test_subscription_mihomo_template_is_unified_low_memory() -> None:

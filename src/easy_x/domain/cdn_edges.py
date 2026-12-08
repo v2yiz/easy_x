@@ -19,13 +19,13 @@ def fixed_cdn_endpoints(prefix: str, provider: CdnProvider) -> tuple[tuple[str, 
     return tuple((f"{prefix}-{suffix}", domain) for suffix, domain in endpoints)
 
 
-# 两个代理组的组名都是 `<CDN 名称>-<类型>`；自定义 cdnGroupName 里若已带类型关键词，
-# 先剥掉再拼标准后缀，免得出现「均载-负载均衡」这种双重命名。
-_CDN_GROUP_TYPE_KEYWORDS = ("负载均衡", "自动选优", "负载", "均载", "自动", "auto")
+# 代理组组名固定为 `<CDN 名称>-自动选优`；自定义 cdnGroupName 里若已带类型关键词，
+# 先剥掉再拼标准后缀，免得出现「自动-自动选优」这种双重命名。
+_CDN_GROUP_TYPE_KEYWORDS = ("自动选优", "自动", "auto")
 
 
-def cdn_group_names(prefix: str, custom: str | None) -> tuple[str, str]:
-    """``(负载均衡组, 自动选优组)`` — both inherit the CDN name."""
+def cdn_auto_group_name(prefix: str, custom: str | None) -> str:
+    """``<CDN 名称>-自动选优`` — inherits the CDN name."""
     fallback = prefix.strip() or prefix
     base = (custom or "").strip() or fallback
     seen: set[str] = set()
@@ -33,7 +33,7 @@ def cdn_group_names(prefix: str, custom: str | None) -> tuple[str, str]:
         trimmed = base.rstrip(" -_·|/") or fallback
         if trimmed in seen:
             # 多关键词基名互剥会回到已处理过的状态：立即收手，不再循环。
-            return f"{trimmed}-负载均衡", f"{trimmed}-自动选优"
+            return f"{trimmed}-自动选优"
         seen.add(trimmed)
         lowered = trimmed.lower()
         for keyword in _CDN_GROUP_TYPE_KEYWORDS:
@@ -45,9 +45,9 @@ def cdn_group_names(prefix: str, custom: str | None) -> tuple[str, str]:
                 continue
             break
         else:
-            return f"{trimmed}-负载均衡", f"{trimmed}-自动选优"
+            return f"{trimmed}-自动选优"
         candidate = head.rstrip(" -_·|/") or fallback
         if candidate == base:
-            # 基名就是个纯关键词（如前缀叫「均载」）：不再剥，直接用它。
-            return f"{trimmed}-负载均衡", f"{trimmed}-自动选优"
+            # 基名就是个纯关键词（如前缀叫「自动」）：不再剥，直接用它。
+            return f"{trimmed}-自动选优"
         base = candidate

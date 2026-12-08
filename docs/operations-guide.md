@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.34.2 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.34.3 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐时，执行 `sudo easy_x apply-cloud` 会自动安装或跟随最新官方 AWS CLI v2 并校验版本，补齐 IAM 权限后即可收敛）。
@@ -146,9 +146,9 @@ sudo easy_x edit-sub                            # 交互式修改订阅/节点�
 sudo easy_x edit-sub --config-file sub.json     # 仅从 JSON 文件更新订阅配置（保留当前订阅名与节点名）
 ```
 
-- **配置结构**：顶层支持 `allowedTokens`（用户名 → Token）、`nodes`（外部 VLESS 节点列表，示例见 `src/easy_x/templates/aggregation.example.json`）、`cdnEdgeAddress`（任意 CDN 模式可设，仅替换 Base64 单 CDN 节点与 `show` 的拨号地址，不影响 Mihomo 6 域池）及 `cdnGroupName`（模式 2/3/4 自定义隐藏组 `<基名>-负载均衡` / `<基名>-自动选优` 的基名，缺省继承 `cf_node_prefix`；末尾带「均载」「负载」「自动」「auto」等类型词时会自动归一化）。
+- **配置结构**：顶层支持 `allowedTokens`（用户名 → Token）、`nodes`（外部 VLESS 节点列表，示例见 `src/easy_x/templates/aggregation.example.json`）、`cdnEdgeAddress`（任意 CDN 模式可设，仅替换 Base64 单 CDN 节点与 `show` 的拨号地址，不影响 Mihomo 6 域池）及 `cdnGroupName`（模式 2/3/4 自定义隐藏组 `<基名>-自动选优` 的基名，缺省继承 `cf_node_prefix`；末尾带「自动选优」「自动」「auto」等类型词时会自动归一化）。
 - **可选节点与默认值**：节点 `"optional": true` 仅出现在 `&node=all` 订阅中；未显式填写时默认 `port=443`、`udp=true`、`fp=chrome`。
-- **模式 2 / 3 / 4 订阅要点**：Base64 平铺单 CDN + 6 个固定边缘域（模式 3/4 另含直连）；Mihomo 在 `PROXY` 中嵌入两个隐藏 6 域组（详见 [系统架构与技术参考](technical-reference.md#1-四模式拓扑总览)）。未设置 `cdnGroupName` 时修改 CDN 节点名会同步改变组名，客户端需重选。
+- **模式 2 / 3 / 4 订阅要点**：Base64 平铺单 CDN + 6 个固定边缘域（模式 3/4 另含直连）；Mihomo 在 `PROXY` 中嵌入隐藏 6 域自动选优组（详见 [系统架构与技术参考](technical-reference.md#1-四模式拓扑总览)）。未设置 `cdnGroupName` 时修改 CDN 节点名会同步改变组名，客户端需重选。
 - **路径与鉴权**：`/subscribe` 与 `/sub` 校验 `token`（非法返回 `403`）。模式 2/3/4 的其余路径分两种：**带** `X-Easy-X-Origin-Key` 源站头时返回 `404`；**不带**源站头时报文落到伪装站分支，非 `GET`/`HEAD` 返回 `405`，伪装站内部的未知路径返回 `404`。
 
 ## 6. CDN 流量保护（模式 3）
@@ -222,4 +222,4 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 | **CloudFront 部署等待超时** | AWS 边缘队列繁忙所致，稍后重跑 `sudo easy_x apply-cloud` 即可幂等继续。 |
 | **收尾选“立即重启”后主机没重启** | 收尾执行 `systemctl reboot -i` 并确认 `systemctl list-jobs` 已排入关机作业；未排入或返回非零时会报 `触发重启失败（退出码 N）` 或 `重启未生效`（退出码 `5`）。该命令提交后 systemd 通常要 `10-20` 秒才真正开始关机，期间终端无响应、回到提示符属正常，请勿重复执行或中断；超过半分钟仍未重启再排查容器化虚拟化（`systemd-detect-virt`）或被屏蔽的 `reboot.target`，然后手动 `sudo reboot`。 |
 | **Flat-Rate Free 订阅或卸载/清理失败** | 1）核对 `aws --version` ≥ `2.36.12` 且 `/usr/local/bin/aws` 优先（常见失败原因：`awscli.amazonaws.com` 不可达、临时磁盘不足约 400 MB 或 `/usr/bin/aws` 旧版抢先）；2）核对 `EasyXCloudFrontPolicy` 包含 `CloudFrontFlatRateWaf` 与 `CloudFrontFlatRateSubscription`（含 `cloudwatch:GetMetricData`、`freetier:GetAccountPlanState`、`shield:ListProtections`，缺权会报 `AccessDeniedException`），账号已升级标准付费计划且 Free 名额未满 3 个；3）安装阶段订阅失败会自动回滚本机并保留已建云资源（可重装续用或 `purge-cloud` 清理）；仅卸载/清理时 WAF 删除失败需核对 `cloudfront:ListDistributionsByWebACLId`；4）若报 `still covered by a flat-rate plan` 或 `keeps its flat-rate plan until`，说明订阅尚未解绑（`SYNC_IN_PROGRESS` 通常 2–5 分钟）或仍绑着付费套餐（取消要到账期结束才生效），等解绑完成后重跑 `sudo easy_x uninstall`，勿在套餐生效期间手工改分发配置。 |
-| **升级后报节点名冲突（退出码 4）** | 若旧 `state.json` 中 `direct_node_name`、`cdnGroupName` 或外部节点名与 `cf_node_prefix` 或固定边缘节点名重名（不区分大小写），加载状态即以退出码 `4` 失败（如 `direct_node_name must differ from cf_node_prefix`、`direct_node_name must not reuse a fixed edge node name of cf_node_prefix <前缀>`、`CDN proxy group names collide with a local node`、`nodes[N] name collides with a local node`）。需手工编辑 `/etc/easy_x/state.json` 改名后执行 `sudo easy_x apply`（改 `cf_node_prefix` 会同步变动所有 CDN 节点与组名，客户端需重新拉取订阅）。 |
+| **升级后报节点名冲突（退出码 4）** | 若旧 `state.json` 中 `direct_node_name`、`cdnGroupName` 或外部节点名与 `cf_node_prefix` 或固定边缘节点名重名（不区分大小写），加载状态即以退出码 `4` 失败（如 `direct_node_name must differ from cf_node_prefix`、`direct_node_name must not reuse a fixed edge node name of cf_node_prefix <前缀>`、`CDN proxy group name collides with a local node`、`nodes[N] name collides with a local node`）。需手工编辑 `/etc/easy_x/state.json` 改名后执行 `sudo easy_x apply`（改 `cf_node_prefix` 会同步变动所有 CDN 节点与组名，客户端需重新拉取订阅）。 |

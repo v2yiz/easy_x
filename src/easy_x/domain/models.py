@@ -274,7 +274,7 @@ class State:
         cdn_group_name = self.subscription_config.cdn_group_name
         if cdn_group_name is not None:
             validators.validate_local_node_name(cdn_group_name, field_name="cdnGroupName")
-        # 派生组名（<CDN 名称>-负载均衡 / -自动选优）的撞名校验统一在
+        # 派生组名（<CDN 名称>-自动选优）的撞名校验统一在
         # validators.validate_subscription_config 里做（它知道 cf_node_prefix），
         # 避免两份实现漂移；这里只保留加载期的本机节点不变量。
         if self.cf_node_domain is not None and self.direct_domain == self.cf_node_domain:

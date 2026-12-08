@@ -2,7 +2,7 @@
 
 import pytest
 
-from easy_x.domain.cdn_edges import cdn_group_names, fixed_cdn_endpoints
+from easy_x.domain.cdn_edges import cdn_auto_group_name, fixed_cdn_endpoints
 from easy_x.domain.constants import (
     PRIVATE_IPV4_CIDRS,
 )
@@ -373,7 +373,7 @@ def test_validate_local_node_conflict_is_case_insensitive_for_both_cdn_providers
 
 
 def test_validate_subscription_config_allows_a_group_base_matching_a_node_name() -> None:
-    # 组名是 <基名>-负载均衡 / -自动选优：基名与本机节点同名并不构成重名。
+    # 组名是 <基名>-自动选优：基名与本机节点同名并不构成重名。
     payload = _subscription_payload()
     payload["cdnGroupName"] = "direct-node"
     config = validate_subscription_config(
@@ -393,48 +393,42 @@ def test_fixed_cdn_endpoints_rejects_none_provider() -> None:
 @pytest.mark.parametrize(
     ("custom", "expected"),
     [
-        (None, ("edge-负载均衡", "edge-自动选优")),
-        ("", ("edge-负载均衡", "edge-自动选优")),
-        ("均载", ("edge-负载均衡", "edge-自动选优")),
-        ("负载", ("edge-负载均衡", "edge-自动选优")),
-        ("自动", ("edge-负载均衡", "edge-自动选优")),
-        ("🇺🇸AWS-均载", ("🇺🇸AWS-负载均衡", "🇺🇸AWS-自动选优")),
-        ("🇺🇸AWS-负载均衡", ("🇺🇸AWS-负载均衡", "🇺🇸AWS-自动选优")),
-        ("🇺🇸AWS-Auto", ("🇺🇸AWS-负载均衡", "🇺🇸AWS-自动选优")),
-        ("我的 CDN", ("我的 CDN-负载均衡", "我的 CDN-自动选优")),
-        (
-            "🇺🇸AWS-自动选优-负载均衡",
-            ("🇺🇸AWS-负载均衡", "🇺🇸AWS-自动选优"),
-        ),
-        ("---均载", ("edge-负载均衡", "edge-自动选优")),
-        (" 均载 ", ("edge-负载均衡", "edge-自动选优")),
-        ("AUTO", ("edge-负载均衡", "edge-自动选优")),
-        ("MyAuto", ("MyAuto-负载均衡", "MyAuto-自动选优")),
+        (None, "edge-自动选优"),
+        ("", "edge-自动选优"),
+        ("自动", "edge-自动选优"),
+        ("自动选优", "edge-自动选优"),
+        ("🇺🇸AWS-自动", "🇺🇸AWS-自动选优"),
+        ("🇺🇸AWS-自动选优", "🇺🇸AWS-自动选优"),
+        ("🇺🇸AWS-Auto", "🇺🇸AWS-自动选优"),
+        ("我的 CDN", "我的 CDN-自动选优"),
+        ("🇺🇸AWS-自动选优-自动", "🇺🇸AWS-自动选优"),
+        ("---自动", "edge-自动选优"),
+        (" 自动 ", "edge-自动选优"),
+        ("AUTO", "edge-自动选优"),
+        ("MyAuto", "MyAuto-自动选优"),
     ],
 )
-def test_cdn_group_names_inherit_the_cdn_name_and_normalize_type_keywords(
-    custom: str | None, expected: tuple[str, str]
+def test_cdn_auto_group_name_inherits_the_cdn_name_and_normalizes_type_keywords(
+    custom: str | None, expected: str
 ) -> None:
-    assert cdn_group_names("edge", custom) == expected
+    assert cdn_auto_group_name("edge", custom) == expected
 
 
-def test_cdn_group_names_normalize_a_prefix_that_carries_a_type_suffix() -> None:
-    assert cdn_group_names("CF-均载", None) == ("CF-负载均衡", "CF-自动选优")
+def test_cdn_auto_group_name_normalizes_a_prefix_that_carries_a_type_suffix() -> None:
+    assert cdn_auto_group_name("CF-自动", None) == "CF-自动选优"
     # 自定义基名被剥空后回退前缀，前缀也要继续归一化。
-    assert cdn_group_names("CF-均载", "均载") == ("CF-负载均衡", "CF-自动选优")
-    # 尾随分隔符先裁掉，不会拼出 CF---负载均衡。
-    assert cdn_group_names("CF-均载-", None) == ("CF-负载均衡", "CF-自动选优")
-    assert cdn_group_names("edge", "---") == ("edge-负载均衡", "edge-自动选优")
+    assert cdn_auto_group_name("CF-自动", "自动") == "CF-自动选优"
+    # 尾随分隔符先裁掉，不会拼出 CF---自动选优。
+    assert cdn_auto_group_name("CF-自动-", None) == "CF-自动选优"
+    assert cdn_auto_group_name("edge", "---") == "edge-自动选优"
 
 
 @pytest.mark.parametrize(
     "prefix",
-    ["均载-自动", "自动-均载", "负载均衡-自动选优", "auto-均载", "均载-"],
+    ["自动-auto", "auto-自动", "自动选优-auto", "自动-"],
 )
-def test_cdn_group_names_terminates_on_multi_keyword_prefixes(prefix: str) -> None:
+def test_cdn_auto_group_name_terminates_on_multi_keyword_prefixes(prefix: str) -> None:
     # 多个类型关键词互剥会回到已处理过的状态：必须收手而不是循环。
-    load_balance, auto = cdn_group_names(prefix, None)
-    assert load_balance.endswith("-负载均衡")
+    auto = cdn_auto_group_name(prefix, None)
     assert auto.endswith("-自动选优")
-    assert "--" not in load_balance
     assert "--" not in auto
