@@ -46,8 +46,9 @@ def render_subscription_bundle(
     """Render every subscription product once per node for both default and -all variants.
 
     全模式统一使用 sing-box 核心，均产出 Base64、Mihomo YAML 与 sing-box JSON（6 份产物）。
-    每个 CDN 模式的 Mihomo ``PROXY`` 都保留隐藏的 ``<CDN 名称>-负载均衡`` 组（``hidden: true``）
-    与面板可见的 ``<CDN 名称>-自动选优`` url-test 组（``hidden: false``，25ms 容差）；
+    每个 CDN 模式的 Mihomo ``PROXY`` 都保留两个隐藏的 6 域组：
+    ``<CDN 名称>-负载均衡``（``hidden: true`` / ``lazy: true``）与
+    ``<CDN 名称>-自动选优`` url-test 组（``hidden: true``，25ms 容差）；
     Base64 平铺单 CDN 节点与固定节点（模式 3/4 另含直连）；``singbox{,-all}.json`` 只用
     ``urltest`` 组（3m / 30ms 容差 / 14m 空闲超时）聚合 6 个固定边缘域。
     """
@@ -115,12 +116,12 @@ def render_subscription_bundle(
     files: dict[str, bytes] = {}
     groups: list[str] = []
     if cdn_auto_group is not None:
-        # 面板可见的自动测速组：6 个固定边缘域按 url-test 选最快，结果直接进 PROXY。
+        # 隐藏的自动测速组：6 个固定边缘域按 url-test 选最快，结果直接进 PROXY。
         groups.extend(
             [
                 f"    - name: {json_scalar(cdn_auto_group)}",
                 "      type: url-test",
-                "      hidden: false",
+                "      hidden: true",
                 "      url: 'https://www.gstatic.com/generate_204'",
                 "      interval: 300",
                 # 比当前节点快 25ms 以上才换，兼顾“贴近最优”与避免抖动频繁切。

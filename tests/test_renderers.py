@@ -651,7 +651,7 @@ def test_subscription_cdn_modes_render_the_fixed_edge_pool(
         "\n    - name:", 1
     )[0]
     assert "type: url-test" in auto_block
-    assert "hidden: false" in auto_block
+    assert "hidden: true" in auto_block
     assert "lazy: false" in auto_block
     assert "tolerance: 25" in auto_block
     auto_members = [

@@ -8,7 +8,7 @@
 
 ```bash
 sudo easy_x upgrade               # 跟随 main 分支
-sudo easy_x upgrade --ref v0.33.0 # 锁定到指定发版 tag
+sudo easy_x upgrade --ref v0.33.1 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `sudo easy_x apply` 或 `sudo easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐时，执行 `sudo easy_x apply-cloud` 会自动安装或跟随最新官方 AWS CLI v2 并校验版本，补齐 IAM 权限后即可收敛）。
@@ -142,7 +142,7 @@ sudo easy_x edit-sub --config-file sub.json     # 仅从 JSON 文件更新订阅
 
 - **配置结构**：顶层支持 `allowedTokens`（用户名到 Token 映射）、`nodes`（外部 VLESS 节点列表，模板见 `src/easy_x/templates/aggregation.example.json`）、可选的 `cdnEdgeAddress`（任意 CDN 模式可设，仅影响 Base64 单 CDN 节点与 `easy_x show` 的单 CDN 链接；存量模式 3 节点升级后若保留旧 `*.cloudfront.182682.xyz`，同样只作用于该单节点，不影响 Mihomo / sing-box 的 6 域固定池，可在 `edit-sub` 中移除）及模式 2/3/4 可选的 `cdnGroupName`（自定义两个 CDN 代理组的 `<CDN 名称>` 基名：负载均衡组渲染为 `<基名>-负载均衡`、自动选优组渲染为 `<基名>-自动选优`，缺省基名沿用安装时填写的 `cf_node_prefix`；填成「均载」「负载」「自动」「-Auto」这类已带类型的名字会自动归一化，不会拼出「均载-负载均衡」）。
 - **可选节点**：节点配置 `"optional": true` 时仅出现在 `&node=all` 订阅中；缺省字段默认 `port=443`、`udp=true`、`fp=chrome`。
-- **模式 2 / 模式 3 / 模式 4 订阅要点**：Base64 平铺输出单 CDN + 6 个固定边缘域（模式 2/4 为 Cloudflare 大厂域，模式 3 为 AWS 边缘域；模式 3/4 额外含 1 个直连）；Mihomo 输出两个 6 域组：隐藏的 `<CDN 名称>-负载均衡`（`round-robin` / `hidden: true` / `lazy: true`）与可见的 `<CDN 名称>-自动选优`（`url-test` / `hidden: false`），单 CDN 节点不重复输出；sing-box JSON 只输出一个 `urltest` 组，tag 同样是 `<CDN 名称>-自动选优`（详见 [系统架构与技术参考](technical-reference.md#1-四模式拓扑总览)）。未自定义 `cdnGroupName` 时，修改 CDN 节点名会同步变更两个代理组名（`-负载均衡` / `-自动选优`），客户端需在面板重选；外部聚合节点若为 `xhttp` 或不支持的 uTLS 指纹，会自动从 sing-box 订阅排除并告警（仍保留在 Mihomo / Base64 中）。
+- **模式 2 / 模式 3 / 模式 4 订阅要点**：Base64 平铺输出单 CDN + 6 个固定边缘域（模式 2/4 为 Cloudflare 大厂域，模式 3 为 AWS 边缘域；模式 3/4 额外含 1 个直连）；Mihomo 输出两个隐藏的 6 域组：`<CDN 名称>-负载均衡`（`round-robin` / `hidden: true` / `lazy: true`）与 `<CDN 名称>-自动选优`（`url-test` / `hidden: true`），两者只作为 `PROXY` 成员出现、面板不单独展开；sing-box JSON 只输出一个 `urltest` 组，tag 同样是 `<CDN 名称>-自动选优`（详见 [系统架构与技术参考](technical-reference.md#1-四模式拓扑总览)）。未自定义 `cdnGroupName` 时，修改 CDN 节点名会同步变更两个代理组名（`-负载均衡` / `-自动选优`），客户端需在面板重选；外部聚合节点若为 `xhttp` 或不支持的 uTLS 指纹，会自动从 sing-box 订阅排除并告警（仍保留在 Mihomo / Base64 中）。
 - **路径与鉴权**：`/subscribe` 与 `/sub` 校验 Token（非法返回 `403`），其余路径返回 `404`。
 
 ## 6. CDN 流量保护（模式 3）
