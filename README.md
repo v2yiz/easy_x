@@ -50,10 +50,13 @@ Host *
 
 ## 一键安装
 
+> [!IMPORTANT]
+> 本文与各分册中的命令均需 `root` 权限：已以 `root` 登录时直接执行；非 `root` 用户请在命令前加 `sudo`。
+
 在交互终端中执行：
 
 ```bash
-sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh) install'
+bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/bootstrap.sh) install'
 ```
 
 核心交互选项：
@@ -64,21 +67,21 @@ sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/m
 - **订阅部署**：`1` 部署订阅（默认）/ `2` 仅输出节点 URI
 - **定时重启**：`1` 每天 04:00（默认）/ `2` 自定义小时 / `3` 关闭（支持 `--reboot-hour <0-23>`）
 
-安装完成后按提示重启一次主机以生效内核与 TCP 加速；若迁移了 SSH 端口，先在云安全组放行并用 `ssh -p <新端口>` 验证可达。后续修改端口执行 `sudo easy_x init`。
+安装完成后按提示重启一次主机以生效内核与 TCP 加速；若迁移了 SSH 端口，先在云安全组放行并用 `ssh -p <新端口>` 验证可达。后续修改端口执行 `easy_x init`。
 
 ## 客户端导入
 
 安装完成后直接输出订阅链接与节点 URI，复制订阅链接导入客户端即可。随时查看执行：
 
 ```bash
-sudo easy_x show
+easy_x show
 ```
 
 全模式均支持 **FlClash / Clash Verge Rev / Clash Mi**（Mihomo ≥ 1.19.23）与 **v2rayN / v2rayNG / Shadowrocket / Happ / OneXray** 直连导入。详见 [客户端使用指南](docs/client-guide.md)。
 
 ## 常用命令
 
-所有运维命令均以 `sudo` 执行，完整说明见 [运维与排障指南](docs/operations-guide.md)：
+所有运维命令均需 `root` 权限（非 `root` 用户加 `sudo`），完整说明见 [运维与排障指南](docs/operations-guide.md)：
 
 | 命令 | 说明 |
 | :--- | :--- |
@@ -97,4 +100,4 @@ sudo easy_x show
 - **单端口复用**：公网仅开放 TCP `443`，统一承载代理、CDN 回源、订阅与伪装站分流。
 - **源站保护**：模式 2/3/4 通过 `X-Easy-X-Origin-Key` 校验回源请求，其余流量静默展示伪装站；全模式集成 UFW、Fail2ban 与内网 SSRF 阻断。
 - **流量熔断**：模式 3 内置 `100 GiB`（约 `107.4 GB`）月度下行保护（Flat-Rate Free 套餐无超额计费），达阈值自动切换阻断态，次月 UTC 零点自动恢复。
-- **探测分析**：自动记录 `443` 端口主动探测日志，可通过 `sudo easy_x hellogfw` 统计分析。
+- **探测分析**：自动记录 `443` 端口主动探测日志，可通过 `easy_x hellogfw` 统计分析。

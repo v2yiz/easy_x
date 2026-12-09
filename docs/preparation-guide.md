@@ -2,6 +2,9 @@
 
 本手册说明部署 `easy_x` 前需准备的域名与云端凭据。
 
+> [!IMPORTANT]
+> 本手册中的 `easy_x` 命令均需 `root` 权限：已以 `root` 登录时直接执行；非 `root` 用户请在命令前加 `sudo`。
+
 ## 凭据需求一览
 
 | 部署模式 | Cloudflare API Token 权限 | 其他凭据 |
@@ -12,7 +15,7 @@
 | **模式 4 Reality + CloudFlare** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | — |
 
 > [!NOTE]
-> 订阅访问密码在 `easy_x install` 中交互生成或输入：回车自动生成单用户 Token；多用户可粘贴 `{"user1": "token1", "user2": "token2"}`（用户名 1–64 位字母/数字/`._-`；Token 8–128 位字母/数字/`._~-`，首字符非 `~`）。部署后用 `sudo easy_x edit-sub` 管理。
+> 订阅访问密码在 `easy_x install` 中交互生成或输入：回车自动生成单用户 Token；多用户可粘贴 `{"user1": "token1", "user2": "token2"}`（用户名 1–64 位字母/数字/`._-`；Token 8–128 位字母/数字/`._~-`，首字符非 `~`）。部署后用 `easy_x edit-sub` 管理。
 
 ## 1. 域名注册与 Cloudflare 托管
 

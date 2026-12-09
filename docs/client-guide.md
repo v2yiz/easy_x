@@ -1,9 +1,12 @@
 # 客户端使用指南
 
-安装完成后直接输出订阅链接与节点 URI，复制订阅链接导入客户端即可；随时执行 `sudo easy_x show` 重新查看。订阅接口自动识别客户端类型并下发对应格式，也可在链接末尾追加 `&flag=clash|base64` 强制指定，追加 `&node=all` 合并可选节点。
+> [!IMPORTANT]
+> 本手册中的 `easy_x` 命令均需 `root` 权限：已以 `root` 登录时直接执行；非 `root` 用户请在命令前加 `sudo`。
+
+安装完成后直接输出订阅链接与节点 URI，复制订阅链接导入客户端即可；随时执行 `easy_x show` 重新查看。订阅接口自动识别客户端类型并下发对应格式，也可在链接末尾追加 `&flag=clash|base64` 强制指定，追加 `&node=all` 合并可选节点。
 
 - **订阅产物**：全模式统一产出 4 份（`base64.txt`、`base64-all.txt`、`mihomo.yaml`、`mihomo-all.yaml`）。Clash 系 `User-Agent`（如 `clash` / `mihomo` / `stash` / `flclash` / `verge` / `bettbox`）或 `&flag=clash|mihomo|meta|stash|yaml` 下发 YAML；其余客户端或 `&flag=base64|uri|v2ray|shadowrocket` 下发 Base64 节点列表。
-- **订阅与节点名称**：订阅名默认 `EASY-X`（字母/数字/`._-`），直连节点名与 CDN 节点名可在安装或 `sudo easy_x edit-sub` 中随时自定义。
+- **订阅与节点名称**：订阅名默认 `EASY-X`（字母/数字/`._-`），直连节点名与 CDN 节点名可在安装或 `easy_x edit-sub` 中随时自定义。
 - **单节点模式**：安装时选择仅输出节点 URI 时，直接将节点链接导入客户端即可。
 
 ### 0. 从旧版本升级请注意
@@ -37,7 +40,7 @@
 - **模式 3（Reality + CloudFront）**：Reality 直连 + CloudFront `VLESS + WebSocket`（`alpn=http/1.1`），搭配 6 个固定 AWS 边缘域。
 - **模式 4（Reality + CloudFlare）**：Reality 直连 + 橙云 `VLESS + XHTTP`（参数同模式 2）。
 - **CDN 订阅聚合结构（模式 2 / 3 / 4 共用）**：
-  - **Mihomo**：`PROXY` 内挂一个隐藏的 6 域优选组——`<CDN 名称>-自动选优`（`url-test`，`hidden: true`、`lazy: true`，不在面板单独展开，也不输出单 CDN 节点）。基名继承 `cf_node_prefix`，可在 `sudo easy_x edit-sub` 中通过 `cdnGroupName` 自定义。
+  - **Mihomo**：`PROXY` 内挂一个隐藏的 6 域优选组——`<CDN 名称>-自动选优`（`url-test`，`hidden: true`、`lazy: true`，不在面板单独展开，也不输出单 CDN 节点）。基名继承 `cf_node_prefix`，可在 `easy_x edit-sub` 中通过 `cdnGroupName` 自定义。
   - **Base64**：平铺输出单 CDN 节点 + 6 个固定边缘域（模式 3 / 4 另含直连节点），不带分组。
   - **自定义节点与接入地址**：`cdnEdgeAddress` 在任意 CDN 模式可设，仅替换 Base64 单 CDN 节点的连接地址（SNI 与 `Host` 保持原域名）；外部聚合节点同时写入 Base64 与 Mihomo。
 - **时钟同步**：Reality 校验 2 分钟时间窗，客户端需开启系统自动网络校时。
