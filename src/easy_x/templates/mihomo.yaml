@@ -209,14 +209,12 @@ rule-providers:
           - '240.0.0.0/4'
           - '255.255.255.255/32'
     # 认证门户/连接性检测域名：直连并使用系统 DNS，避免被代理规则改道。
+    # 仅保留国内可直连的检测域名；境外 Google 检测域（connectivitycheck.gstatic.com / connectivitycheck.android.com / clients3.google.com）留给 proxy-services 走代理，避免直连超时。
     captive-portal:
         type: inline
         behavior: domain
         payload:
-          - 'connectivitycheck.gstatic.com'
           - 'connectivitycheck.gstatic.cn'
-          - 'connectivitycheck.android.com'
-          - 'clients3.google.com'
           - 'captive.apple.com'
           - 'detectportal.firefox.com'
           - 'nmcheck.gnome.org'

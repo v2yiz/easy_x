@@ -51,7 +51,7 @@ def test_release_version_is_consistent_across_metadata_files() -> None:
     assert f'name = "easy-x"\nversion = "{version}"' in lock
     # 运维手册的 upgrade 示例也要跟着发版走，否则用户按文档会装回上一个 tag。
     guide = (root / "docs" / "operations-guide.md").read_text(encoding="utf-8")
-    assert f"sudo easy_x upgrade --ref v{version}" in guide
+    assert f"easy_x upgrade --ref v{version}" in guide
 
 
 def test_bootstrap_script_syntax_and_help_are_rootless() -> None:

@@ -11,7 +11,7 @@
 
 ```bash
 easy_x upgrade               # 跟随 main 分支
-easy_x upgrade --ref v0.34.3 # 锁定到指定发版 tag
+easy_x upgrade --ref v0.34.4 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `easy_x apply` 或 `easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐时，执行 `easy_x apply-cloud` 会自动安装或跟随最新官方 AWS CLI v2 并校验版本，补齐 IAM 权限后即可收敛）。
