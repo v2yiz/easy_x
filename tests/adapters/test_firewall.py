@@ -19,6 +19,7 @@ from tests.adapters.support import (
     _table,
     _ufw_backend,
     _ufw_status,
+    _UfwRule,
 )
 
 
@@ -143,7 +144,7 @@ def test_ufw_port_queries_read_only_tcp_rules(tmp_path: Path) -> None:
 
 
 def test_ufw_delete_stale_rules_removes_every_managed_rule(tmp_path: Path) -> None:
-    rules: list[tuple[int, str, str]] = [
+    rules: list[_UfwRule] = [
         (443, "Anywhere", "easy_x-managed"),
         (8443, "Anywhere", "easy_x-managed"),
     ]
@@ -171,7 +172,7 @@ def test_ufw_delete_stale_rules_propagates_a_failing_delete(tmp_path: Path) -> N
 def test_ufw_delete_stale_rules_preserves_unmanaged_rules_on_the_same_port(
     tmp_path: Path,
 ) -> None:
-    rules: list[tuple[int, str, str]] = [
+    rules: list[_UfwRule] = [
         (443, "Anywhere", ""),
         (443, "198.41.128.0/17", "easy_x-managed"),
     ]
@@ -256,3 +257,318 @@ def test_ufw_allow_tcp_port_renders_the_exact_argv(tmp_path: Path) -> None:
         "comment",
         "easy_x-managed",
     )
+
+
+def test_ufw_deny_tcp_port_with_and_without_cidr(tmp_path: Path) -> None:
+    runner = _RecordingRunner()
+    manager = UfwFirewallManager(runner, AtomicFileStore(), tmp_path / "ufw")
+
+    manager.deny_tcp_port(22)
+    manager.deny_tcp_port(443, from_cidr="198.51.100.7/24")
+    assert runner.calls == [
+        ("ufw", "deny", "22/tcp", "comment", "easy_x-managed"),
+        (
+            "ufw",
+            "deny",
+            "from",
+            "198.51.100.0/24",
+            "to",
+            "any",
+            "port",
+            "443",
+            "proto",
+            "tcp",
+            "comment",
+            "easy_x-managed",
+        ),
+    ]
+
+    with pytest.raises(ValidationError):
+        manager.deny_tcp_port(443, from_cidr="not-a-cidr")
+
+
+def test_ufw_delete_stale_rules_include_deny_and_exclude_sources(tmp_path: Path) -> None:
+    """exclude_sources 两侧规范化比较，且只保留 ALLOW，受管 DENY 一律清理。"""
+    rules: list[_UfwRule] = [
+        (443, "Anywhere", "easy_x-managed", "ALLOW"),
+        (443, "104.16.0.0/13", "easy_x-managed", "ALLOW"),
+        (443, "203.0.113.5", "easy_x-managed", "ALLOW"),
+        (443, "104.16.0.0/13", "easy_x-managed", "DENY"),
+        (443, "198.51.100.0/24", "easy_x-managed", "DENY"),
+        (22, "Anywhere", "easy_x-managed", "ALLOW"),
+    ]
+    runner = _RecordingRunner(_ufw_backend(rules))
+    manager = UfwFirewallManager(runner, AtomicFileStore(), tmp_path / "ufw")
+
+    manager.delete_stale_rules(
+        only_port=443,
+        include_deny=True,
+        exclude_sources=("104.16.0.0/13", "203.0.113.5"),
+    )
+
+    assert rules == [
+        (443, "104.16.0.0/13", "easy_x-managed", "ALLOW"),
+        (443, "203.0.113.5", "easy_x-managed", "ALLOW"),
+        (22, "Anywhere", "easy_x-managed", "ALLOW"),
+    ]
+
+
+def test_ufw_allow_sources_normalizes_host_iface_and_v6_comment(tmp_path: Path) -> None:
+    status = (
+        "Status: active\n"
+        "\n"
+        "     To                         Action      From\n"
+        "     --                         ------      ----\n"
+        "[ 1] 443/tcp                    ALLOW IN    203.0.113.9                "
+        "# easy_x-managed\n"
+        "[ 2] 443/tcp on eth0            ALLOW IN    104.16.0.0/13              "
+        "# easy_x-managed\n"
+        "[ 3] 443/tcp                    ALLOW IN    Anywhere                   "
+        "# easy_x-managed\n"
+        "[ 4] 443/tcp                    DENY IN     198.51.100.0/24            "
+        "# easy_x-managed\n"
+        "[ 5] 443/tcp                    ALLOW IN    192.0.2.0/24               "
+        "# note (v6) ok\n"
+    )
+    runner = _RecordingRunner(_table({("ufw", "status", "numbered"): CommandResult(0, status, "")}))
+    manager = UfwFirewallManager(runner, AtomicFileStore(), tmp_path / "ufw")
+
+    assert manager.allow_sources(443) == {
+        "203.0.113.9/32",
+        "104.16.0.0/13",
+        "Anywhere",
+        "192.0.2.0/24",
+    }
+    # 注释里出现 (v6) 不能把整条 IPv4 规则丢掉。
+    with pytest.raises(ConfigError, match="192.0.2.0/24"):
+        manager.assert_no_unmanaged_port_allows(443, allowed_sources=("104.16.0.0/13",))
+
+
+def test_ufw_rejects_non_ipv4_cidr_inputs(tmp_path: Path) -> None:
+    status = _ufw_status([(443, "104.16.0.0/13", "easy_x-managed", "ALLOW")])
+    manager = UfwFirewallManager(
+        _RecordingRunner(_table({("ufw", "status", "numbered"): CommandResult(0, status, "")})),
+        AtomicFileStore(),
+        tmp_path / "ufw",
+    )
+    for bad in ("", "Anywhere", "2001:db8::/32"):
+        with pytest.raises(ValidationError):
+            manager.delete_stale_rules(only_port=443, exclude_sources=(bad,))
+        with pytest.raises(ValidationError):
+            manager.assert_no_unmanaged_port_allows(443, allowed_sources=(bad,))
+        with pytest.raises(ValidationError):
+            manager.verify_port_allowlist(443, (bad,))
+
+
+def test_ufw_assert_no_unmanaged_port_allows_and_status_states(tmp_path: Path) -> None:
+    ok_status = _ufw_status(
+        [
+            (443, "104.16.0.0/13", "easy_x-managed", "ALLOW"),
+            (443, "104.16.0.0/13", "", "ALLOW"),
+            (443, "Anywhere", "easy_x-managed", "DENY"),
+        ]
+    )
+    manager = UfwFirewallManager(
+        _RecordingRunner(_table({("ufw", "status", "numbered"): CommandResult(0, ok_status, "")})),
+        AtomicFileStore(),
+        tmp_path / "ufw",
+    )
+    manager.assert_no_unmanaged_port_allows(443, allowed_sources=("104.16.0.0/13",))
+
+    conflict_status = _ufw_status([(443, "Anywhere", "", "LIMIT")])
+    with pytest.raises(ConfigError, match="未受管.*LIMIT"):
+        UfwFirewallManager(
+            _RecordingRunner(
+                _table({("ufw", "status", "numbered"): CommandResult(0, conflict_status, "")})
+            ),
+            AtomicFileStore(),
+            tmp_path / "ufw",
+        ).assert_no_unmanaged_port_allows(443, allowed_sources=("104.16.0.0/13",))
+
+    unmanaged_deny = _ufw_status([(443, "Anywhere", "", "DENY")])
+    with pytest.raises(ConfigError, match="未受管.*DENY"):
+        UfwFirewallManager(
+            _RecordingRunner(
+                _table({("ufw", "status", "numbered"): CommandResult(0, unmanaged_deny, "")})
+            ),
+            AtomicFileStore(),
+            tmp_path / "ufw",
+        ).assert_no_unmanaged_port_allows(443, allowed_sources=("104.16.0.0/13",))
+
+    inactive = CommandResult(0, "Status: inactive\n", "")
+    with pytest.raises(ConfigError, match="UFW 未启用.*easy_x init --force"):
+        UfwFirewallManager(
+            _RecordingRunner(_table({("ufw", "status", "numbered"): inactive})),
+            AtomicFileStore(),
+            tmp_path / "ufw",
+        ).assert_no_unmanaged_port_allows(443, allowed_sources=("104.16.0.0/13",))
+
+    unknown = CommandResult(0, "ERROR: problem running iptables\n", "")
+    with pytest.raises(ConfigError, match="无法识别 ufw status numbered 状态头"):
+        UfwFirewallManager(
+            _RecordingRunner(_table({("ufw", "status", "numbered"): unknown})),
+            AtomicFileStore(),
+            tmp_path / "ufw",
+        ).assert_no_unmanaged_port_allows(443, allowed_sources=("104.16.0.0/13",))
+
+
+def test_ufw_verify_port_allowlist_checks_exact_match_and_denies(tmp_path: Path) -> None:
+    # fail2ban 的整机封禁（To 列 Anywhere，无端口）与无注释的白名单段都不应触发误报。
+    good = (
+        "Status: active\n"
+        "\n"
+        "     To                         Action      From\n"
+        "     --                         ------      ----\n"
+        "[ 1] Anywhere                   DENY IN     198.51.100.7\n"
+        "[ 2] 443/tcp                    ALLOW IN    104.16.0.0/13              "
+        "# easy_x-managed\n"
+        "[ 3] 443/tcp                    ALLOW IN    172.64.0.0/13\n"
+    )
+    UfwFirewallManager(
+        _RecordingRunner(_table({("ufw", "status", "numbered"): CommandResult(0, good, "")})),
+        AtomicFileStore(),
+        tmp_path / "ufw",
+    ).verify_port_allowlist(443, ("104.16.0.0/13", "172.64.0.0/13"))
+
+    missing = _ufw_status([(443, "104.16.0.0/13", "easy_x-managed", "ALLOW")])
+    with pytest.raises(
+        ConfigError, match="sudo ufw allow 443/tcp comment easy_x-managed"
+    ):
+        UfwFirewallManager(
+            _RecordingRunner(
+                _table({("ufw", "status", "numbered"): CommandResult(0, missing, "")})
+            ),
+            AtomicFileStore(),
+            tmp_path / "ufw",
+        ).verify_port_allowlist(443, ("104.16.0.0/13", "172.64.0.0/13"))
+
+    extra = _ufw_status(
+        [
+            (443, "104.16.0.0/13", "easy_x-managed", "ALLOW"),
+            (443, "192.0.2.0/24", "", "LIMIT"),
+        ]
+    )
+    with pytest.raises(ConfigError, match="白名单之外的放行来源.*192.0.2.0/24"):
+        UfwFirewallManager(
+            _RecordingRunner(_table({("ufw", "status", "numbered"): CommandResult(0, extra, "")})),
+            AtomicFileStore(),
+            tmp_path / "ufw",
+        ).verify_port_allowlist(443, ("104.16.0.0/13",))
+
+    unmanaged_deny = _ufw_status(
+        [
+            (443, "104.16.0.0/13", "easy_x-managed", "ALLOW"),
+            (443, "104.16.0.0/13", "", "REJECT"),
+        ]
+    )
+    with pytest.raises(ConfigError, match="阻断回源的 DENY/REJECT"):
+        UfwFirewallManager(
+            _RecordingRunner(
+                _table({("ufw", "status", "numbered"): CommandResult(0, unmanaged_deny, "")})
+            ),
+            AtomicFileStore(),
+            tmp_path / "ufw",
+        ).verify_port_allowlist(443, ("104.16.0.0/13",))
+
+    inactive = CommandResult(0, "Status: inactive\n", "")
+    with pytest.raises(ConfigError, match="UFW 未启用.*easy_x init --force"):
+        UfwFirewallManager(
+            _RecordingRunner(_table({("ufw", "status", "numbered"): inactive})),
+            AtomicFileStore(),
+            tmp_path / "ufw",
+        ).verify_port_allowlist(443, ("104.16.0.0/13",))
+
+
+@pytest.mark.parametrize(
+    ("rule_line", "expected_source"),
+    [
+        ("[ 2] Anywhere                   ALLOW IN    198.51.100.10\n", "198.51.100.10/32"),
+        ("[ 2] 80,443/tcp                 ALLOW IN    Anywhere\n", "Anywhere"),
+        ("[ 2] 400:500/tcp                ALLOW IN    Anywhere\n", "Anywhere"),
+    ],
+)
+def test_ufw_broad_targets_are_caught_by_preflight_and_verify(
+    tmp_path: Path, rule_line: str, expected_source: str
+) -> None:
+    status = (
+        "Status: active\n\n"
+        "     To                         Action      From\n"
+        "     --                         ------      ----\n"
+        "[ 1] 443/tcp                    ALLOW IN    104.16.0.0/13              "
+        "# easy_x-managed\n"
+        f"{rule_line}"
+    )
+    manager = UfwFirewallManager(
+        _RecordingRunner(_table({("ufw", "status", "numbered"): CommandResult(0, status, "")})),
+        AtomicFileStore(),
+        tmp_path / "ufw",
+    )
+    with pytest.raises(ConfigError, match=expected_source):
+        manager.assert_no_unmanaged_port_allows(443, allowed_sources=("104.16.0.0/13",))
+    with pytest.raises(ConfigError, match=expected_source):
+        manager.verify_port_allowlist(443, ("104.16.0.0/13",))
+
+
+def test_ufw_broad_targets_ignore_app_profiles_udp_and_non_overlapping_ranges(
+    tmp_path: Path,
+) -> None:
+    status = (
+        "Status: active\n\n"
+        "     To                         Action      From\n"
+        "     --                         ------      ----\n"
+        "[ 1] OpenSSH                    ALLOW IN    Anywhere\n"
+        "[ 2] 80,443/udp                 ALLOW IN    Anywhere\n"
+        "[ 3] 8000:9000/tcp              ALLOW IN    Anywhere\n"
+        "[ 4] Anywhere                   DENY IN     198.51.100.7\n"
+        "[ 5] 443/tcp                    ALLOW IN    104.16.0.0/13              "
+        "# easy_x-managed\n"
+    )
+    manager = UfwFirewallManager(
+        _RecordingRunner(_table({("ufw", "status", "numbered"): CommandResult(0, status, "")})),
+        AtomicFileStore(),
+        tmp_path / "ufw",
+    )
+    manager.assert_no_unmanaged_port_allows(443, allowed_sources=("104.16.0.0/13",))
+    manager.verify_port_allowlist(443, ("104.16.0.0/13",))
+    assert manager.open_ports() == {443}
+
+
+@pytest.mark.parametrize(
+    ("rule_line", "convergeable"),
+    [
+        # 受管注释只豁免 easy_x 自己会写的「精确单端口 + ALLOW/DENY」。
+        ("[ 2] 443/tcp                    ALLOW IN    Anywhere                    "
+         "# easy_x-managed\n", True),
+        ("[ 2] 443/tcp                    DENY IN     Anywhere                    "
+         "# easy_x-managed\n", True),
+        # 宽目标 / 限速 / 拒绝形状没有清理路径：豁免它就是「装完才报错」或「假报收紧」。
+        ("[ 2] Anywhere                   ALLOW IN    198.51.100.10               "
+         "# easy_x-managed\n", False),
+        ("[ 2] 443/tcp                    LIMIT IN    Anywhere                    "
+         "# easy_x-managed\n", False),
+        ("[ 2] 443/tcp                    REJECT IN   Anywhere                    "
+         "# easy_x-managed\n", False),
+    ],
+)
+def test_ufw_preflight_rejects_managed_shapes_it_cannot_converge(
+    tmp_path: Path, rule_line: str, convergeable: bool
+) -> None:
+    """受管宽目标/限速/拒绝规则必须在零副作用的预检阶段失败，而不是留给回读。"""
+    status = (
+        "Status: active\n\n"
+        "     To                         Action      From\n"
+        "     --                         ------      ----\n"
+        "[ 1] 443/tcp                    ALLOW IN    104.16.0.0/13              "
+        "# easy_x-managed\n"
+        f"{rule_line}"
+    )
+    manager = UfwFirewallManager(
+        _RecordingRunner(_table({("ufw", "status", "numbered"): CommandResult(0, status, "")})),
+        AtomicFileStore(),
+        tmp_path / "ufw",
+    )
+    if convergeable:
+        manager.assert_no_unmanaged_port_allows(443, allowed_sources=("104.16.0.0/13",))
+        return
+    with pytest.raises(ConfigError, match="无法自动收敛"):
+        manager.assert_no_unmanaged_port_allows(443, allowed_sources=("104.16.0.0/13",))

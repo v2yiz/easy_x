@@ -11,7 +11,7 @@
 
 ```bash
 easy_x upgrade               # 跟随 main 分支
-easy_x upgrade --ref v0.34.4 # 锁定到指定发版 tag
+easy_x upgrade --ref v0.35.0 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `easy_x apply` 或 `easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐时，执行 `easy_x apply-cloud` 会自动安装或跟随最新官方 AWS CLI v2 并校验版本，补齐 IAM 权限后即可收敛）。
@@ -31,6 +31,7 @@ easy_x apply
 ```
 
 - **热重载 Caddy**：通过 admin socket 就地重载配置，保持在途连接不断开。
+- **防火墙 `443` 收敛**：模式 2 自动将 `443` 收紧至 15 条官方 Cloudflare IPv4 回源段（并将 Caddy 固定为 `bind 0.0.0.0`），同时清理旧版遗留的受管 `443 Anywhere` 或受管 `DENY` 规则；稳态下 0 次写入。
 - **Skyline 自愈**：`skyline` 模式下只重放 `/etc/sysctl.d/99-easy_x.conf` 与 `fq` 队列并检查服务健康，异常时自动执行一次幂等重装；若 `/etc/sysctl.conf` 仍固定 `tcp_congestion_control = bbr`，`apply` 会在 stderr 打印一条终端提示要求注释该行（任何 `sysctl --system` 都会用它覆盖 `skyline_cc`）；该提示只出现在终端，不写入独立日志文件。
 - **伪装站安全**：`apply` 不会覆写 `/var/www/easy_x/camouflage/`（自定义 `index.html` 的保留与清单保护由 `install` 及 `uninstall` 负责）。
 - **流量熔断控制**（模式 3）：支持 `--blocked` 保持熔断态重建，或 `--unblock` 在配额未耗尽或跨月后解除本机阻断。
@@ -99,7 +100,8 @@ easy_x apply-cloud
 
 ### 3.3 UFW 与 Fail2ban 基线
 
-- UFW 默认策略设为 `deny incoming` / `allow outgoing` / `deny routed`，放行 `443` 与 SSH 端口。
+- UFW 默认策略设为 `deny incoming` / `allow outgoing` / `deny routed`，放行 SSH 端口；应用部署时，模式 1 / 3 / 4 全网放行 `443/tcp`，模式 2 仅放行 15 条官方 Cloudflare IPv4 回源段（配合 Caddy `bind 0.0.0.0`，防止源站 IP 泄露后被绕过 CDN 直连）。
+- 模式 2 下若本机存在手工添加的未受管 `443` 冲突规则（含 `Anywhere`、逗号多端口如 `80,443/tcp`、端口段如 `400:500/tcp`；app profile 如 `Nginx Full` 不做端口判定，请自行用 `sudo ufw status numbered` 核对），或 UFW 处于未启用状态，`install`（在主机初始化后、进入云端与证书部署前）与 `apply` 均会快速失败，避免静默暴露源站；带 `easy_x-managed` 注释但 easy_x 不会自己写入的宽目标/限速/拒绝形状同样按冲突处理（这类残留没有自动清理路径），需按序号删除后重跑。应急全网放行可执行 `sudo ufw allow 443/tcp comment easy_x-managed`（下次 `easy_x apply` 会自动清理并收敛回白名单）。
 - Fail2ban `[sshd]` 规则位于 `/etc/fail2ban/jail.d/99-easy_x-sshd.conf`（`backend = systemd`、`banaction = ufw`、`maxretry = 6`、`findtime = 3m`、`bantime = 3h` 递增至 1 周）。
 
 ## 4. 服务管理与证书续期
@@ -218,7 +220,7 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 | **`systemctl` 超时** | 执行 `systemctl status <unit>` 与 `journalctl -u <unit> -n 50` 定位卡点，服务恢复后重跑 `easy_x apply`。 |
 | **CloudFront 返回 502** | 检查安全组 TCP `443` 放行，执行 `easy_x renew-cert` 核对源站证书。 |
 | **CDN 回源返回 503** | 触发本机月度流量熔断，执行 `easy_x status --json` 查看 `traffic_usage`（`used_bytes`、`blocked`、`enforced`；`null` 表示尚未采样）与 `state.cdn_traffic_protection_gb` 配额：文本模式只印已用字节，不印配额。`enforced: false` 时执行 `easy_x cdn-traffic-sync` 或 `easy_x apply` 收敛，日常先切换至直连节点。 |
-| **模式 2 / 模式 4 CDN 连不上** | 核对 Cloudflare SSL/TLS 为 `Full (strict)` 与 Network → gRPC 开关已开启，执行 `easy_x apply-cloud` 重建 Transform Rule 并用 `journalctl -u easy_x-xray -n 50` 检查 `10086` 监听；服务端配置语法可用 `/etc/easy_x/xray/xray run -test -c /etc/easy_x/xray/config.json` 自检。 |
+| **模式 2 / 模式 4 CDN 连不上** | 核对 Cloudflare SSL/TLS 为 `Full (strict)` 与 Network → gRPC 开关已开启，执行 `easy_x apply-cloud` 重建 Transform Rule 并用 `journalctl -u easy_x-xray -n 50` 检查 `10086` 监听；服务端配置语法可用 `/etc/easy_x/xray/xray run -test -c /etc/easy_x/xray/config.json` 自检。模式 2 若出现 Cloudflare `522`，可执行 `curl -fsSL https://www.cloudflare.com/ips-v4` 与 `sudo ufw status numbered` 对照核查回源段是否完整（回源段常量内置于包内，随 `easy_x upgrade` 刷新，升级后执行 `easy_x apply` 即可自动收敛）；若两侧清单一致仍 `522`，执行 `sudo journalctl -k --since -15min | grep -o 'GFW_CHK:.*SRC=[0-9.]*'` 核对实测回源 IP，若 `SRC` 不在 `ips-v4` 内，说明该出口不在官方清单（如 Cloudflare 中国网络合作方线路），升级与 `apply` 均无法收敛，需改用直连拓扑（模式 1 / 4）或自建直连节点：模式 2 的订阅只含 CDN 节点，没有直连节点可切。若 `apply` 报未受管 `443` 冲突、`UFW 未启用`、`白名单回读校验失败` 或 `无法识别 ufw status numbered 状态头`，请清理手工规则、核对 `sudo ufw status numbered`（app profile 如 `Nginx Full` 不做端口判定，请自行核对）或先执行 `sudo easy_x init --force`（或 `sudo ufw --force enable`）后重跑 `easy_x apply`；应急全网放行可执行 `sudo ufw allow 443/tcp comment easy_x-managed`（下次 `easy_x apply` 自动收敛回白名单）。 |
 | **Reality 直连回落伪装站** | 核对服务端与客户端时间同步（`timedatectl status`），保持两端时钟偏差在 2 分钟内。 |
 | **订阅返回 403 / 404** | 403 核对 Token，404 核对路径（`/subscribe` 或 `/sub`），执行 `easy_x show` 获取正确链接。 |
 | **`apply-cloud` 公网验收失败** | 先执行 `easy_x apply` 确认本机服务与证书正常，再重跑 `easy_x apply-cloud`；未部署订阅时公网探针会请求 `POST /__easy_x_404_check__`（返回 `405` 说明 CDN 未注入源站头），若开启 Cloudflare WAF / Bot Fight Mode 请放行 `/__easy_x_404_check__`，部署订阅时请一并放行 `/subscribe`、`/sub`（避免 WAF 的 `403` 掩盖 Token 守卫校验）。 |

@@ -11,7 +11,6 @@ from easy_x.domain.constants import (
     CERTBOT_LINEAGE_DIRECT,
     DEFAULT_CDN_TRAFFIC_PROTECTION_GB,
     ORIGIN_KEY_HEADER,
-    PORT_PUBLIC_HTTPS,
     STATE_SCHEMA_VERSION,
 )
 from easy_x.domain.errors import (
@@ -45,7 +44,9 @@ from easy_x.renderers import (
     render_camouflage_site,
 )
 from easy_x.workflows._common import (
+    assert_public_https_firewall_ready,
     converge_cloudfront_distribution,
+    converge_public_https_firewall,
     ensure_probe_log_ready,
     read_camouflage_manifest,
     require_ssl_strict,
@@ -339,6 +340,7 @@ def run_install(
         )
         mode = init_result.marker.tcp_acceleration
         notify("已完成：服务器初始化")
+        assert_public_https_firewall_ready(container, request.protocol)
         journal = InstallJournal(store, container)
         progress = journal.start_or_resume(request.protocol)
         # --- install identity (resume compatible, otherwise fresh) -----------------
@@ -854,8 +856,7 @@ def run_install(
                 container.mangle.ensure_rules()
                 notify("已完成：CDN 流量保护规则启用")
             progress = journal.record_local_step(progress, "ufw_rules")
-            container.firewall.allow_tcp_port(PORT_PUBLIC_HTTPS)
-            notify("已完成：防火墙 443 放行")
+            converge_public_https_firewall(container, state.protocol, on_step=on_step)
             if spec.probe_log:
                 # After ufw on purpose: enabling the firewall rebuilds INPUT and would
                 # drop a LOG rule inserted before it.

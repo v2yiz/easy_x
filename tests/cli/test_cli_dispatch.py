@@ -12,6 +12,7 @@ from easy_x.cli import app as cli_app
 from easy_x.cli.app import main
 from easy_x.domain.constants import (
     CF_MANAGED_COMMENT,
+    CLOUDFLARE_ORIGIN_IPV4_CIDRS,
     INSTALL_PROGRESS_SCHEMA_VERSION,
     PORT_LOCAL_CDN_BACKEND,
 )
@@ -228,6 +229,7 @@ def test_apply_reports_one_progress_line_per_step(tmp_path: Path) -> None:
     assert io.written == [
         "已完成：读取流量检查点\n",
         "已完成：流量计数规则\n",
+        "已完成：防火墙 443 放行\n",
         "已完成：GFW 探针日志规则\n",
         "已完成：重建代理配置\n",
         "已完成：重启 easy_x-xray.service\n",
@@ -1303,6 +1305,14 @@ def test_pure_cloudflare_status_apply_cloud_renew_and_uninstall(tmp_path: Path) 
     status_payload = json.loads(status_out)
     assert status_payload["protocol"] == "cloudflare"
     assert status_payload["traffic_usage"] is None
+
+    apply_code, _, apply_err = _run(["apply", "--json"], host=host)
+    assert apply_code == 0, apply_err
+    entries = host.calls.entries
+    assert entries.index("firewall.assert_unmanaged:443") < entries.index("firewall.delete:443")
+    assert entries.index("firewall.delete:443") < entries.index("firewall.verify_allowlist:443")
+    assert entries.index("firewall.verify_allowlist:443") < entries.index("probe_log.install")
+    assert host.firewall.allow_sources(443) == set(CLOUDFLARE_ORIGIN_IPV4_CIDRS)
 
     blocked_code, _, blocked_err = _run(["apply", "--blocked"], host=host)
     assert blocked_code == 4

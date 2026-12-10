@@ -9,7 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from easy_x.domain.constants import PRIVATE_IPV4_CIDRS, PRIVATE_IPV6_CIDRS
+from easy_x.domain.constants import (
+    CLOUDFLARE_ORIGIN_IPV4_CIDRS,
+    PRIVATE_IPV4_CIDRS,
+    PRIVATE_IPV6_CIDRS,
+)
 from easy_x.domain.models import State
 from easy_x.domain.topology import (
     TOPOLOGIES,
@@ -384,6 +388,32 @@ def test_private_ipv6_cidrs_are_canonical_and_complete() -> None:
     assert len(set(PRIVATE_IPV6_CIDRS)) == 4
     for cidr in PRIVATE_IPV6_CIDRS:
         assert str(ipaddress.IPv6Network(cidr)) == cidr
+
+
+def test_cloudflare_origin_ipv4_cidrs_are_canonical_and_complete() -> None:
+    expected = (
+        "173.245.48.0/20",
+        "103.21.244.0/22",
+        "103.22.200.0/22",
+        "103.31.4.0/22",
+        "141.101.64.0/18",
+        "108.162.192.0/18",
+        "190.93.240.0/20",
+        "188.114.96.0/20",
+        "197.234.240.0/22",
+        "198.41.128.0/17",
+        "162.158.0.0/15",
+        "104.16.0.0/13",
+        "104.24.0.0/14",
+        "172.64.0.0/13",
+        "131.0.72.0/22",
+    )
+    assert expected == CLOUDFLARE_ORIGIN_IPV4_CIDRS
+    networks = [ipaddress.IPv4Network(cidr) for cidr in CLOUDFLARE_ORIGIN_IPV4_CIDRS]
+    for cidr, network in zip(CLOUDFLARE_ORIGIN_IPV4_CIDRS, networks, strict=True):
+        assert str(network) == cidr
+    assert len(list(ipaddress.collapse_addresses(networks))) == 15
+    assert sum(network.num_addresses for network in networks) == 1_524_736
 
 
 _MAX_NESTING_DEPTH = 4

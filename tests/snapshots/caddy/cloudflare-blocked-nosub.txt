@@ -12,6 +12,7 @@
 }
 
 https://node.example.com:443 {
+	bind 0.0.0.0
 	tls /etc/letsencrypt/live/easy_x/fullchain.pem /etc/letsencrypt/live/easy_x/privkey.pem
 	header -Server
 

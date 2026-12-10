@@ -286,9 +286,21 @@ class _Systemd:
 class _Firewall:
     def __init__(self, calls: _Calls) -> None:
         self._calls = calls
+        self._allow_sources: dict[int, set[str]] = {}
+        self._deny_sources: dict[int, set[str]] = {}
         self.allowed: set[int] = set()
         self.denied: set[int] = set()
         self.fail_delete: BaseException | None = None
+
+    def _sync_ports(self) -> None:
+        self.allowed = {port for port, sources in self._allow_sources.items() if sources}
+        self.denied = {port for port, sources in self._deny_sources.items() if sources}
+
+    def seed_allowed_ports(self, ports: Sequence[int]) -> None:
+        """Seed Anywhere-allowed ports through the canonical source map."""
+        for port in ports:
+            self._allow_sources.setdefault(port, set()).add("Anywhere")
+        self._sync_ports()
 
     def save_preinstall_snapshot(self, snapshot_path: Path) -> None:
         self._calls.add("firewall.save_snapshot")
@@ -297,20 +309,34 @@ class _Firewall:
         self._calls.add("firewall.disable_ipv6")
 
     def allow_tcp_port(self, port: int, *, from_cidr: str | None = None) -> None:
-        self._calls.add(f"firewall.allow:{port}")
-        self.allowed.add(port)
+        source = "Anywhere" if from_cidr is None else from_cidr
+        self._calls.add(
+            f"firewall.allow:{port}" if from_cidr is None else f"firewall.allow:{port}:{source}"
+        )
+        self._allow_sources.setdefault(port, set()).add(source)
+        if port in self._deny_sources:
+            self._deny_sources[port].discard(source)
+        self._sync_ports()
 
     def managed_allow_ports(self) -> set[int]:
         return set(self.allowed)
 
+    def allow_sources(self, port: int) -> set[str]:
+        return set(self._allow_sources.get(port, ()))
+
     def managed_deny_ports(self) -> set[int]:
         return set(self.denied)
 
-    def deny_tcp_port(self, port: int) -> None:
-        self._calls.add(f"firewall.deny:{port}")
+    def deny_tcp_port(self, port: int, *, from_cidr: str | None = None) -> None:
+        source = "Anywhere" if from_cidr is None else from_cidr
+        self._calls.add(
+            f"firewall.deny:{port}" if from_cidr is None else f"firewall.deny:{port}:{source}"
+        )
         # 真实 ufw 会把该端口的放行规则就地换成拒绝。
-        self.allowed.discard(port)
-        self.denied.add(port)
+        if port in self._allow_sources:
+            self._allow_sources[port].discard(source)
+        self._deny_sources.setdefault(port, set()).add(source)
+        self._sync_ports()
 
     def open_ports(self) -> set[int]:
         """Every port that any rule still keeps open."""
@@ -329,12 +355,37 @@ class _Firewall:
         self._calls.add("firewall.recover_snapshot")
         return "snapshot rebuilt"
 
+    def assert_no_unmanaged_port_allows(
+        self, port: int, *, allowed_sources: Sequence[str] = ()
+    ) -> None:
+        self._calls.add(f"firewall.assert_unmanaged:{port}")
+
+    def verify_port_allowlist(self, port: int, expected_cidrs: Sequence[str]) -> None:
+        self._calls.add(f"firewall.verify_allowlist:{port}")
+
     def delete_stale_rules(
-        self, *, reserved_ports: Sequence[int] = (), only_port: int | None = None
+        self,
+        *,
+        reserved_ports: Sequence[int] = (),
+        only_port: int | None = None,
+        include_deny: bool = False,
+        exclude_sources: Sequence[str] = (),
     ) -> None:
         self._calls.add(f"firewall.delete:{only_port}")
-        if only_port is not None:
-            self.allowed.discard(only_port)
+        excluded = set(exclude_sources)
+        reserved = set(reserved_ports)
+        for port in list(self._allow_sources):
+            if port in reserved or (only_port is not None and port != only_port):
+                continue
+            self._allow_sources[port] = {
+                src for src in self._allow_sources[port] if src in excluded
+            }
+        if include_deny:
+            for port in list(self._deny_sources):
+                if port in reserved or (only_port is not None and port != only_port):
+                    continue
+                self._deny_sources[port].clear()
+        self._sync_ports()
         if self.fail_delete is not None:
             raise self.fail_delete
 

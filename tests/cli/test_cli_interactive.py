@@ -1111,7 +1111,7 @@ def _seed_pending_reboot_and_stale_port(host: _Host) -> None:
     host.paths.kernel_reboot_marker.parent.mkdir(parents=True, exist_ok=True)
     host.paths.kernel_reboot_marker.write_text("pending\n", encoding="utf-8")
     host.runner.sshd_ports = (22, 22222)
-    host.firewall.allowed.update({22, 22222})
+    host.firewall.seed_allowed_ports((22, 22222))
 
 
 def test_install_offers_to_retire_the_old_port_and_reboot(tmp_path: Path) -> None:

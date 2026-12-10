@@ -7,6 +7,7 @@ import pytest
 
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_DIRECT,
+    CLOUDFLARE_ORIGIN_IPV4_CIDRS,
     PORT_LOCAL_CDN_BACKEND,
 )
 from easy_x.domain.errors import (
@@ -611,3 +612,85 @@ def test_edit_subscription_publishes_pure_reality_document(tmp_path: Path) -> No
     assert _xray_tags(host) == ["vless-reality-in"]
     assert not _caddy_is_blocked(host)
     assert not host.paths.traffic_state_file.exists()
+
+
+def test_apply_local_cloudflare_steady_state_makes_zero_ufw_writes(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.CLOUDFLARE)
+    host.runner.calls.clear()
+
+    lifecycle.apply_local(host.container)
+
+    ufw_writes = [
+        call
+        for call in host.runner.calls
+        if call[:2] in {("ufw", "allow"), ("ufw", "deny")}
+        or call[:3] == ("ufw", "--force", "delete")
+    ]
+    assert ufw_writes == []
+
+
+def test_apply_local_cloudflare_converges_legacy_anywhere_and_stale_deny(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.CLOUDFLARE)
+    host.runner.ufw_rules.append(443)
+    host.runner.ufw_scoped_rules.append(
+        (443, "DENY", "198.51.100.0/24", "easy_x-managed")
+    )
+
+    lifecycle.apply_local(host.container)
+
+    assert 443 not in host.runner.ufw_rules
+    assert {
+        (port, action, source)
+        for port, action, source, _ in host.runner.ufw_scoped_rules
+    } == {(443, "ALLOW", cidr) for cidr in CLOUDFLARE_ORIGIN_IPV4_CIDRS}
+
+
+def test_apply_local_cloudflare_fails_fast_on_unmanaged_allow_and_inactive_ufw(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.CLOUDFLARE)
+    host.runner.ufw_scoped_rules.append((443, "ALLOW", "Anywhere", ""))
+
+    with pytest.raises(ConfigError, match="未受管"):
+        lifecycle.apply_local(host.container)
+
+    host.runner.ufw_scoped_rules.pop()
+    host.runner.ufw_active = False
+    with pytest.raises(ConfigError, match="UFW 未启用.*白名单未生效"):
+        lifecycle.apply_local(host.container)
+
+
+def test_apply_local_cloudflare_adds_missing_cidr_before_deleting_stale_rules(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.CLOUDFLARE)
+    removed = host.runner.ufw_scoped_rules.pop()
+    host.runner.ufw_rules.append(443)
+    host.runner.calls.clear()
+
+    lifecycle.apply_local(host.container)
+
+    assert 443 not in host.runner.ufw_rules
+    assert {
+        (port, action, source)
+        for port, action, source, _ in host.runner.ufw_scoped_rules
+    } == {(443, "ALLOW", cidr) for cidr in CLOUDFLARE_ORIGIN_IPV4_CIDRS}
+    allow_indices = [
+        idx
+        for idx, call in enumerate(host.runner.calls)
+        if call[:4] == ("ufw", "allow", "from", removed[2])
+    ]
+    delete_indices = [
+        idx
+        for idx, call in enumerate(host.runner.calls)
+        if call[:3] == ("ufw", "--force", "delete")
+    ]
+    assert len(allow_indices) == 1
+    assert len(delete_indices) == 1
+    assert allow_indices[0] < delete_indices[0]

@@ -10,6 +10,7 @@ import pytest
 
 from easy_x.domain.constants import (
     CERTBOT_LINEAGE_DIRECT,
+    CLOUDFLARE_ORIGIN_IPV4_CIDRS,
     ORIGIN_KEY_HEADER,
 )
 from easy_x.domain.errors import (
@@ -879,3 +880,43 @@ def test_install_cloudfront_prepares_the_cli_after_host_init_and_surfaces_free_p
         _install(plan_host, ProtocolId.REALITY_CLOUDFRONT)
     assert "aws:cloudfront:" in str(excinfo.value)
     assert not plan_host.paths.state_file.exists()
+
+
+def test_install_cloudflare_mode_restricts_443_to_origin_allowlist_and_ipv4_bind(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _init(host)
+    host.runner.listen_ports = set(required_listen_ports(ProtocolId.CLOUDFLARE))
+    steps: list[str] = []
+
+    install.run_install(
+        host.container,
+        _request(ProtocolId.CLOUDFLARE),
+        on_step=steps.append,
+    )
+
+    assert 443 not in host.runner.ufw_rules
+    assert {
+        (port, action, source)
+        for port, action, source, _ in host.runner.ufw_scoped_rules
+    } == {(443, "ALLOW", cidr) for cidr in CLOUDFLARE_ORIGIN_IPV4_CIDRS}
+    assert "已完成：防火墙 443 已收紧至 Cloudflare 回源段" in steps
+    assert "已完成：防火墙 443 放行" not in steps
+    assert "\tbind 0.0.0.0\n" in host.paths.caddy_config.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("action", ["ALLOW", "DENY"])
+def test_install_cloudflare_aborts_before_cloud_or_certbot_on_unmanaged_443(
+    tmp_path: Path, action: str
+) -> None:
+    host = _Host(tmp_path)
+    _init(host)
+    host.runner.ufw_scoped_rules.append((443, action, "Anywhere", ""))
+
+    with pytest.raises(ConfigError, match="未受管"):
+        install.run_install(host.container, _request(ProtocolId.CLOUDFLARE))
+
+    assert host.cloudflare.calls == []
+    assert host.certbot.lineages == {}
+    assert not host.paths.install_progress_file.exists()

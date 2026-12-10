@@ -243,9 +243,11 @@ def _guarded_site(
         "yaml_flags": _cel_list(_YAML_FLAGS),
         "base64_flags": _cel_list(_BASE64_FLAGS),
     }
+    # 非 Reality 拓扑（模式 2）显式只绑 IPv4 0.0.0.0：UFW 基线为 IPV6=no，若留空
+    # Caddy 会默认监听 [::]:443，公网 IPv6 直连源站会完全绕过 UFW 白名单。
     lines = [
         f"{address} {{",
-        *(["\tbind 127.0.0.1"] if spec.direct_reality else []),
+        "\tbind 127.0.0.1" if spec.direct_reality else "\tbind 0.0.0.0",
         f"\ttls {cert_file} {key_file}",
         "\theader -Server",
         "",
@@ -447,6 +449,7 @@ class _CaddyNode:
 
 
 _LOOPBACK_BIND = ("bind", "127.0.0.1")
+_IPV4_PUBLIC_BIND = ("bind", "0.0.0.0")
 # `handle` 闭集的预期是布局常量：新增一个 handler 必须先在这里登记，否则校验拒绝。
 _CAMO_MATCHERS = ("dotfiles", "auth", "page", "favicon", "bad_method")
 _CAMOUFLAGE_HANDLES = (*[f"handle @easy_x_camo_{name}" for name in _CAMO_MATCHERS], "handle")
@@ -617,18 +620,30 @@ def validate_caddyfile(
         _unique(site, ("route",), f"站点 {site.label} 必须恰有一个 route 块")
         for site in sites
     ]
-    # 回环绑定按 token 判定：`bind 0.0.0.0`、`bind ::`、`bind  0.0.0.0`（双空格）都是同一
-    # 份公网监听，而子串比 `bind 0.0.0.0` 一条都看不见。
+    # 绑定地址按 token 判定：Reality 拓扑固定回环 127.0.0.1；非 Reality 拓扑（模式 2）
+    # 固定 IPv4 0.0.0.0，避免 Caddy 默认监听 [::]:443 绕过 IPV6=no 的 UFW 白名单。
+    expected_bind = _LOOPBACK_BIND if spec.direct_reality else _IPV4_PUBLIC_BIND
     for site in sites:
         _expect_directives(
             site.children,
             ("bind",),
-            1 if spec.direct_reality else 0,
-            f"站点 {site.label} 必须恰好一行回环绑定 bind 127.0.0.1：少了就是公网直连代理端口",
+            1,
+            (
+                f"站点 {site.label} 必须恰好一行回环绑定 bind 127.0.0.1：少了就是公网直连代理端口"
+                if spec.direct_reality
+                else (
+                    f"站点 {site.label} 必须恰好一行 IPv4 绑定 bind 0.0.0.0："
+                    "否则会监听 IPv6 绕过 UFW 白名单"
+                )
+            ),
         )
     _expect(
-        {node.tokens for node in _walk(nodes) if node.tokens[:1] == ("bind",)} <= {_LOOPBACK_BIND},
-        "bind 的地址参数必须恰为 127.0.0.1：多绑一个地址同样是把代理端口交给公网",
+        {node.tokens for node in _walk(nodes) if node.tokens[:1] == ("bind",)} == {expected_bind},
+        (
+            "bind 的地址参数必须恰为 127.0.0.1：多绑一个地址同样是把代理端口交给公网"
+            if spec.direct_reality
+            else "bind 的地址参数必须恰为 0.0.0.0：禁止绑定 IPv6 或额外地址绕过 UFW 白名单"
+        ),
     )
     _expect(
         not [token for node in _walk(nodes) for token in node.tokens if _HEALTH_PATH in token],

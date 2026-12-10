@@ -554,13 +554,14 @@ def test_caddyfile_full_matrix(
         assert "handle @easy_x_valid_origin" not in content
     assert ("Subscription-Userinfo" in content) is spec.traffic_guard
     assert "/easy_x-health" not in content
-    assert "bind 0.0.0.0" not in content
+    assert ("bind 0.0.0.0" in content) is (not spec.direct_reality)
     if spec.protocol == ProtocolId.REALITY_CLOUDFRONT:
         assert ":8443" not in content
         assert "h2c://" not in content
         assert "abort" not in content
     if spec.protocol == ProtocolId.CLOUDFLARE:
         assert "https://node.example.com:443 {" in content
+        assert content.count("bind 0.0.0.0") == 1
         assert "bind 127.0.0.1" not in content
         assert "/etc/letsencrypt/live/easy_x/fullchain.pem" in content
         assert "easy_x-cdn" not in content
@@ -1069,6 +1070,17 @@ def test_validate_caddyfile_rejects_a_public_bind_with_extra_whitespace() -> Non
         validate_caddyfile(mutated, state=state)
 
 
+def test_validate_caddyfile_requires_ipv4_only_bind_for_cloudflare_mode() -> None:
+    """模式 2 必须显式 bind 0.0.0.0，缺少或改成 IPv6 会绕过 IPV6=no 的 UFW 白名单。"""
+    state = _state("cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    with pytest.raises(ConfigError, match="bind 0.0.0.0"):
+        validate_caddyfile(content.replace("\tbind 0.0.0.0\n", ""), state=state)
+    with pytest.raises(ConfigError, match="0.0.0.0"):
+        validate_caddyfile(content.replace("bind 0.0.0.0", "bind ::"), state=state)
+
+
 @pytest.mark.parametrize("protocol", _TOPOLOGIES)
 @pytest.mark.parametrize("blocked", [False, True])
 def test_caddyfile_without_subscription_hides_every_subscription_route(
@@ -1089,6 +1101,7 @@ def test_caddyfile_without_subscription_hides_every_subscription_route(
         assert "reverse_proxy" not in content
     if spec.protocol == ProtocolId.CLOUDFLARE:
         assert "https://node.example.com:443 {" in content
+        assert content.count("bind 0.0.0.0") == 1
         assert "bind 127.0.0.1" not in content
     elif spec.cdn_provider == "cloudflare":
         assert "https://node.example.com:9443 {" in content
@@ -1729,13 +1742,15 @@ def test_validate_xray_server_config_rejects_tampering() -> None:
 
     flow_on_cdn = render_xray_server_config(state)
     cdn = _inbound(flow_on_cdn, "vless-cdn-in")
-    cdn["settings"]["clients"][0]["flow"] = "xtls-rprx-vision"
+    cdn_clients = _mapping(cdn["settings"])["clients"]
+    assert isinstance(cdn_clients, list)
+    _mapping(cdn_clients[0])["flow"] = "xtls-rprx-vision"
     with pytest.raises(ConfigError):
         validate_xray_server_config(flow_on_cdn, state=state, spec=spec)
 
     wide_time_window = render_xray_server_config(state)
     reality = _inbound(wide_time_window, "vless-reality-in")
-    reality["streamSettings"]["realitySettings"]["maxTimeDiff"] = 600000
+    _mapping(_mapping(reality["streamSettings"])["realitySettings"])["maxTimeDiff"] = 600000
     with pytest.raises(ConfigError):
         validate_xray_server_config(wide_time_window, state=state, spec=spec)
 

@@ -13,7 +13,7 @@
 | **直连 Reality** | TCP `443` | — | TCP `443` | TCP `443` |
 | **CDN 传输协议** | — | VLESS XHTTP | VLESS WebSocket | VLESS XHTTP |
 | **本机监听端口** | `443`、`127.0.0.1:9443` | `443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` | `443`、`127.0.0.1:9443`、`127.0.0.1:10086` |
-| **源站守卫** | —（无 CDN 回源；订阅路径 Token 鉴权） | `X-Easy-X-Origin-Key`（Transform Rule） | `X-Easy-X-Origin-Key`（CloudFront 源站头） | `X-Easy-X-Origin-Key`（Transform Rule） |
+| **源站守卫** | —（无 CDN 回源；订阅路径 Token 鉴权） | `X-Easy-X-Origin-Key`（Transform Rule）+ UFW `443` 仅放行 15 条 CF IPv4 回源段 | `X-Easy-X-Origin-Key`（CloudFront 源站头） | `X-Easy-X-Origin-Key`（Transform Rule） |
 | **证书拓扑** | 双 lineage (`split_le`；不部署订阅时仅 `easy_x`) | 单 lineage (`single_le`) | 单 lineage (`single_le`) + ACM | 双 lineage (`split_le`) |
 | **本机流量熔断** | — | — | `100 GiB`（约 `107.4 GB`；Flat-Rate Free 基准 100 GB / 100 万次请求、无超额费） | — |
 | **客户端优选** | — | 6 个 Cloudflare 边缘域（Mihomo 隐藏组 / Base64 平铺） | 6 个 AWS 边缘域（Mihomo 隐藏组 / Base64 平铺） | 6 个 Cloudflare 边缘域（Mihomo 隐藏组 / Base64 平铺） |
@@ -22,7 +22,7 @@
 ### 流量分流链路
 
 - **模式 1（纯 Reality）**：Xray-Core 监听 `443`，合法 Reality 握手走直连（`flow: xtls-rprx-vision`）；其余流量回落 `127.0.0.1:9443` 的 Caddy，按 SNI 分流伪装站（`easy_x` 证书）与订阅站（`easy_x-cdn` 证书）。
-- **模式 2（纯 CloudFlare）**：Caddy 直接监听公网 `443` 并以 `easy_x` 证书终结 Cloudflare `Full (strict)` 回源 TLS；校验 `X-Easy-X-Origin-Key` 后以 `h2c://127.0.0.1:10086`（HTTP/2 prior-knowledge；`stream-up` 上行需要 H2，HTTP/1.1 回源会截断它）反代至 XHTTP 入站（`xhttpSettings = {path, mode: "auto"}`、`security: "none"`），并设 `flush_interval -1` 关掉 Caddy 对响应的缓冲（与 `h2c://` 无关，两者各管一头），同时承载订阅路由，其余流量展示伪装站。
+- **模式 2（纯 CloudFlare）**：Caddy 以 `bind 0.0.0.0` 仅在 IPv4 监听公网 `443`（避免在 `IPV6=no` 的 UFW 基线下通过 IPv6 绕过白名单）并以 `easy_x` 证书终结 Cloudflare `Full (strict)` 回源 TLS；UFW 在 `443` 端口仅放行 15 条官方 Cloudflare IPv4 回源段（`CLOUDFLARE_ORIGIN_IPV4_CIDRS`），与 `X-Easy-X-Origin-Key` 形成源站纵深防护（该措施收敛源站 IP 的 `443` 暴露面、拦截绕过 CDN 直连源站的流量，但不阻止第三方将该橙云域名填入其 Reality `dest` / `serverName`）；校验源站头后以 `h2c://127.0.0.1:10086`（HTTP/2 prior-knowledge；`stream-up` 上行需要 H2，HTTP/1.1 回源会截断它）反代至 XHTTP 入站（`xhttpSettings = {path, mode: "auto"}`、`security: "none"`），并设 `flush_interval -1` 关掉 Caddy 对响应的缓冲（与 `h2c://` 无关，两者各管一头），同时承载订阅路由，其余流量展示伪装站。
 - **模式 3（Reality + CloudFront）**：Xray-Core 监听 `443`，其余流量回落 `127.0.0.1:9443` 的 Caddy；校验 `X-Easy-X-Origin-Key` 后以 HTTP/1.1 反代至 `127.0.0.1:10086` 的 WebSocket 入站（`adapters/aws_cloudfront.py` 用 `AllViewerExceptHostHeader` 透传 RFC 6455 握手头），其余流量展示伪装站。内置 6 个 AWS 边缘域：`d1.awsstatic.com`、`d0.awsstatic.com`、`l0.awsstatic.com`、`docs.aws.amazon.com`、`awscli.amazonaws.com`、`d7uri8nf7uskq.cloudfront.net`。
 - **模式 4（Reality + CloudFlare）**：单 `443` + 双证书 + Transform Rule 架构，Caddy 校验源站头后以 `h2c://127.0.0.1:10086` + `flush_interval -1` 反代至 XHTTP 入站（`Full (strict)`）。内置 6 个 Cloudflare 边缘域：`shops.myshopify.com`、`www.notion.so`、`www.visa.com.sg`、`www.canva.com`、`www.digitalocean.com`、`time.is`。
 - **Reality 密钥族（模式 1 / 3 / 4）**：`xray x25519` 自 25.x 起生成的是 X25519MLKEM768 可用密钥（输出标签变为 `Password (PublicKey)` 并附带 `Hash32`），因此订阅里的 Mihomo 直连节点固定下发 `support-x25519mlkem768: true`；缺少该开关时客户端只做经典 X25519 握手，与这种密钥族协商不上，表现为握手失败（客户端报「证书可疑 / 连接被拦截」），而 CDN 节点不受影响。
@@ -35,6 +35,7 @@
 - **密钥隔离**：内存密钥统一封装为 `SecretStr`；`easy_x status --json` 自动脱敏所有密钥、UUID 与路径；`install-identity.json` 仅存身份信息。Cloudflare Token 以 `0600` 存盘，AWS 密钥仅存于进程内存。
 - **二进制校验**：Caddy 锁定 `2.11.9` 并校验内置 SHA-512；Xray 获取官方最新稳定版并核对同名 `.dgst` 里的 `SHA2-256` 摘要，再以 `xray version` 自检；模式 3 的官方 AWS CLI v2 安装脚本下载后先用内嵌 AWS 公钥（固定指纹）验签再执行。
 - **云资源归属**：Cloudflare DNS 记录以 `easy_x` 注释前缀标识归属，CloudFront 分发以 `Comment=easy_x-managed` 标识，ACM 证书与受管 AWS WAF Web ACL 均以 `easy_x-managed=true` 标签标识，确保管理、Flat-Rate Free 套餐绑定与清理仅作用于受管资源。
+- **模式 2 源站 `443` 白名单**：`install` 与 `apply` 均按「先检未受管放行 → 仅补缺口（先加后删、稳态 0 次写入）→ 清理多余受管 `443` 规则（含遗留受管 `DENY`）→ 回读校验」收敛 15 条 Cloudflare IPv4 回源段，并在其后重建 `GFW_CHK:` `LOG` 规则；Caddy 强制 `bind 0.0.0.0`。
 - **原子锁与回滚**：写操作通过 `/var/lib/easy_x/runtime-write.lock`（`flock`）串行化；安装进度记录于 `/var/lib/easy_x/install-progress.json`，异常时按步骤逆序回滚本机改动。
 - **探测持久化**：`easy_x-probe-log.service`（`After=ufw.service`）在开机时自动重建 `GFW_CHK:` iptables `LOG` 规则。
 

@@ -211,3 +211,19 @@ def test_uninstall_pure_reality_scopes_dns_and_lineages(tmp_path: Path) -> None:
     assert not any(entry.startswith("cloudflare:ruleset") for entry in report.cloud_deleted)
     assert host.certbot.lineages == {}
     assert not host.paths.state_file.exists()
+
+
+def test_uninstall_cloudflare_removes_origin_allowlist_and_managed_deny_keeping_ssh(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.CLOUDFLARE, ssh_port=22222)
+    host.runner.ufw_scoped_rules.append(
+        (443, "DENY", "198.51.100.0/24", "easy_x-managed")
+    )
+
+    report = uninstall.run_uninstall(host.container)
+
+    assert report.cloud_errors == ()
+    assert host.runner.ufw_scoped_rules == []
+    assert 22222 in host.runner.ufw_rules

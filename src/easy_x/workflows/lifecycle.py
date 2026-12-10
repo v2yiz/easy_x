@@ -35,6 +35,7 @@ from easy_x.renderers import (
 )
 from easy_x.workflows._common import (
     converge_cloudfront_distribution,
+    converge_public_https_firewall,
     ensure_probe_log_ready,
     reload_caddy,
     require_ssl_strict,
@@ -184,7 +185,9 @@ def apply_local(
             if not counters_ready:
                 container.mangle.ensure_rules()
             notify("已完成：流量计数规则")
+        converge_public_https_firewall(container, state.protocol, on_step=on_step)
         if spec.probe_log:
+            # 在 UFW 变更之后补齐：ufw 每次改动都会重建规则链。
             ensure_probe_log_ready(container)
             notify("已完成：GFW 探针日志规则")
         if checkpoint is not None:

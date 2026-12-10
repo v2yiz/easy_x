@@ -4,6 +4,7 @@ import ipaddress
 import json
 import re
 from collections.abc import Collection
+from dataclasses import dataclass
 from pathlib import Path
 
 from easy_x.adapters._common import run_checked, validate_port
@@ -11,10 +12,38 @@ from easy_x.domain.errors import ConfigError, ValidationError
 from easy_x.ports.system import CommandRunner, FileStore
 
 _ACTIONS = frozenset({"ALLOW", "DENY", "REJECT", "LIMIT"})
+_ANYWHERE = "Anywhere"
 _NUMBERED_PREFIX_RE = re.compile(r"^\[\s*(\d+)\]\s*")
 _IPV6_LINE_RE = re.compile(r"^IPV6=.*$", re.MULTILINE)
 _IPV6_VALUE_RE = re.compile(r"^IPV6=(\S*)\s*$", re.MULTILINE)
 _SNAPSHOT_SCHEMA_VERSION = 1
+
+
+@dataclass(frozen=True)
+class _UfwRuleEntry:
+    """One parsed IPv4 TCP IN rule from ``ufw status numbered``."""
+
+    number: int
+    port: int | None
+    action: str
+    source: str
+    comment: str
+    port_ranges: tuple[tuple[int, int], ...] = ()
+
+    def covers_port(self, port: int) -> bool:
+        """Whether this rule's To target covers ``port``."""
+        return self.port == port or any(lo <= port <= hi for lo, hi in self.port_ranges)
+
+
+def _normalize_ipv4_cidr(raw: str) -> str:
+    """Parse and canonicalize a strict IPv4 address or CIDR (rejects empty, Anywhere, IPv6)."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValidationError("cidr is not a valid IPv4 network")
+    try:
+        return str(ipaddress.IPv4Network(cleaned, strict=False))
+    except ValueError:
+        raise ValidationError("cidr is not a valid IPv4 network") from None
 
 
 class UfwFirewallManager:
@@ -55,14 +84,23 @@ class UfwFirewallManager:
         payload = json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode("utf-8")
         self._fs.write_atomic(snapshot_path, payload, mode=0o600)
 
-    def _rule_entries(self) -> list[tuple[int, int, str, str]]:
-        """Every numbered IPv4 rule as ``(ufw rule number, port, action, comment)``.
+    def _read_numbered_status(self) -> tuple[str, list[_UfwRuleEntry]]:
+        """Read ``ufw status numbered`` and return ``(state, tcp_in_entries)``.
 
-        Only TCP rules are returned: a ``/udp`` target is skipped, while a target with
-        no protocol suffix counts as TCP (that is how ufw itself reads `allow 22`).
+        ``state`` is ``"active"``, ``"inactive"``, or ``"unknown"``. Parses single-port
+        TCP IN IPv4 rules plus broad targets (``Anywhere``, comma port lists like
+        ``80,443/tcp``, and port ranges like ``400:500/tcp``) for allowlist coverage
+        checks; ``/udp``, destination-scoped targets, and app profiles are skipped.
         """
         status = run_checked(self._runner, ["ufw", "status", "numbered"])
-        entries: list[tuple[int, int, str, str]] = []
+        header = status.stdout.lstrip()
+        if header.startswith("Status: active"):
+            state = "active"
+        elif header.startswith("Status: inactive"):
+            state = "inactive"
+        else:
+            state = "unknown"
+        entries: list[_UfwRuleEntry] = []
         for line in status.stdout.splitlines():
             stripped = line.strip()
             numbered = _NUMBERED_PREFIX_RE.match(stripped)
@@ -76,25 +114,73 @@ class UfwFirewallManager:
                 continue
             target = " ".join(tokens[:action_index])
             remaining = tokens[action_index + 2 :]
-            if "(v6)" in target or "(v6)" in remaining:
-                continue
-            # `ufw status` writes `443`, `443/tcp`, `443 on eth0` or `443/tcp on eth0`; the
-            # `on <iface>` clause sits after the port, so it is stripped before the protocol
-            # suffix decides whether this rule has anything to do with the TCP port.
-            raw_port, separator, protocol = target.split(" on ", 1)[0].partition("/")
             marker = remaining.index("#") if "#" in remaining else None
+            raw_source = " ".join(remaining if marker is None else remaining[:marker]).strip()
             comment = "" if marker is None else " ".join(remaining[marker + 1 :]).strip()
-            if (
-                tokens[action_index + 1] != "IN"
-                or (separator and protocol.split()[:1] != ["tcp"])
-                or not raw_port.isdigit()
-                or not 1 <= int(raw_port) <= 65535
+            if "(v6)" in target or "(v6)" in raw_source:
+                continue
+            # `ufw status` writes `443`, `443/tcp`, `443 on eth0`, `Anywhere`,
+            # `80,443/tcp` or `400:500/tcp`; strip `on <iface>` before checking `/tcp`.
+            raw_port, separator, protocol = target.split(" on ", 1)[0].partition("/")
+            if tokens[action_index + 1] != "IN" or (
+                separator and protocol.split()[:1] != ["tcp"]
             ):
                 continue
+            port: int | None = None
+            port_ranges: tuple[tuple[int, int], ...] = ()
+            if raw_port.lower() == "anywhere":
+                port_ranges = ((1, 65535),)
+            if raw_port.isdigit() and 1 <= int(raw_port) <= 65535:
+                port = int(raw_port)
+            if port is None and not port_ranges and ("," in raw_port or ":" in raw_port):
+                parts = [part.partition(":") for part in raw_port.split(",")]
+                parsed = [
+                    (int(lo), int(hi if sep else lo))
+                    for lo, sep, hi in parts
+                    if lo.isdigit()
+                    and (hi if sep else lo).isdigit()
+                    and 1 <= int(lo) <= int(hi if sep else lo) <= 65535
+                ]
+                port_ranges = tuple(parsed) if len(parsed) == len(parts) else ()
+            if port is None and not port_ranges:
+                continue
+            cleaned_source = raw_source.split(" on ", 1)[0].strip()
+            if not cleaned_source or cleaned_source.lower() == "anywhere":
+                source = _ANYWHERE
+            else:
+                try:
+                    source = _normalize_ipv4_cidr(cleaned_source)
+                except ValidationError:
+                    source = cleaned_source
             entries.append(
-                (int(numbered.group(1)), int(raw_port), tokens[action_index], comment)
+                _UfwRuleEntry(
+                    number=int(numbered.group(1)),
+                    port=port,
+                    action=tokens[action_index],
+                    source=source,
+                    comment=comment,
+                    port_ranges=port_ranges,
+                )
+            )
+        return state, entries
+
+    def _require_active_numbered_status(self, port: int) -> list[_UfwRuleEntry]:
+        """Return numbered TCP IN entries or fail closed unless UFW reports active."""
+        state, entries = self._read_numbered_status()
+        if state == "inactive":
+            raise ConfigError(
+                f"UFW 未启用，{port} 白名单未生效，"
+                "请先执行 sudo easy_x init --force（或 sudo ufw --force enable）"
+            )
+        if state != "active":
+            raise ConfigError(
+                f"无法识别 ufw status numbered 状态头，无法确认端口 {port} 白名单是否生效"
             )
         return entries
+
+    def _rule_entries(self) -> list[_UfwRuleEntry]:
+        """Every numbered IPv4 TCP IN rule from ``ufw status numbered``."""
+        return self._read_numbered_status()[1]
 
     def managed_allow_ports(self) -> set[int]:
         """Every TCP port that carries an easy_x-managed ALLOW IN rule.
@@ -103,17 +189,30 @@ class UfwFirewallManager:
         managed TCP allow rule the SSH port migration re-checks.
         """
         return {
-            port
-            for _, port, action, comment in self._rule_entries()
-            if action == "ALLOW" and comment == self._rule_comment
+            entry.port
+            for entry in self._rule_entries()
+            if entry.port is not None
+            and entry.action == "ALLOW"
+            and entry.comment == self._rule_comment
+        }
+
+    def allow_sources(self, port: int) -> set[str]:
+        """Every normalized source with an ALLOW IN rule on ``port`` (any comment)."""
+        validate_port(port)
+        return {
+            entry.source
+            for entry in self._rule_entries()
+            if entry.port == port and entry.action == "ALLOW"
         }
 
     def managed_deny_ports(self) -> set[int]:
         """Every TCP port that carries an easy_x-managed DENY IN rule (``/udp`` ignored)."""
         return {
-            port
-            for _, port, action, comment in self._rule_entries()
-            if action == "DENY" and comment == self._rule_comment
+            entry.port
+            for entry in self._rule_entries()
+            if entry.port is not None
+            and entry.action == "DENY"
+            and entry.comment == self._rule_comment
         }
 
     def open_ports(self) -> set[int]:
@@ -122,63 +221,150 @@ class UfwFirewallManager:
         Only TCP counts: a UDP-only allow (`443/udp`) does not keep the TCP port open.
         """
         return {
-            port
-            for _, port, action, _ in self._rule_entries()
-            if action in {"ALLOW", "LIMIT"}
+            entry.port
+            for entry in self._rule_entries()
+            if entry.port is not None and entry.action in {"ALLOW", "LIMIT"}
         }
 
-    def deny_tcp_port(self, port: int) -> None:
-        """Close one port; ufw replaces a matching rule that differs only in its action.
+    def _port_rule_argv(self, action: str, port: int, from_cidr: str | None) -> list[str]:
+        """Build the ufw argv for one managed TCP port allow/deny rule."""
+        validate_port(port)
+        if from_cidr is None:
+            return ["ufw", action, f"{port}/tcp", "comment", self._rule_comment]
+        cidr = _normalize_ipv4_cidr(from_cidr)
+        return [
+            "ufw",
+            action,
+            "from",
+            cidr,
+            "to",
+            "any",
+            "port",
+            str(port),
+            "proto",
+            "tcp",
+            "comment",
+            self._rule_comment,
+        ]
+
+    def deny_tcp_port(self, port: int, *, from_cidr: str | None = None) -> None:
+        """Close one port (or one source CIDR on that port); replaces a matching ALLOW.
 
         ``ufw insert`` cannot do this: when a rule already matches except for its action
         (exactly the old port's ALLOW), ufw prints "Skipping inserting existing rule" and
         exits 0 without writing anything, silently leaving the port open.
         """
-        validate_port(port)
-        run_checked(
-            self._runner,
-            ["ufw", "deny", f"{port}/tcp", "comment", self._rule_comment],
-        )
+        run_checked(self._runner, self._port_rule_argv("deny", port, from_cidr))
 
     def delete_stale_rules(
-        self, *, reserved_ports: Collection[int] = (), only_port: int | None = None
+        self,
+        *,
+        reserved_ports: Collection[int] = (),
+        only_port: int | None = None,
+        include_deny: bool = False,
+        exclude_sources: Collection[str] = (),
     ) -> None:
-        """Delete every easy_x rule by its ufw rule number, highest number first."""
+        """Delete matching easy_x rules by ufw rule number, highest number first.
+
+        ``exclude_sources`` applies only to ``ALLOW`` rules: managed ``DENY`` rules are
+        always removed when ``include_deny=True`` so stale denies never shadow an allowlist.
+        """
+        excluded = {_normalize_ipv4_cidr(src) for src in exclude_sources}
+        actions = {"ALLOW", "DENY"} if include_deny else {"ALLOW"}
         numbers = [
-            number
-            for number, port, action, comment in self._rule_entries()
-            if action == "ALLOW"
-            and comment == self._rule_comment
-            and port not in reserved_ports
-            and (only_port is None or port == only_port)
+            entry.number
+            for entry in self._rule_entries()
+            if entry.port is not None
+            and entry.action in actions
+            and entry.comment == self._rule_comment
+            and entry.port not in reserved_ports
+            and (only_port is None or entry.port == only_port)
+            and not (entry.action == "ALLOW" and entry.source in excluded)
         ]
         for number in sorted(numbers, reverse=True):
             run_checked(self._runner, ["ufw", "--force", "delete", str(number)])
 
     def allow_tcp_port(self, port: int, *, from_cidr: str | None = None) -> None:
+        run_checked(self._runner, self._port_rule_argv("allow", port, from_cidr))
+
+    def assert_no_unmanaged_port_allows(
+        self, port: int, *, allowed_sources: Collection[str] = ()
+    ) -> None:
+        """Fail fast on inactive UFW, unconvergeable managed rules and unmanaged bypasses.
+
+        easy_x only ever writes ``port/tcp ALLOW|DENY`` rules, so a managed rule of any
+        other shape (``Anywhere``, ``80,443/tcp``, a port range, ``LIMIT``/``REJECT``) is a
+        leftover nothing would ever delete: it fails here instead of being exempted by its
+        comment and then either aborting mid-apply or reporting a false success.
+        """
         validate_port(port)
-        if from_cidr is None:
-            argv = ["ufw", "allow", f"{port}/tcp", "comment", self._rule_comment]
-        else:
-            try:
-                cidr = str(ipaddress.IPv4Network(from_cidr.strip(), strict=False))
-            except ValueError:
-                raise ValidationError("cidr is not a valid IPv4 network") from None
-            argv = [
-                "ufw",
-                "allow",
-                "from",
-                cidr,
-                "to",
-                "any",
-                "port",
-                str(port),
-                "proto",
-                "tcp",
-                "comment",
-                self._rule_comment,
-            ]
-        run_checked(self._runner, argv)
+        entries = self._require_active_numbered_status(port)
+        allowed = {_normalize_ipv4_cidr(src) for src in allowed_sources}
+        conflicts: list[str] = []
+        for entry in entries:
+            if not entry.covers_port(port):
+                continue
+            if entry.comment == self._rule_comment:
+                bypass = entry.port is None or entry.action not in {"ALLOW", "DENY"}
+            elif entry.action in {"ALLOW", "LIMIT"}:
+                bypass = entry.source not in allowed
+            else:
+                bypass = entry.action in {"DENY", "REJECT"} and (
+                    entry.source == _ANYWHERE or entry.source in allowed
+                )
+            if bypass:
+                conflicts.append(f"[{entry.number}] {entry.action} from {entry.source}")
+        if conflicts:
+            raise ConfigError(
+                f"检测到端口 {port} 存在未受管或无法自动收敛的冲突规则"
+                f"（放行绕过白名单、拒绝阻断回源，或 easy_x 不会写入的宽目标/限速形状）："
+                f"{', '.join(conflicts)}；请先手动清理（例如 sudo ufw delete <序号>）后重试"
+            )
+
+    def verify_port_allowlist(self, port: int, expected_cidrs: Collection[str]) -> None:
+        """Verify UFW is active and ``port`` allows exactly the expected source CIDRs."""
+        validate_port(port)
+        entries = self._require_active_numbered_status(port)
+        expected = {_normalize_ipv4_cidr(cidr) for cidr in expected_cidrs}
+        port_entries = [entry for entry in entries if entry.covers_port(port)]
+        present_allows = {
+            entry.source
+            for entry in port_entries
+            if entry.port == port and entry.action == "ALLOW"
+        }
+        missing = sorted(expected - present_allows)
+        extra_allows = sorted(
+            {
+                entry.source
+                for entry in port_entries
+                if entry.action in {"ALLOW", "LIMIT"} and entry.source not in expected
+            }
+        )
+        blocking_denies = sorted(
+            {
+                entry.source
+                for entry in port_entries
+                if entry.action in {"DENY", "REJECT"}
+                and (
+                    entry.comment == self._rule_comment
+                    or entry.source == _ANYWHERE
+                    or entry.source in expected
+                )
+            }
+        )
+        issues: list[str] = []
+        if missing:
+            issues.append(f"缺少放行段（{len(missing)} 条）：{', '.join(missing[:3])}")
+        if extra_allows:
+            issues.append(f"存在白名单之外的放行来源：{', '.join(extra_allows[:3])}")
+        if blocking_denies:
+            issues.append(f"存在阻断回源的 DENY/REJECT 规则：{', '.join(blocking_denies[:3])}")
+        if issues:
+            raise ConfigError(
+                f"端口 {port} 白名单回读校验失败：{'；'.join(issues)}；"
+                f"如需临时恢复放行，可执行 sudo ufw allow {port}/tcp comment {self._rule_comment}"
+                "（下次 easy_x apply 会自动清理并收敛回白名单）"
+            )
 
     def enable(self) -> None:
         """Pin the baseline policies, enable the boot unit, then turn UFW on.

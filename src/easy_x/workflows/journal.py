@@ -207,7 +207,7 @@ def _revert_probe_log(container: ServiceContainer, protocol: ProtocolId) -> None
 
 
 def _revert_application_rule(container: ServiceContainer, protocol: ProtocolId) -> None:
-    container.firewall.delete_stale_rules(only_port=PORT_PUBLIC_HTTPS)
+    container.firewall.delete_stale_rules(only_port=PORT_PUBLIC_HTTPS, include_deny=True)
 
 
 _StepHandler = Callable[[ServiceContainer, ProtocolId], tuple[tuple[str, str], ...] | None]

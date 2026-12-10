@@ -1,4 +1,4 @@
-"""Shared workflow steps: DNS scoping, CloudFront convergence, Caddy reload, probe LOG."""
+"""Shared workflow steps: DNS, CloudFront, UFW 443 convergence, Caddy reload, probe LOG."""
 
 import json
 from collections.abc import Callable, Mapping, Sequence
@@ -6,6 +6,7 @@ from pathlib import Path
 
 from easy_x.adapters._common import failure_message
 from easy_x.adapters.host_init import sshd_owned_ports
+from easy_x.domain.constants import CLOUDFLARE_ORIGIN_IPV4_CIDRS, PORT_PUBLIC_HTTPS
 from easy_x.domain.errors import (
     CloudApiError,
     ConfigError,
@@ -13,6 +14,7 @@ from easy_x.domain.errors import (
     StateError,
 )
 from easy_x.domain.models import SecretStr
+from easy_x.domain.topology import ProtocolId, get_topology
 from easy_x.domain.validators import matches_domain_scope
 from easy_x.ports.cloud import CloudFrontDistribution, DnsRecord
 from easy_x.ports.system import FileStore
@@ -127,6 +129,53 @@ def converge_cloudfront_distribution(
         confirm_takeover=confirm_takeover,
     )
     return distribution
+
+
+def _uses_cf_origin_allowlist(protocol: ProtocolId) -> bool:
+    """Whether ``protocol`` restricts public 443 strictly to Cloudflare origin CIDRs."""
+    spec = get_topology(protocol)
+    return spec.cdn_provider == "cloudflare" and not spec.direct_reality
+
+
+def assert_public_https_firewall_ready(
+    container: ServiceContainer, protocol: ProtocolId
+) -> None:
+    """Fail fast before deploying if Mode 2 has inactive UFW or unmanaged 443 rules."""
+    if _uses_cf_origin_allowlist(protocol):
+        container.firewall.assert_no_unmanaged_port_allows(
+            PORT_PUBLIC_HTTPS, allowed_sources=CLOUDFLARE_ORIGIN_IPV4_CIDRS
+        )
+
+
+def converge_public_https_firewall(
+    container: ServiceContainer,
+    protocol: ProtocolId,
+    *,
+    on_step: Callable[[str], None] | None = None,
+) -> None:
+    """Converge UFW port 443: CF origin allowlist for Mode 2, public allow otherwise."""
+    notify = (lambda _message: None) if on_step is None else on_step
+    if _uses_cf_origin_allowlist(protocol):
+        assert_public_https_firewall_ready(container, protocol)
+        existing = container.firewall.allow_sources(PORT_PUBLIC_HTTPS)
+        missing = [cidr for cidr in CLOUDFLARE_ORIGIN_IPV4_CIDRS if cidr not in existing]
+        if missing:
+            notify(f"开始：写入 Cloudflare 回源白名单（{len(missing)} 条）")
+            for cidr in missing:
+                container.firewall.allow_tcp_port(PORT_PUBLIC_HTTPS, from_cidr=cidr)
+        # 无条件清旧：既删存量 Anywhere ALLOW，也删任何残留受管 DENY。
+        container.firewall.delete_stale_rules(
+            only_port=PORT_PUBLIC_HTTPS,
+            include_deny=True,
+            exclude_sources=CLOUDFLARE_ORIGIN_IPV4_CIDRS,
+        )
+        container.firewall.verify_port_allowlist(
+            PORT_PUBLIC_HTTPS, CLOUDFLARE_ORIGIN_IPV4_CIDRS
+        )
+        notify("已完成：防火墙 443 已收紧至 Cloudflare 回源段")
+        return
+    container.firewall.allow_tcp_port(PORT_PUBLIC_HTTPS)
+    notify("已完成：防火墙 443 放行")
 
 
 def ensure_probe_log_ready(container: ServiceContainer) -> None:

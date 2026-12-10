@@ -143,6 +143,8 @@ class _Runner:
         self.ufw_active = False
         self.ufw_rules: list[int] = []
         self.ufw_denies: list[int] = []
+        # 带来源限制或自定义注释的规则：(port, action, source, comment)。
+        self.ufw_scoped_rules: list[tuple[int, str, str, str]] = []
         # 第三方规则（带源地址限制）无法被 `ufw deny <port>/tcp` 就地替掉。
         self.ufw_third_party_allows: set[int] = set()
         # What ``sysctl -n`` reports, kept apart from the drop-in file on disk so a value
@@ -246,33 +248,60 @@ class _Runner:
             state = "active" if self.ufw_active else "inactive"
             return CommandResult(0, f"Status: {state}\n", "")
         if args[:3] == ("ufw", "status", "numbered"):
+            if not self.ufw_active:
+                return CommandResult(0, "Status: inactive\n", "")
             # DENY 排在最前（UFW 按顺序匹配）；旧端口被就地替换后不再出现在 ALLOW 里。
-            listing = "".join(
-                f"[{index}] {port}/tcp DENY IN Anywhere  # easy_x-managed\n"
-                for index, port in enumerate(self.ufw_denies, start=1)
-            ) + "".join(
-                f"[{index}] {port}/tcp ALLOW IN Anywhere  # easy_x-managed\n"
-                for index, port in enumerate(
-                    self.ufw_rules, start=len(self.ufw_denies) + 1
-                )
-            ) + "".join(
-                f"[{index}] {port}/tcp ALLOW IN 10.0.0.0/8\n"
-                for index, port in enumerate(
-                    sorted(self.ufw_third_party_allows),
-                    start=len(self.ufw_denies) + len(self.ufw_rules) + 1,
-                )
+            rows: list[tuple[int, str, str, str]] = [
+                *((port, "DENY", "Anywhere", "easy_x-managed") for port in self.ufw_denies),
+                *((port, "ALLOW", "Anywhere", "easy_x-managed") for port in self.ufw_rules),
+                *self.ufw_scoped_rules,
+                *(
+                    (port, "ALLOW", "10.0.0.0/8", "")
+                    for port in sorted(self.ufw_third_party_allows)
+                ),
+            ]
+            body = "".join(
+                f"[{index}] {port}/tcp {action} IN {source}"
+                f"{f'  # {comment}' if comment else ''}\n"
+                for index, (port, action, source, comment) in enumerate(rows, start=1)
             )
-            return CommandResult(0, listing, "")
+            return CommandResult(0, f"Status: active\n\n{body}", "")
         if args[:3] == ("ufw", "--force", "enable"):
             self.ufw_active = True
             return CommandResult(0, "", "")
         if args[0] == "ufw" and args[1:2] == ("allow",):
+            if len(args) >= 8 and args[2] == "from":
+                source = args[3]
+                port = int(args[7])
+                comment = args[args.index("comment") + 1] if "comment" in args else ""
+                self.ufw_scoped_rules = [
+                    entry
+                    for entry in self.ufw_scoped_rules
+                    if not (entry[0] == port and entry[1] == "DENY" and entry[2] == source)
+                ]
+                record = (port, "ALLOW", source, comment)
+                if record not in self.ufw_scoped_rules:
+                    self.ufw_scoped_rules.append(record)
+                return CommandResult(0, "", "")
             port = int(args[2].split("/")[0])
             if port not in self.ufw_rules:
                 self.ufw_rules.append(port)
             self.ufw_denies = [denied for denied in self.ufw_denies if denied != port]
             return CommandResult(0, "", "")
         if args[0] == "ufw" and args[1:2] == ("deny",):
+            if len(args) >= 8 and args[2] == "from":
+                source = args[3]
+                port = int(args[7])
+                comment = args[args.index("comment") + 1] if "comment" in args else ""
+                self.ufw_scoped_rules = [
+                    entry
+                    for entry in self.ufw_scoped_rules
+                    if not (entry[0] == port and entry[1] == "ALLOW" and entry[2] == source)
+                ]
+                record = (port, "DENY", source, comment)
+                if record not in self.ufw_scoped_rules:
+                    self.ufw_scoped_rules.append(record)
+                return CommandResult(0, "Rule updated\n", "")
             port = int(args[2].split("/")[0])
             # 真实 ufw：与某条规则只差动作时就地替换，替换不到时追加。
             if port in self.ufw_rules:
@@ -306,10 +335,20 @@ class _Runner:
             return CommandResult(0, "", "")
         if args[:3] == ("ufw", "--force", "delete"):
             number = int(args[3])
-            if number <= len(self.ufw_denies):
-                self.ufw_denies.pop(number - 1)
+            idx = number - 1
+            if idx < len(self.ufw_denies):
+                self.ufw_denies.pop(idx)
+            elif idx < len(self.ufw_denies) + len(self.ufw_rules):
+                self.ufw_rules.pop(idx - len(self.ufw_denies))
+            elif idx < len(self.ufw_denies) + len(self.ufw_rules) + len(self.ufw_scoped_rules):
+                self.ufw_scoped_rules.pop(idx - len(self.ufw_denies) - len(self.ufw_rules))
             else:
-                self.ufw_rules.pop(number - len(self.ufw_denies) - 1)
+                third = sorted(self.ufw_third_party_allows)
+                offset = idx - len(self.ufw_denies) - len(self.ufw_rules) - len(
+                    self.ufw_scoped_rules
+                )
+                if 0 <= offset < len(third):
+                    self.ufw_third_party_allows.discard(third[offset])
             return CommandResult(0, "", "")
         if args[0] == "ufw":
             return CommandResult(0, "", "")

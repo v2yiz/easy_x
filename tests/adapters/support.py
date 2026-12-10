@@ -163,20 +163,25 @@ def timezone_zero() -> object:
 
     return timedelta(0)
 
-def _ufw_status(rules: Sequence[tuple[int, str, str]]) -> str:
+_UfwRule = tuple[int, str, str] | tuple[int, str, str, str]
+
+
+def _ufw_status(rules: Sequence[_UfwRule]) -> str:
     lines = [
         "Status: active",
         "",
         "     To                         Action      From",
         "     --                         ------      ----",
     ]
-    for index, (port, source, comment) in enumerate(rules, start=1):
+    for index, rule in enumerate(rules, start=1):
+        port, source, comment = rule[0], rule[1], rule[2]
+        action = rule[3] if len(rule) == 4 else "ALLOW"
         suffix = f"    # {comment}" if comment else ""
-        lines.append(f"[{index}] {port}/tcp                    ALLOW IN    {source}{suffix}")
+        lines.append(f"[{index}] {port}/tcp                    {action} IN    {source}{suffix}")
     return "\n".join(lines) + "\n"
 
 def _ufw_backend(
-    rules: list[tuple[int, str, str]],
+    rules: list[_UfwRule],
 ) -> Callable[[tuple[str, ...]], CommandResult]:
     """Stateful ufw double: renders the ruleset and honours managed-rule deletes."""
 
@@ -190,11 +195,18 @@ def _ufw_backend(
             if 1 <= number <= len(rules):
                 del rules[number - 1]
             return CommandResult(0, "Rule deleted\n", "")
-        if argv[:2] == ("ufw", "allow"):
+        if argv[:2] in {("ufw", "allow"), ("ufw", "deny")}:
+            action = argv[1].upper()
             if argv[2] == "from":
-                rules.append((int(argv[7]), argv[3], "easy_x-managed"))
+                port, source = int(argv[7]), argv[3]
             else:
-                rules.append((int(argv[2].split("/")[0]), "Anywhere", "easy_x-managed"))
+                port, source = int(argv[2].split("/")[0]), "Anywhere"
+            updated: _UfwRule = (port, source, "easy_x-managed", action)
+            for idx, existing in enumerate(rules):
+                if existing[0] == port and existing[1] == source:
+                    rules[idx] = updated
+                    return CommandResult(0, "Rule updated\n", "")
+            rules.append(updated)
             return CommandResult(0, "Rule added\n", "")
         return CommandResult(0, "", "")
 

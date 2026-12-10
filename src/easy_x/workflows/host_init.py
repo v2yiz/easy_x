@@ -409,7 +409,7 @@ def run_init(
             notify("已完成：复核主机基线")
         except ConfigError as exc:
             raise ConfigError(
-                f"服务器初始化复核失败：{exc}；请修正后重跑 sudo easy_x init"
+                f"服务器初始化复核失败：{exc}；请修正后重跑 sudo easy_x init --force"
             ) from None
         store.save_host_init_marker(updated)
         return HostInitResult(marker=updated, status="initialized", warnings=tuple(warnings))

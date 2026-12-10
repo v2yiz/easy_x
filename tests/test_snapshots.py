@@ -10,7 +10,8 @@
 - `@easy_x_valid_origin …`：源站头守卫，少了或改成恒真就是公网可绕
 - `@easy_x_sub_denied …`：订阅 Token 白名单，多一个 Token 就是后门
 - `reverse_proxy …`：回源目标，写错就是把流量转给别处
-- `bind 127.0.0.1`：回环监听，少了就是公网直连代理端口
+- `bind 127.0.0.1`：直连 Reality 模式的回环监听，少了就是公网直连代理端口
+- `bind 0.0.0.0`：模式 2 的纯 IPv4 监听，少了会监听 IPv6 绕过 UFW 白名单
 - `respond 503`：阻断态兜底，改成别的状态码就是阻断失效
 
 平时只比对；`EASY_X_UPDATE_SNAPSHOTS=1` 时才写盘。

@@ -122,6 +122,29 @@ CLOUDFLARE_FIXED_EDGE_ENDPOINTS: tuple[tuple[str, str], ...] = (
     ("TimeIS", "time.is"),
 )
 
+# 模式 2（cloudflare）源站 443 仅放行 Cloudflare 官方回源 IPv4 段（15 条，口径：
+# https://www.cloudflare.com/ips-v4）。
+# 收敛顺序固定为“先加后删”：ufw allow from <cidr> to any port 443 命中已有规则时打印
+# `Skipping inserting existing rule` 并返回 0（幂等不堆叠），因此切勿“优化”成先删后加，
+# 否则在中途失败或并发请求窗口内会把 443 彻底断流。
+CLOUDFLARE_ORIGIN_IPV4_CIDRS: tuple[str, ...] = (
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+)
+
 # 模式 3 固化的 6 个 AWS 官方 CloudFront 边缘接入域：
 # 收进隐藏组 `<cf_node_prefix>-自动选优`（url-test 自动选最快），与模式 2/4 一致，
 # 由 cdnGroupName 定基名。
