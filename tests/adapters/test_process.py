@@ -53,6 +53,21 @@ def test_command_runner_passes_unprefixed_environment_through(
     assert result.stdout.splitlines() == ["absent", "visible"]
 
 
+def test_command_runner_pins_the_c_locale(monkeypatch: pytest.MonkeyPatch) -> None:
+    """解析 ufw 输出的命令不能受宿主机 locale 影响（zh_CN 会把状态头本地化）。"""
+    monkeypatch.setenv("LC_ALL", "zh_CN.UTF-8")
+    # Python 的 gettext 优先读 LANGUAGE，`LC_ALL=C` 拦不住（ufw 是 Python CLI）。
+    monkeypatch.setenv("LANGUAGE", "zh_CN:zh")
+    script = (
+        "import os; print(os.environ.get('LC_ALL', 'absent')); "
+        "print(os.environ.get('LANGUAGE', 'absent'))"
+    )
+
+    result = SubprocessCommandRunner().run([sys.executable, "-c", script])
+
+    assert result.stdout.splitlines() == ["C", "absent"]
+
+
 def test_command_runner_times_out_and_rejects_empty_argv() -> None:
     runner = SubprocessCommandRunner()
     started = time.monotonic()

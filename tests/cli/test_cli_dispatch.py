@@ -1313,6 +1313,8 @@ def test_pure_cloudflare_status_apply_cloud_renew_and_uninstall(tmp_path: Path) 
     assert entries.index("firewall.delete:443") < entries.index("firewall.verify_allowlist:443")
     assert entries.index("firewall.verify_allowlist:443") < entries.index("probe_log.install")
     assert host.firewall.allow_sources(443) == set(CLOUDFLARE_ORIGIN_IPV4_CIDRS)
+    # 目标地址限定规则要靠本机公网 IPv4 判作用域：工作流必须把它透传到底。
+    assert set(host.firewall.public_ipv4_calls) == {state.vps_public_ipv4}
 
     blocked_code, _, blocked_err = _run(["apply", "--blocked"], host=host)
     assert blocked_code == 4

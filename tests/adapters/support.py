@@ -48,7 +48,8 @@ _MANGLE_COUNTER_ROW = (
 
 _RENDERED_PROBE_RULE = (
     "-A INPUT ! -i lo -p tcp -m tcp --dport 443 --tcp-flags FIN,SYN,RST,ACK SYN "
-    '-m limit --limit 10/min --limit-burst 20 -j LOG --log-prefix "GFW_CHK: "'
+    "-m hashlimit --hashlimit-upto 10/min --hashlimit-burst 20 --hashlimit-mode srcip "
+    '--hashlimit-name easy_x_probe -j LOG --log-prefix "GFW_CHK: "'
 )
 
 _LOW_MEMORY = {Path("/proc/meminfo"): "MemTotal:         512000 kB\n"}

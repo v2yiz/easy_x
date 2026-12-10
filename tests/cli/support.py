@@ -290,6 +290,7 @@ class _Firewall:
         self._deny_sources: dict[int, set[str]] = {}
         self.allowed: set[int] = set()
         self.denied: set[int] = set()
+        self.public_ipv4_calls: list[str | None] = []
         self.fail_delete: BaseException | None = None
 
     def _sync_ports(self) -> None:
@@ -356,12 +357,20 @@ class _Firewall:
         return "snapshot rebuilt"
 
     def assert_no_unmanaged_port_allows(
-        self, port: int, *, allowed_sources: Sequence[str] = ()
+        self,
+        port: int,
+        *,
+        allowed_sources: Sequence[str] = (),
+        public_ipv4: str | None = None,
     ) -> None:
         self._calls.add(f"firewall.assert_unmanaged:{port}")
+        self.public_ipv4_calls.append(public_ipv4)
 
-    def verify_port_allowlist(self, port: int, expected_cidrs: Sequence[str]) -> None:
+    def verify_port_allowlist(
+        self, port: int, expected_cidrs: Sequence[str], public_ipv4: str | None = None
+    ) -> None:
         self._calls.add(f"firewall.verify_allowlist:{port}")
+        self.public_ipv4_calls.append(public_ipv4)
 
     def delete_stale_rules(
         self,

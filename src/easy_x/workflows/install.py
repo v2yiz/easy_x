@@ -340,7 +340,9 @@ def run_install(
         )
         mode = init_result.marker.tcp_acceleration
         notify("已完成：服务器初始化")
-        assert_public_https_firewall_ready(container, request.protocol)
+        assert_public_https_firewall_ready(
+            container, request.protocol, public_ipv4=request.vps_public_ipv4
+        )
         journal = InstallJournal(store, container)
         progress = journal.start_or_resume(request.protocol)
         # --- install identity (resume compatible, otherwise fresh) -----------------
@@ -856,7 +858,9 @@ def run_install(
                 container.mangle.ensure_rules()
                 notify("已完成：CDN 流量保护规则启用")
             progress = journal.record_local_step(progress, "ufw_rules")
-            converge_public_https_firewall(container, state.protocol, on_step=on_step)
+            converge_public_https_firewall(
+                container, state.protocol, public_ipv4=state.vps_public_ipv4, on_step=on_step
+            )
             if spec.probe_log:
                 # After ufw on purpose: enabling the firewall rebuilds INPUT and would
                 # drop a LOG rule inserted before it.

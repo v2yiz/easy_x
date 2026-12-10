@@ -15,8 +15,11 @@ from easy_x.ports.system import CommandRunner, FileStore
 
 PROBE_LOG_PREFIX = "GFW_CHK: "
 PROBE_LOG_DROPIN_NAME = "99-easy_x-probe-retention.conf"
+# 按源限速：全局令牌桶会被公网 443 常态扫描打空，把真正要看的回源 SYN 一起吞掉。
 PROBE_LOG_LIMIT = "10/min"
 PROBE_LOG_LIMIT_BURST = "20"
+_HASHLIMIT_NAME = "easy_x_probe"
+_HASHLIMIT_MODULE = "hashlimit"
 
 _DROPIN_CONTENT = "[Journal]\nMaxRetentionSec=30day\n"
 _SOURCE_RE = re.compile(r"\bSRC=(?P<src>\S+)")
@@ -104,10 +107,15 @@ class ProbeLogManager:
         self.ensure_rule()
 
     def ensure_rule(self) -> None:
-        """Insert the owned LOG rule unless the kernel table already has it."""
+        """Keep exactly one owned LOG rule, in the per-source rate-limited shape."""
         listing = run_checked(self._runner, [*_IPTABLES, "-S", "INPUT"]).stdout
-        if any(self.is_owned_rule_line(line) for line in listing.splitlines()):
+        owned = [line for line in listing.splitlines() if self.is_owned_rule_line(line)]
+        if len(owned) == 1 and _HASHLIMIT_MODULE in owned[0]:
             return
+        # 旧版本用全局 `-m limit`；它会在扫描密集时把回源 SYN 一起丢掉，升级时整条替换。
+        # 只删规则、不动 retention drop-in（remove() 会重启 journald）。
+        for line in owned:
+            run_checked(self._runner, [*_IPTABLES, *delete_iptables_parts(line)])
         run_checked(
             self._runner,
             [
@@ -124,11 +132,15 @@ class ProbeLogManager:
                 str(PORT_PUBLIC_HTTPS),
                 "--syn",
                 "-m",
-                "limit",
-                "--limit",
+                _HASHLIMIT_MODULE,
+                "--hashlimit-upto",
                 PROBE_LOG_LIMIT,
-                "--limit-burst",
+                "--hashlimit-burst",
                 PROBE_LOG_LIMIT_BURST,
+                "--hashlimit-mode",
+                "srcip",
+                "--hashlimit-name",
+                _HASHLIMIT_NAME,
                 "-j",
                 "LOG",
                 "--log-prefix",

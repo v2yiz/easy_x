@@ -11,7 +11,7 @@
 
 ```bash
 easy_x upgrade               # 跟随 main 分支
-easy_x upgrade --ref v0.35.0 # 锁定到指定发版 tag
+easy_x upgrade --ref v0.35.1 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `easy_x apply` 或 `easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐时，执行 `easy_x apply-cloud` 会自动安装或跟随最新官方 AWS CLI v2 并校验版本，补齐 IAM 权限后即可收敛）。
@@ -200,7 +200,7 @@ bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/b
 
 ## 8. 主动探测日志分析（`hellogfw`）
 
-全模式自动配置限速 iptables `LOG` 规则（前缀 `GFW_CHK:`，记录 TCP `443` IPv4 SYN）与 `easy_x-probe-log.service` 开机重建，并将 journald 保留期设为 `30day`：
+全模式自动配置按源限速的 iptables `LOG` 规则（前缀 `GFW_CHK:`，记录 TCP `443` IPv4 SYN；`hashlimit` 按 `srcip` 每源 `10/min`，公网扫描打不空别人的日志配额）与 `easy_x-probe-log.service` 开机重建，并将 journald 保留期设为 `30day`：
 
 ```bash
 easy_x hellogfw
@@ -220,7 +220,7 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 | **`systemctl` 超时** | 执行 `systemctl status <unit>` 与 `journalctl -u <unit> -n 50` 定位卡点，服务恢复后重跑 `easy_x apply`。 |
 | **CloudFront 返回 502** | 检查安全组 TCP `443` 放行，执行 `easy_x renew-cert` 核对源站证书。 |
 | **CDN 回源返回 503** | 触发本机月度流量熔断，执行 `easy_x status --json` 查看 `traffic_usage`（`used_bytes`、`blocked`、`enforced`；`null` 表示尚未采样）与 `state.cdn_traffic_protection_gb` 配额：文本模式只印已用字节，不印配额。`enforced: false` 时执行 `easy_x cdn-traffic-sync` 或 `easy_x apply` 收敛，日常先切换至直连节点。 |
-| **模式 2 / 模式 4 CDN 连不上** | 核对 Cloudflare SSL/TLS 为 `Full (strict)` 与 Network → gRPC 开关已开启，执行 `easy_x apply-cloud` 重建 Transform Rule 并用 `journalctl -u easy_x-xray -n 50` 检查 `10086` 监听；服务端配置语法可用 `/etc/easy_x/xray/xray run -test -c /etc/easy_x/xray/config.json` 自检。模式 2 若出现 Cloudflare `522`，可执行 `curl -fsSL https://www.cloudflare.com/ips-v4` 与 `sudo ufw status numbered` 对照核查回源段是否完整（回源段常量内置于包内，随 `easy_x upgrade` 刷新，升级后执行 `easy_x apply` 即可自动收敛）；若两侧清单一致仍 `522`，执行 `sudo journalctl -k --since -15min | grep -o 'GFW_CHK:.*SRC=[0-9.]*'` 核对实测回源 IP，若 `SRC` 不在 `ips-v4` 内，说明该出口不在官方清单（如 Cloudflare 中国网络合作方线路），升级与 `apply` 均无法收敛，需改用直连拓扑（模式 1 / 4）或自建直连节点：模式 2 的订阅只含 CDN 节点，没有直连节点可切。若 `apply` 报未受管 `443` 冲突、`UFW 未启用`、`白名单回读校验失败` 或 `无法识别 ufw status numbered 状态头`，请清理手工规则、核对 `sudo ufw status numbered`（app profile 如 `Nginx Full` 不做端口判定，请自行核对）或先执行 `sudo easy_x init --force`（或 `sudo ufw --force enable`）后重跑 `easy_x apply`；应急全网放行可执行 `sudo ufw allow 443/tcp comment easy_x-managed`（下次 `easy_x apply` 自动收敛回白名单）。 |
+| **模式 2 / 模式 4 CDN 连不上** | 核对 Cloudflare SSL/TLS 为 `Full (strict)` 与 Network → gRPC 开关已开启，执行 `easy_x apply-cloud` 重建 Transform Rule 并用 `journalctl -u easy_x-xray -n 50` 检查 `10086` 监听；服务端配置语法可用 `/etc/easy_x/xray/xray run -test -c /etc/easy_x/xray/config.json` 自检。模式 2 若出现 Cloudflare `522`，可执行 `curl -fsSL https://www.cloudflare.com/ips-v4` 与 `sudo ufw status numbered` 对照核查回源段是否完整（回源段常量内置于包内，随 `easy_x upgrade` 刷新，升级后执行 `easy_x apply` 即可自动收敛）；若两侧清单一致仍 `522`，执行 `sudo journalctl -k --since -15min | grep -o 'GFW_CHK:.*SRC=[0-9.]*'` 核对实测回源 IP（规则按源限速、每个源 `10/min`，高频扫描不会把回源 SYN 挤掉），若 `SRC` 不在 `ips-v4` 内，说明该出口不在官方清单（如 Cloudflare 中国网络合作方线路），升级与 `apply` 均无法收敛，需改用直连拓扑（模式 1 / 4）或自建直连节点：模式 2 的订阅只含 CDN 节点，没有直连节点可切；日志仍为空时再用 `sudo tcpdump -ni any 'tcp[tcpflags] & tcp-syn != 0 and dst port 443'` 或 `sudo dmesg | grep 'UFW BLOCK'` 交叉确认。若 `apply` 报未受管 `443` 冲突（包括目标地址限定或网卡限定的放行、覆盖整段回源段的超网 `DENY`）、`UFW 未启用`、`白名单回读校验失败` 或 `无法识别 ufw status numbered 状态头`，请清理手工规则、核对 `sudo ufw status numbered`（app profile 如 `Nginx Full` 不做端口判定，请自行核对；`on eth1` 或 `to <ip>` 限定的规则不会满足白名单：来源属于回源段时收敛只补写全局规则、不动它，来源在白名单外时按冲突报错）或先执行 `sudo easy_x init --force`（或 `sudo ufw --force enable`）后重跑 `easy_x apply`；应急全网放行可执行 `sudo ufw allow 443/tcp comment easy_x-managed`（下次 `easy_x apply` 自动收敛回白名单）。 |
 | **Reality 直连回落伪装站** | 核对服务端与客户端时间同步（`timedatectl status`），保持两端时钟偏差在 2 分钟内。 |
 | **订阅返回 403 / 404** | 403 核对 Token，404 核对路径（`/subscribe` 或 `/sub`），执行 `easy_x show` 获取正确链接。 |
 | **`apply-cloud` 公网验收失败** | 先执行 `easy_x apply` 确认本机服务与证书正常，再重跑 `easy_x apply-cloud`；未部署订阅时公网探针会请求 `POST /__easy_x_404_check__`（返回 `405` 说明 CDN 未注入源站头），若开启 Cloudflare WAF / Bot Fight Mode 请放行 `/__easy_x_404_check__`，部署订阅时请一并放行 `/subscribe`、`/sub`（避免 WAF 的 `403` 掩盖 Token 守卫校验）。 |

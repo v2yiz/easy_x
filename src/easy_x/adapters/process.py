@@ -44,6 +44,12 @@ class SubprocessCommandRunner:
             for key, value in os.environ.items()
             if str(key) in _ENV_PASSTHROUGH or not str(key).startswith(clear_env_prefixes)
         }
+        # easy_x 会解析 ufw/apt 的英文输出；宿主机是 zh_CN 等非英文 Locale 时
+        # `ufw status numbered` 会把 `Status: active` 本地化成「状态： 激活」，白名单收敛
+        # 与回读校验会直接失败。统一锁 C locale，不依赖宿主机环境；`LANGUAGE` 必须一并
+        # 清掉——Python 的 gettext 优先读 LANGUAGE，`LC_ALL=C` 拦不住（ufw 是 Python CLI）。
+        merged_env["LC_ALL"] = "C"
+        merged_env.pop("LANGUAGE", None)
         if env is not None:
             merged_env.update({str(key): str(value) for key, value in env.items()})
         try:

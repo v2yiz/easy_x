@@ -63,16 +63,44 @@ def test_probe_log_install_writes_dropin_and_rule(tmp_path: Path) -> None:
         "443",
         "--syn",
         "-m",
-        "limit",
-        "--limit",
+        "hashlimit",
+        "--hashlimit-upto",
         "10/min",
-        "--limit-burst",
+        "--hashlimit-burst",
         "20",
+        "--hashlimit-mode",
+        "srcip",
+        "--hashlimit-name",
+        "easy_x_probe",
         "-j",
         "LOG",
         "--log-prefix",
         "GFW_CHK: ",
     )
+
+
+def test_probe_log_replaces_the_global_limit_rule_on_upgrade(tmp_path: Path) -> None:
+    """旧版全局 `-m limit` 形状必须整条换成按源限速，否则升级后仍然丢回源 SYN。"""
+    legacy = (
+        "-A INPUT ! -i lo -p tcp -m tcp --dport 443 --tcp-flags FIN,SYN,RST,ACK SYN "
+        '-m limit --limit 10/min --limit-burst 20 -j LOG --log-prefix "GFW_CHK: "'
+    )
+    runner = _RecordingRunner(
+        _table({("iptables", "-w", "5", "-S", "INPUT"): CommandResult(0, legacy + "\n", "")})
+    )
+
+    ProbeLogManager(runner, AtomicFileStore(), tmp_path / "journald.conf.d").install()
+
+    deletes = [
+        call for call in runner.calls if call[:5] == ("iptables", "-w", "5", "-D", "INPUT")
+    ]
+    inserts = [
+        call for call in runner.calls if call[:5] == ("iptables", "-w", "5", "-I", "INPUT")
+    ]
+    assert len(deletes) == 1
+    assert "hashlimit" not in deletes[0]
+    assert len(inserts) == 1
+    assert "hashlimit" in inserts[0]
 
 
 def test_probe_log_install_is_idempotent(tmp_path: Path) -> None:
@@ -120,11 +148,15 @@ def test_probe_log_remove_deletes_rules_and_dropin(tmp_path: Path) -> None:
         "FIN,SYN,RST,ACK",
         "SYN",
         "-m",
-        "limit",
-        "--limit",
+        "hashlimit",
+        "--hashlimit-upto",
         "10/min",
-        "--limit-burst",
+        "--hashlimit-burst",
         "20",
+        "--hashlimit-mode",
+        "srcip",
+        "--hashlimit-name",
+        "easy_x_probe",
         "-j",
         "LOG",
         "--log-prefix",
@@ -156,11 +188,15 @@ def test_probe_log_remove_does_not_swallow_failures(tmp_path: Path) -> None:
             "FIN,SYN,RST,ACK",
             "SYN",
             "-m",
-            "limit",
-            "--limit",
+            "hashlimit",
+            "--hashlimit-upto",
             "10/min",
-            "--limit-burst",
+            "--hashlimit-burst",
             "20",
+            "--hashlimit-mode",
+            "srcip",
+            "--hashlimit-name",
+            "easy_x_probe",
             "-j",
             "LOG",
             "--log-prefix",

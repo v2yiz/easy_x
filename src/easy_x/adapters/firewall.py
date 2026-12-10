@@ -16,7 +16,21 @@ _ANYWHERE = "Anywhere"
 _NUMBERED_PREFIX_RE = re.compile(r"^\[\s*(\d+)\]\s*")
 _IPV6_LINE_RE = re.compile(r"^IPV6=.*$", re.MULTILINE)
 _IPV6_VALUE_RE = re.compile(r"^IPV6=(\S*)\s*$", re.MULTILINE)
+# `ufw status` 的 To 列里可能的端口写法：单端口、端口列表、端口区间，或 `Anywhere`。
+_PORT_SPEC_RE = re.compile(
+    r"(?:anywhere|\d{1,5}(?::\d{1,5})?(?:,\d{1,5}(?::\d{1,5})?)*)", re.IGNORECASE
+)
+# `(log)` / `(log-all)` 是 ufw 打在 From 列之后的标记，不属于来源文本。
+_LOG_MARKERS = frozenset({"(log)", "(log-all)"})
 _SNAPSHOT_SCHEMA_VERSION = 1
+
+
+def _source_network(source: str) -> ipaddress.IPv4Network | None:
+    """The network behind a parsed source string, or ``None`` for non-network text."""
+    try:
+        return ipaddress.IPv4Network(source)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -29,11 +43,23 @@ class _UfwRuleEntry:
     source: str
     comment: str
     port_ranges: tuple[tuple[int, int], ...] = ()
+    # To 列的 `on <iface>`：限定网卡的规则不构成全局放行（只在该网卡上生效）。
+    interface: str | None = None
+    # To 列的 `<dest> <port>`：限定目标地址的规则只对本机命中时才算放行。
+    destination: str | None = None
 
     def covers_port(self, port: int) -> bool:
         """Whether this rule's To target covers ``port``."""
         return self.port == port or any(lo <= port <= hi for lo, hi in self.port_ranges)
 
+    @property
+    def is_global(self) -> bool:
+        """Whether the rule applies to every interface and destination.
+
+        Only a global rule can prove the public 443 allowlist is in place: a rule pinned
+        to one interface or one destination keeps the traffic of every other one dropping.
+        """
+        return self.interface is None and self.destination is None
 
 def _normalize_ipv4_cidr(raw: str) -> str:
     """Parse and canonicalize a strict IPv4 address or CIDR (rejects empty, Anywhere, IPv6)."""
@@ -90,7 +116,8 @@ class UfwFirewallManager:
         ``state`` is ``"active"``, ``"inactive"``, or ``"unknown"``. Parses single-port
         TCP IN IPv4 rules plus broad targets (``Anywhere``, comma port lists like
         ``80,443/tcp``, and port ranges like ``400:500/tcp``) for allowlist coverage
-        checks; ``/udp``, destination-scoped targets, and app profiles are skipped.
+        checks, keeping the ``on <iface>`` and ``to <dest>`` narrowings on the entry.
+        ``/udp`` and app profiles are skipped.
         """
         status = run_checked(self._runner, ["ufw", "status", "numbered"])
         header = status.stdout.lstrip()
@@ -112,20 +139,44 @@ class UfwFirewallManager:
             )
             if action_index is None or action_index + 1 >= len(tokens):
                 continue
+            if tokens[action_index + 1] != "IN":
+                continue
             target = " ".join(tokens[:action_index])
-            remaining = tokens[action_index + 2 :]
+            remaining = [
+                token for token in tokens[action_index + 2 :] if token not in _LOG_MARKERS
+            ]
             marker = remaining.index("#") if "#" in remaining else None
             raw_source = " ".join(remaining if marker is None else remaining[:marker]).strip()
             comment = "" if marker is None else " ".join(remaining[marker + 1 :]).strip()
             if "(v6)" in target or "(v6)" in raw_source:
                 continue
-            # `ufw status` writes `443`, `443/tcp`, `443 on eth0`, `Anywhere`,
-            # `80,443/tcp` or `400:500/tcp`; strip `on <iface>` before checking `/tcp`.
-            raw_port, separator, protocol = target.split(" on ", 1)[0].partition("/")
-            if tokens[action_index + 1] != "IN" or (
-                separator and protocol.split()[:1] != ["tcp"]
-            ):
+            # To 列可能是 `443`、`443/tcp`、`443/tcp on eth0`、`<dest> 443/tcp`、
+            # `80,443/tcp` 或 `400:500/tcp`：先拆 `on <iface>`，再拆目标地址与端口，
+            # 最后按 `/tcp` 判协议。目标地址与网卡都必须保留，否则限定规则会被当成全局放行。
+            location, _, interface = target.partition(" on ")
+            head, separator, tail = location.rpartition(" ")
+            spec = tail if separator else location
+            # 目标地址可能自带 `/`（CIDR）：先整体当地址判；再按最后一个 `/` 切协议后缀
+            # （`to <cidr>` 的 To 列是 `203.0.113.0/24/tcp`，按第一个 `/` 切会误判）。
+            destination_text: str | None = head if separator else ""
+            if _source_network(spec) is not None:
+                # `to <ip>` / `to <cidr>`：目标限定且不限端口。
+                destination_text, spec = spec, "Anywhere"
+            raw_port, slash, protocol = spec.rpartition("/")
+            if not slash:
+                raw_port, protocol = spec, ""
+            if protocol and protocol.split()[:1] != ["tcp"]:
                 continue
+            if _PORT_SPEC_RE.fullmatch(raw_port) is None:
+                if _source_network(raw_port) is None:
+                    continue  # app profile（如 `Nginx Full`）等无法归一的形状
+                destination_text, raw_port = raw_port, "Anywhere"
+            destination: str | None = None
+            if destination_text:
+                try:
+                    destination = _normalize_ipv4_cidr(destination_text)
+                except ValidationError:
+                    continue
             port: int | None = None
             port_ranges: tuple[tuple[int, int], ...] = ()
             if raw_port.lower() == "anywhere":
@@ -160,6 +211,8 @@ class UfwFirewallManager:
                     source=source,
                     comment=comment,
                     port_ranges=port_ranges,
+                    interface=interface.strip() or None,
+                    destination=destination,
                 )
             )
         return state, entries
@@ -197,12 +250,17 @@ class UfwFirewallManager:
         }
 
     def allow_sources(self, port: int) -> set[str]:
-        """Every normalized source with an ALLOW IN rule on ``port`` (any comment)."""
+        """Every source with a *global* ALLOW IN rule on ``port`` (any comment).
+
+        Interface- or destination-scoped allows are excluded on purpose: they keep the
+        traffic of every other interface/destination dropping, so treating them as proof
+        would skip writing the global allowlist rule and silently black-hole CDN traffic.
+        """
         validate_port(port)
         return {
             entry.source
             for entry in self._rule_entries()
-            if entry.port == port and entry.action == "ALLOW"
+            if entry.port == port and entry.action == "ALLOW" and entry.is_global
         }
 
     def managed_deny_ports(self) -> set[int]:
@@ -264,53 +322,106 @@ class UfwFirewallManager:
         include_deny: bool = False,
         exclude_sources: Collection[str] = (),
     ) -> None:
-        """Delete matching easy_x rules by ufw rule number, highest number first.
+        """Delete matching easy_x rules by ufw rule number, one re-read rule at a time.
 
         ``exclude_sources`` applies only to ``ALLOW`` rules: managed ``DENY`` rules are
         always removed when ``include_deny=True`` so stale denies never shadow an allowlist.
+
+        The numbered list is re-read before every delete: easy_x ships ``banaction = ufw``
+        and a fail2ban ban runs ``ufw insert 1``, which shifts every existing number by one
+        while a 15-rule mode-2 teardown is running. Deleting from a single snapshot could
+        then hit an unrelated rule (the SSH allow), so the number is always resolved from
+        the current listing and the loop is bounded by the first pass's match count.
         """
         excluded = {_normalize_ipv4_cidr(src) for src in exclude_sources}
         actions = {"ALLOW", "DENY"} if include_deny else {"ALLOW"}
-        numbers = [
-            entry.number
-            for entry in self._rule_entries()
-            if entry.port is not None
-            and entry.action in actions
-            and entry.comment == self._rule_comment
-            and entry.port not in reserved_ports
-            and (only_port is None or entry.port == only_port)
-            and not (entry.action == "ALLOW" and entry.source in excluded)
-        ]
-        for number in sorted(numbers, reverse=True):
-            run_checked(self._runner, ["ufw", "--force", "delete", str(number)])
+
+        def stale_numbers() -> list[int]:
+            return sorted(
+                entry.number
+                for entry in self._rule_entries()
+                if entry.port is not None
+                and entry.action in actions
+                and entry.comment == self._rule_comment
+                and entry.port not in reserved_ports
+                and (only_port is None or entry.port == only_port)
+                and not (entry.action == "ALLOW" and entry.source in excluded)
+            )
+
+        for _ in range(len(stale_numbers())):
+            numbers = stale_numbers()
+            if not numbers:
+                return
+            run_checked(self._runner, ["ufw", "--force", "delete", str(numbers[-1])])
 
     def allow_tcp_port(self, port: int, *, from_cidr: str | None = None) -> None:
         run_checked(self._runner, self._port_rule_argv("allow", port, from_cidr))
 
+    @staticmethod
+    def _affects_host(destination: str | None, public_ipv4: str | None) -> bool:
+        """Whether a destination-scoped rule can match traffic addressed to this host."""
+        if destination is None:
+            return True
+        network = _source_network(destination)
+        if network is None or public_ipv4 is None:
+            # 无法判定作用域时按受影响处理：误报比漏报安全。
+            return True
+        return ipaddress.IPv4Address(public_ipv4) in network
+
+    @staticmethod
+    def _blocks_expected(
+        source: str, expected: Collection[ipaddress.IPv4Network]
+    ) -> bool:
+        """Whether a DENY/REJECT source can cut off a whole expected origin segment.
+
+        ufw is first-match, so a deny only has to be flagged when it can swallow an entire
+        allowlist segment; a single-host fail2ban deny inside a segment only costs one edge
+        and must not turn every ``apply`` into a fatal error.
+        """
+        if source == _ANYWHERE:
+            return True
+        network = _source_network(source)
+        return network is not None and any(
+            segment.subnet_of(network) for segment in expected
+        )
+
     def assert_no_unmanaged_port_allows(
-        self, port: int, *, allowed_sources: Collection[str] = ()
+        self,
+        port: int,
+        *,
+        allowed_sources: Collection[str] = (),
+        public_ipv4: str | None = None,
     ) -> None:
         """Fail fast on inactive UFW, unconvergeable managed rules and unmanaged bypasses.
 
-        easy_x only ever writes ``port/tcp ALLOW|DENY`` rules, so a managed rule of any
-        other shape (``Anywhere``, ``80,443/tcp``, a port range, ``LIMIT``/``REJECT``) is a
-        leftover nothing would ever delete: it fails here instead of being exempted by its
+        easy_x only ever writes global ``port/tcp ALLOW|DENY`` rules, so a managed rule of
+        any other shape (``Anywhere``, ``80,443/tcp``, a port range, ``LIMIT``/``REJECT``) is
+        a leftover nothing would ever delete: it fails here instead of being exempted by its
         comment and then either aborting mid-apply or reporting a false success.
+
+        ``public_ipv4`` decides whether a ``to <dest> port N`` rule applies to this host:
+        a rule pinned to another address is irrelevant, one pinned to this host is a real
+        bypass candidate and is reported instead of being skipped.
         """
         validate_port(port)
         entries = self._require_active_numbered_status(port)
-        allowed = {_normalize_ipv4_cidr(src) for src in allowed_sources}
+        segments = {
+            ipaddress.IPv4Network(_normalize_ipv4_cidr(src)) for src in allowed_sources
+        }
+        allowed = {str(segment) for segment in segments}
         conflicts: list[str] = []
         for entry in entries:
             if not entry.covers_port(port):
+                continue
+            if not self._affects_host(entry.destination, public_ipv4):
                 continue
             if entry.comment == self._rule_comment:
                 bypass = entry.port is None or entry.action not in {"ALLOW", "DENY"}
             elif entry.action in {"ALLOW", "LIMIT"}:
                 bypass = entry.source not in allowed
             else:
-                bypass = entry.action in {"DENY", "REJECT"} and (
-                    entry.source == _ANYWHERE or entry.source in allowed
+                bypass = entry.action in {"DENY", "REJECT"} and self._blocks_expected(
+                    entry.source, segments
                 )
             if bypass:
                 conflicts.append(f"[{entry.number}] {entry.action} from {entry.source}")
@@ -321,23 +432,33 @@ class UfwFirewallManager:
                 f"{', '.join(conflicts)}；请先手动清理（例如 sudo ufw delete <序号>）后重试"
             )
 
-    def verify_port_allowlist(self, port: int, expected_cidrs: Collection[str]) -> None:
+    def verify_port_allowlist(
+        self,
+        port: int,
+        expected_cidrs: Collection[str],
+        public_ipv4: str | None = None,
+    ) -> None:
         """Verify UFW is active and ``port`` allows exactly the expected source CIDRs."""
         validate_port(port)
         entries = self._require_active_numbered_status(port)
-        expected = {_normalize_ipv4_cidr(cidr) for cidr in expected_cidrs}
+        segments = {
+            ipaddress.IPv4Network(_normalize_ipv4_cidr(cidr)) for cidr in expected_cidrs
+        }
+        expected = {str(segment) for segment in segments}
         port_entries = [entry for entry in entries if entry.covers_port(port)]
         present_allows = {
             entry.source
             for entry in port_entries
-            if entry.port == port and entry.action == "ALLOW"
+            if entry.port == port and entry.action == "ALLOW" and entry.is_global
         }
         missing = sorted(expected - present_allows)
         extra_allows = sorted(
             {
                 entry.source
                 for entry in port_entries
-                if entry.action in {"ALLOW", "LIMIT"} and entry.source not in expected
+                if entry.action in {"ALLOW", "LIMIT"}
+                and entry.source not in expected
+                and self._affects_host(entry.destination, public_ipv4)
             }
         )
         blocking_denies = sorted(
@@ -345,10 +466,10 @@ class UfwFirewallManager:
                 entry.source
                 for entry in port_entries
                 if entry.action in {"DENY", "REJECT"}
+                and self._affects_host(entry.destination, public_ipv4)
                 and (
                     entry.comment == self._rule_comment
-                    or entry.source == _ANYWHERE
-                    or entry.source in expected
+                    or self._blocks_expected(entry.source, segments)
                 )
             }
         )

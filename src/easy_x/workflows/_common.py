@@ -138,12 +138,14 @@ def _uses_cf_origin_allowlist(protocol: ProtocolId) -> bool:
 
 
 def assert_public_https_firewall_ready(
-    container: ServiceContainer, protocol: ProtocolId
+    container: ServiceContainer, protocol: ProtocolId, *, public_ipv4: str | None = None
 ) -> None:
     """Fail fast before deploying if Mode 2 has inactive UFW or unmanaged 443 rules."""
     if _uses_cf_origin_allowlist(protocol):
         container.firewall.assert_no_unmanaged_port_allows(
-            PORT_PUBLIC_HTTPS, allowed_sources=CLOUDFLARE_ORIGIN_IPV4_CIDRS
+            PORT_PUBLIC_HTTPS,
+            allowed_sources=CLOUDFLARE_ORIGIN_IPV4_CIDRS,
+            public_ipv4=public_ipv4,
         )
 
 
@@ -151,12 +153,13 @@ def converge_public_https_firewall(
     container: ServiceContainer,
     protocol: ProtocolId,
     *,
+    public_ipv4: str | None = None,
     on_step: Callable[[str], None] | None = None,
 ) -> None:
     """Converge UFW port 443: CF origin allowlist for Mode 2, public allow otherwise."""
     notify = (lambda _message: None) if on_step is None else on_step
     if _uses_cf_origin_allowlist(protocol):
-        assert_public_https_firewall_ready(container, protocol)
+        assert_public_https_firewall_ready(container, protocol, public_ipv4=public_ipv4)
         existing = container.firewall.allow_sources(PORT_PUBLIC_HTTPS)
         missing = [cidr for cidr in CLOUDFLARE_ORIGIN_IPV4_CIDRS if cidr not in existing]
         if missing:
@@ -170,7 +173,7 @@ def converge_public_https_firewall(
             exclude_sources=CLOUDFLARE_ORIGIN_IPV4_CIDRS,
         )
         container.firewall.verify_port_allowlist(
-            PORT_PUBLIC_HTTPS, CLOUDFLARE_ORIGIN_IPV4_CIDRS
+            PORT_PUBLIC_HTTPS, CLOUDFLARE_ORIGIN_IPV4_CIDRS, public_ipv4=public_ipv4
         )
         notify("已完成：防火墙 443 已收紧至 Cloudflare 回源段")
         return
