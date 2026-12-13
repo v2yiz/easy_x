@@ -1446,6 +1446,39 @@ def test_mihomo_template_domain_patterns_reject_partial_wildcards() -> None:
     assert invalid == []
 
 
+def test_mihomo_template_rule_set_references_are_wired() -> None:
+    """DNS 侧（fake-ip-filter / nameserver-policy）与 rules 必须引用同一批已定义规则集。
+
+    只接一头是静默偏流：解析按集合走了直连 DoH，流量却落到 MATCH,PROXY（或反之），
+    客户端照常启动不报错，只有抓包才看得出。
+    """
+    text = _template("mihomo.yaml")
+    providers = dict(
+        re.findall(
+            r"^    ([a-z0-9-]+):\n        type: (?:inline|http)\n        behavior: (\w+)$",
+            text,
+            re.M,
+        )
+    )
+    fake_ip_block = re.search(r"^    fake-ip-filter:\n((?:      - .*\n)+)", text, re.M)
+    policy_block = re.search(r"^    nameserver-policy:\n((?:      .*\n)+)", text, re.M)
+    assert fake_ip_block is not None and policy_block is not None
+    fake_ip = re.findall(r"rule-set:([a-z0-9-]+)", fake_ip_block.group(1))
+    policy = [
+        name
+        for key in re.findall(r"^      '([^']+)':", policy_block.group(1), re.M)
+        if key.startswith("rule-set:")
+        for name in key.removeprefix("rule-set:").split(",")
+    ]
+    routed = set(re.findall(r"^    - 'RULE-SET,([a-z0-9-]+)", text, re.M))
+    # 两个采集区都必须真采到内容，否则缩进一变本护栏就静默空转。
+    assert fake_ip and policy and routed
+    dns_side = set(fake_ip) | set(policy)
+    assert routed <= providers.keys() and dns_side <= providers.keys()
+    assert dns_side <= routed
+    assert {providers[name] for name in dns_side} == {"domain"}
+
+
 def test_subscription_rejects_broken_templates() -> None:
     template = _template("mihomo.yaml")
     with pytest.raises(ConfigError):

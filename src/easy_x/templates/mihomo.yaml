@@ -59,43 +59,7 @@ dns:
       - '+.tailscale.io'
       - 'stun.*.*.*'
       - 'stun.*.*'
-      - 'time.windows.com'
-      - 'time.nist.gov'
-      - 'time.apple.com'
-      - 'time.asia.apple.com'
-      - '+.ntp.org.cn'
-      - '+.openwrt.pool.ntp.org'
-      - 'time1.cloud.tencent.com'
-      - 'time.ustc.edu.cn'
-      - 'pool.ntp.org'
-      - 'ntp.ubuntu.com'
-      - 'ntp.aliyun.com'
-      - 'ntp1.aliyun.com'
-      - 'ntp2.aliyun.com'
-      - 'ntp3.aliyun.com'
-      - 'ntp4.aliyun.com'
-      - 'ntp5.aliyun.com'
-      - 'ntp6.aliyun.com'
-      - 'ntp7.aliyun.com'
-      - 'time1.aliyun.com'
-      - 'time2.aliyun.com'
-      - 'time3.aliyun.com'
-      - 'time4.aliyun.com'
-      - 'time5.aliyun.com'
-      - 'time6.aliyun.com'
-      - 'time7.aliyun.com'
-      - '+.time.edu.cn'
-      - 'time1.apple.com'
-      - 'time2.apple.com'
-      - 'time3.apple.com'
-      - 'time4.apple.com'
-      - 'time5.apple.com'
-      - 'time6.apple.com'
-      - 'time7.apple.com'
-      - 'time1.google.com'
-      - 'time2.google.com'
-      - 'time3.google.com'
-      - 'time4.google.com'
+      - 'rule-set:ntp-services'
       - '+.music.163.com'
       - '+.126.net'
       - 'musicapi.taihe.com'
@@ -163,7 +127,7 @@ dns:
       'testingcf.jsdelivr.net': ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query']
       # 仅用于抢在 +.cn / 国内集合前命中（如 services.googleapis.cn），并非更换默认解析器。
       'rule-set:proxy-services,geosite-ai,geosite-google': ['https://1.1.1.1/dns-query#PROXY', 'https://8.8.8.8/dns-query#PROXY']
-      'rule-set:wechat-services,steam-download,apple-cn-fallback,geosite-apple-cn,direct-services,geosite-cn': ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query']
+      'rule-set:ntp-services,wechat-services,steam-download,windows-update,apple-cn-fallback,geosite-apple-cn,direct-services,geosite-cn': ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query']
 
 # 代理节点（VLESS Reality 直连 / VLESS CDN / 聚合节点）由订阅按模式注入，模板本身不放置占位凭据。
 proxies:
@@ -217,6 +181,7 @@ rule-providers:
           - 'connectivitycheck.gstatic.cn'
           - 'captive.apple.com'
           - 'detectportal.firefox.com'
+          - 'connectivity-check.ubuntu.com'
           - 'nmcheck.gnome.org'
           - 'networkcheck.kde.org'
           - 'www.msftconnecttest.com'
@@ -295,6 +260,48 @@ rule-providers:
           - '+.wxs.qq.com'
           - '+.res.wx.qq.com'
           - '+.wechat.com'
+    # NTP 授时域名（UDP/123）：绕过 Fake-IP、使用国内 DoH 并直连；不含大陆不可直连的 time*.google.com（交给 geosite-google 走代理）。
+    # 境外源（time.nist.gov、time.windows.com、ntp.ubuntu.com、pool.ntp.org 的部分成员）同样直连：NTP 经代理容易被 UDP 抖动拖垮，
+    # 代价是这些源在墙内不可达时授时会失败、没有代理兜底。
+    ntp-services:
+        type: inline
+        behavior: domain
+        payload:
+          - 'time.apple.com'
+          - 'time-ios.apple.com'
+          - 'time-macos.apple.com'
+          - 'time.asia.apple.com'
+          - 'time1.apple.com'
+          - 'time2.apple.com'
+          - 'time3.apple.com'
+          - 'time4.apple.com'
+          - 'time5.apple.com'
+          - 'time6.apple.com'
+          - 'time7.apple.com'
+          - 'time.windows.com'
+          - 'time.nist.gov'
+          - '+.pool.ntp.org'
+          - '+.ntp.org.cn'
+          - 'ntp.aliyun.com'
+          - 'ntp1.aliyun.com'
+          - 'ntp2.aliyun.com'
+          - 'ntp3.aliyun.com'
+          - 'ntp4.aliyun.com'
+          - 'ntp5.aliyun.com'
+          - 'ntp6.aliyun.com'
+          - 'ntp7.aliyun.com'
+          - 'time1.aliyun.com'
+          - 'time2.aliyun.com'
+          - 'time3.aliyun.com'
+          - 'time4.aliyun.com'
+          - 'time5.aliyun.com'
+          - 'time6.aliyun.com'
+          - 'time7.aliyun.com'
+          - 'ntp.tencent.com'
+          - 'time1.cloud.tencent.com'
+          - '+.time.edu.cn'
+          - 'time.ustc.edu.cn'
+          - 'ntp.ubuntu.com'
     steam-download:
         type: inline
         behavior: domain
@@ -302,6 +309,16 @@ rule-providers:
           - '+.steamcontent.com'
           - '+.cm.steampowered.com'
           - '+.steamserver.net'
+    windows-update:
+        type: inline
+        behavior: domain
+        payload:
+          - '+.windowsupdate.com'
+          - '+.update.microsoft.com'
+          - '+.delivery.mp.microsoft.com'
+    # Apple 直连兜底：远程 geosite-apple-cn 未就绪（冷启动或镜像失败）时仍要直连的 Apple 核心域。
+    # push=推送；ocsp*/crl/certs/valid=证书校验；mesu/sw*/gdmf*/updates*/gg/appldnld=系统更新；
+    # oscdn/osrecovery=恢复；albert/gs/gsa=激活与账号认证；gsra 是「附加组件 OS 更新」，不是激活域。
     apple-cn-fallback:
         type: inline
         behavior: domain
@@ -310,12 +327,29 @@ rule-providers:
           - 'apps.apple.com'
           - 'itunes.apple.com'
           - 'music.apple.com'
+          - '+.push.apple.com'
+          - 'ocsp.apple.com'
+          - 'ocsp2.apple.com'
+          - 'crl.apple.com'
+          - 'certs.apple.com'
+          - 'valid.apple.com'
           - 'mesu.apple.com'
           - 'swcdn.apple.com'
           - 'swdist.apple.com'
           - 'swscan.apple.com'
+          - 'swdownload.apple.com'
+          - 'gdmf.apple.com'
+          - 'gdmf-ados.apple.com'
           - 'updates.cdn-apple.com'
           - 'updates-http.cdn-apple.com'
+          - 'gg.apple.com'
+          - 'appldnld.apple.com'
+          - 'oscdn.apple.com'
+          - 'osrecovery.apple.com'
+          - 'albert.apple.com'
+          - 'gs.apple.com'
+          - 'gsra.apple.com'
+          - 'gsa.apple.com'
           - 'is1-ssl.mzstatic.com'
           - 'is2-ssl.mzstatic.com'
     direct-services:
@@ -506,8 +540,10 @@ rules:
     - 'RULE-SET,proxy-services,PROXY'
     - 'RULE-SET,geosite-ai,PROXY'
     - 'RULE-SET,geosite-google,PROXY'
+    - 'RULE-SET,ntp-services,DIRECT'
     - 'RULE-SET,wechat-services,DIRECT'
     - 'RULE-SET,steam-download,DIRECT'
+    - 'RULE-SET,windows-update,DIRECT'
     - 'RULE-SET,apple-cn-fallback,DIRECT'
     - 'RULE-SET,geosite-apple-cn,DIRECT'
     - 'RULE-SET,direct-services,DIRECT'
