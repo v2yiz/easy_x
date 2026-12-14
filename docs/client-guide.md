@@ -11,9 +11,9 @@
 
 ### 0. 从旧版本升级请注意
 
-- **订阅格式**：仅产出 Base64 与 Mihomo YAML 共 4 份文件，旧版 `singbox.json` / `singbox-all.json` 不再生成。
-- **sing-box 分发已下线**：`?flag=singbox` / `?flag=sing-box` 与 sing-box 客户端 `User-Agent` 匹配已移除，拉取会**静默回落为 Base64 节点列表**（表现为「能下载但格式不对」），请改用 Mihomo 系或通用 Xray 客户端。
-- **服务端内核**：已替换为 Xray-Core，旧版节点需先卸载再重装，详见 [运维与排障指南](operations-guide.md#73-从旧版sing-box-内核迁移)。
+- **订阅格式**：统一产出 Base64 与 Mihomo YAML 共 4 份文件（`base64.txt`、`base64-all.txt`、`mihomo.yaml`、`mihomo-all.yaml`）。
+- **客户端迁移**：订阅分发面向 Mihomo 系与通用 Xray 客户端；旧版 sing-box 订阅链接拉取时会回落为 Base64 节点列表，请改用下文推荐客户端。
+- **服务端内核**：统一迁移至 Xray-Core，旧版节点请先卸载再重装，详见 [运维与排障指南](operations-guide.md#73-从旧版sing-box-内核迁移)。
 
 ## 1. 客户端推荐与下载
 
@@ -40,8 +40,8 @@
 - **模式 3（Reality + CloudFront）**：Reality 直连 + CloudFront `VLESS + WebSocket`（`alpn=http/1.1`），搭配 6 个固定 AWS 边缘域。
 - **模式 4（Reality + CloudFlare）**：Reality 直连 + 橙云 `VLESS + XHTTP`（参数同模式 2）。
 - **CDN 订阅聚合结构（模式 2 / 3 / 4 共用）**：
-  - **Mihomo**：`PROXY` 内挂一个隐藏的 6 域优选组——`<CDN 名称>-自动选优`（`url-test`，`hidden: true`、`lazy: true`，不在面板单独展开，也不输出单 CDN 节点）。基名继承 `cf_node_prefix`，可在 `easy_x edit-sub` 中通过 `cdnGroupName` 自定义。
-  - **Base64**：平铺输出单 CDN 节点 + 6 个固定边缘域（模式 3 / 4 另含直连节点），不带分组。
+  - **Mihomo**：`PROXY` 内挂一个隐藏的 6 域优选组——`<CDN 名称>-自动选优`（`url-test`，`hidden: true`、`lazy: true`），以自动选优组形式统一提供 CDN 入口。基名继承 `cf_node_prefix`，可在 `easy_x edit-sub` 中通过 `cdnGroupName` 自定义。
+  - **Base64**：平铺输出单 CDN 节点 + 6 个固定边缘域（模式 3 / 4 另含直连节点）。
   - **自定义节点与接入地址**：`cdnEdgeAddress` 在任意 CDN 模式可设，仅替换 Base64 单 CDN 节点的连接地址（SNI 与 `Host` 保持原域名）；外部聚合节点同时写入 Base64 与 Mihomo。
 - **时钟同步**：Reality 校验 2 分钟时间窗，客户端需开启系统自动网络校时。
 - **iOS**：`Clash Mi` 复用统一的 50 MiB 低内存 Mihomo 模板；`Shadowrocket` 导入节点后启用内置分流规则即可。
@@ -49,13 +49,13 @@
 
 ### 3.1 XHTTP 与 XMUX（模式 2 / 4）
 
-- **为何用 `stream-up`**：上行走独立 HTTP/2 流持续发送，不必逐块建请求；服务端固定 `mode: auto`（兼容 `stream-up` / `packet-up` / `stream-one`），客户端热切模式无需改服务端。
+- **为何用 `stream-up`**：上行走独立 HTTP/2 流持续发送，降低建连开销；服务端固定 `mode: auto`（同时兼容 `stream-up` / `packet-up` / `stream-one`），客户端可直接热切模式。
 - **XMUX 复用参数**：在单条 HTTP/2 连接上并发多条上行流，降低握手开销与请求数。Mihomo 下发 `reuse-settings`（`max-concurrency: "8-16"`、`c-max-reuse-times: "64-128"`、`h-max-request-times: "400-800"`、`h-max-reusable-secs: "900-1800"`）；Base64 在 `extra.xmux` 写入等价驼峰字段。
-- **异常排查**：若测速或上行异常，可在客户端将 `mode` 临时改用 `packet-up` 排查（服务端无需改动）。
+- **异常排查**：若测速或上行异常，可在客户端直接将 `mode` 临时改用 `packet-up` 排查。
 
 ## 4. 常见问题排查
 
-- **Mihomo 低于 1.19.23**：不识别 `reuse-settings` / XMUX 时会静默忽略，链路仍可通但失去并发复用收益；升级至 ≥ 1.19.23 即自动生效。
+- **Mihomo 版本要求**：升级至 ≥ 1.19.23 以启用 `reuse-settings` / XMUX 并发复用特性（旧版本仅以普通单流运行）。
 - **订阅更新超时或解析失败**：在客户端开启自定义 DNS 覆写，填写 `https://223.5.5.5/dns-query` 或 `https://1.1.1.1/dns-query` 后重试。
 - **订阅正常但无法连接**：
   1. 确认内核版本（Mihomo ≥ 1.19.23）并开启证书校验。

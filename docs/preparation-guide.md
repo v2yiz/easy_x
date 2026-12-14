@@ -15,7 +15,7 @@
 | **模式 4 Reality + CloudFlare** | Zone Read + DNS Edit + Zone Settings Read + Transform Rules Edit | — |
 
 > [!NOTE]
-> 订阅访问密码在 `easy_x install` 中交互生成或输入：回车自动生成单用户 Token；多用户可粘贴 `{"user1": "token1", "user2": "token2"}`（用户名 1–64 位字母/数字/`._-`；Token 8–128 位字母/数字/`._~-`，首字符非 `~`）。部署后用 `easy_x edit-sub` 管理。
+> 订阅访问密码在 `easy_x install` 中交互生成或输入：回车自动生成单用户 Token；多用户可粘贴 `{"user1": "token1", "user2": "token2"}`（用户名 1–64 位字母/数字/`._-`；Token 8–128 位字母/数字/`._~-`，首字符为字母/数字/`._-`）。部署后用 `easy_x edit-sub` 管理。
 
 ## 1. 域名注册与 Cloudflare 托管
 
@@ -66,10 +66,8 @@
 模式 2 / 4 的 CDN 链路为 `VLESS + XHTTP`，由 Caddy 以 `h2c://` 回源。安装前请在目标 Zone 控制台确认：
 
 1. **SSL/TLS → Overview**：设为 **Full (strict)**（`easy_x` 安装与 `apply-cloud` 时会自动校验）。
-2. **Network → gRPC**：**必须开启**。XHTTP `stream-up` 上行走 HTTP/2 流，关闭会导致上行降级或截断。**该开关程序无法自动校验**，需人工在控制台确认。
-3. **Security → WAF / Bot Fight Mode**（如已开启）：放行 `/__easy_x_404_check__`、`/subscribe` 与 `/sub`，避免拦截公网探活与订阅鉴权。
-
-- 模式 3 走 CloudFront，**无需**开启 Cloudflare **Network → WebSocket**。
+2. **Network → gRPC**：**必须开启**。XHTTP `stream-up` 上行走 HTTP/2 流，需在控制台人工开启并确认。
+3. **Security → WAF / Bot Fight Mode**（如已开启）：放行 `/__easy_x_404_check__`、`/subscribe` 与 `/sub`，保障公网探活与订阅鉴权正常通过。
 
 ## 2. Cloudflare API Token 准备（全模式）
 
@@ -84,7 +82,7 @@
 | `Zone Settings Read` | 模式 2 / 4 | 校验 Zone SSL/TLS 为 `Full (strict)` |
 | `Transform Rules Edit` | 模式 2 / 4 | 配置 `X-Easy-X-Origin-Key` 请求头规则 |
 
-权限项名称取自 Cloudflare 官方 [API token permissions](https://developers.cloudflare.com/fundamentals/api/reference/permissions/)。在控制台权限选择框里直接搜索这些名称（如 `Transform Rules`）即可；分组标题（如 `DNS & Zones`、`Rules & Configuration`）随控制台版本变化，只影响归类，不影响勾选项。
+权限项名称取自 Cloudflare 官方 [API token permissions](https://developers.cloudflare.com/fundamentals/api/reference/permissions/)。在控制台权限选择框里直接搜索这些名称（如 `Transform Rules`）勾选即可；分组标题（如 `DNS & Zones`、`Rules & Configuration`）仅作界面归类。
 
 Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc/easy_x/cloudflare.token`。
 
@@ -92,7 +90,7 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
 
 1. 登录 [Cloudflare 控制台](https://dash.cloudflare.com/)，进入 **My Profile → API Tokens → Create token**（新版控制台路径为 **Manage account → Settings → User settings → API credentials → API tokens**）。
 2. 选择 **Start from scratch**，再选 **Start with a Zone policy**。
-3. 在 **Include** 下只选目标域名（旧版界面为 **Zone Resources → Specific zone**）；不要选 **All zones** 或 **All zones from an account**。
+3. 在 **Include** 下仅选择单个目标域名（旧版界面为 **Zone Resources → Specific zone**）。
 4. 按上表搜索并勾选对应模式的权限项（可一次选中多个）。
 5. 点击 **Continue to summary** 核对目标 Zone 与权限，再点 **Create token**；token secret 只显示一次，立即复制妥善保存。
 
@@ -100,11 +98,11 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
 
 ## 3. AWS 凭证准备（模式 3）
 
-模式 3 使用 **AWS CloudFront Flat-Rate Free 套餐**（`$0/月`，含 100 GB/月基准流量与 100 万次请求、无超额计费），由 `easy_x` 自动编排 ACM 证书、受管 AWS WAF Web ACL（默认 `Allow`、无拦截规则）与全球分发。AWS 密钥仅存于进程内存，本机内置 `100 GiB`（约 `107.4 GB`）月度下行保护。
+模式 3 使用 **AWS CloudFront Flat-Rate Free 套餐**（固定 `$0/月`，含 100 GB/月基准流量与 100 万次请求），由 `easy_x` 自动安装官方 AWS CLI v2 并编排 ACM 证书、受管 AWS WAF Web ACL（默认 `Allow`）与全球分发。AWS 密钥仅存于进程内存，本机内置 `100 GiB`（约 `107.4 GB`）月度下行保护。
 
 > [!IMPORTANT]
-> - **账号资格**：需使用已升级为标准付费计划的 AWS 账号（新注册 Free Tier 期间不支持开通 Flat-Rate），单账号最多支持 3 个 CloudFront Free 套餐。
-> - **主机 AWS CLI**：无需手工安装。`install` 与 `apply-cloud` 会自动安装或更新至最新官方 **AWS CLI v2 ≥ `2.36.12`**（含 `pricing-plan-manager`，按内嵌固定指纹 AWS 公钥验签安装脚本）；`uninstall` 与 `purge-cloud` 复用已达标的本机版本，缺失或低于 `2.36.12` 时也会自动安装至达标。自检运行 `aws --version`，确认 `/usr/local/bin/aws` 优先且版本达标即可。
+> - **账号资格**：需使用已升级为标准付费计划的 AWS 账号，单账号最多开通 3 个 CloudFront Free 套餐。
+> - **主机 AWS CLI**：由 `easy_x` 自动管理。`install` 与 `apply-cloud` 自动安装或更新至最新官方 **AWS CLI v2**（≥ `2.36.12`，含 `pricing-plan-manager`，经内嵌固定指纹 AWS 公钥验签）；`uninstall` 与 `purge-cloud` 复用已达标的本机版本并在版本不足时自动升级。自检运行 `aws --version`，确认 `/usr/local/bin/aws` 优先且版本达标即可。
 
 ### 3.1 注册与登录
 
@@ -184,7 +182,7 @@ Token 在安装时通过隐藏输入提供，并以 `0600` 权限保存于 `/etc
 }
 ```
 
-`CloudFrontFlatRateSubscription` 里的 `cloudwatch:GetMetricData`、`freetier:GetAccountPlanState`、`shield:ListProtections` 是 `CreateSubscription` 核验账号资格与历史用量所必需的只读权限（AWS 托管策略 `PricingPlanManagerFullAccess` 同样包含这三项）；缺少 `cloudwatch:GetMetricData` 时订阅会以 `AccessDeniedException: Unable to verify historical usage because the caller lacks permission to read CloudWatch metrics` 失败。三条均为只读权限，不涉及计费授权。
+`CloudFrontFlatRateSubscription` 里的 `cloudwatch:GetMetricData`、`freetier:GetAccountPlanState`、`shield:ListProtections` 是 `CreateSubscription` 核验账号资格与历史用量所必需的只读权限（AWS 托管策略 `PricingPlanManagerFullAccess` 同样包含这三项）；缺少 `cloudwatch:GetMetricData` 时订阅会以 `AccessDeniedException: Unable to verify historical usage because the caller lacks permission to read CloudWatch metrics` 失败。这三项均为只读权限。
 
 #### 2. 创建用户并附加策略
 
