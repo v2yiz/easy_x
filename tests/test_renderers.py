@@ -1967,6 +1967,8 @@ def test_mihomo_template_has_inline_cn_fallback_and_no_resolve_geoip() -> None:
         "touzime.com",
         "touzime.net",
         "hxkba.com",
+        "bdurl.net",
+        "volceapplog.com",
     ):
         assert f"          - '+.{domain}'" in block
 

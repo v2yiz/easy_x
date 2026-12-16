@@ -428,6 +428,7 @@ rule-providers:
           - '+.id6.me'
           - '+.10010.com'
           - '+.httpdns.pro'
+          - '+.bdurl.net'
           - '+.alidns.com'
           - '+.doh.pub'
           - '+.volces.com'
@@ -436,6 +437,7 @@ rule-providers:
           # 国内推送、统计与风控 SDK
           - '+.ctobsnssdk.com'
           - '+.pangolin-sdk-toutiao.com'
+          - '+.volceapplog.com'
           - '+.ugdtimg.com'
           - '+.getui.com'
           - '+.getui.net'
