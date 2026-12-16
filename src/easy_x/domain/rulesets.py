@@ -34,31 +34,31 @@ REMOTE_RULESETS: tuple[RemoteRuleSet, ...] = (
     RemoteRuleSet(
         name="geosite-private",
         url=f"{_META_RULES_BASE}/geosite/private.mrs",
-        size_limit=262144,
+        size_limit=1048576,
     ),
     RemoteRuleSet(
         name="geosite-apple-cn",
         url=f"{_META_RULES_BASE}/geosite/apple-cn.mrs",
-        size_limit=262144,
+        size_limit=1048576,
     ),
     RemoteRuleSet(
         name="geosite-cn",
         url=f"{_META_RULES_BASE}/geosite/cn.mrs",
-        size_limit=2097152,
+        size_limit=8388608,
     ),
     RemoteRuleSet(
         name="geosite-ai",
         url=f"{_META_RULES_BASE}/geosite/category-ai-!cn.mrs",
-        size_limit=262144,
+        size_limit=1048576,
     ),
     RemoteRuleSet(
         name="geosite-google",
         url=f"{_META_RULES_BASE}/geosite/google.mrs",
-        size_limit=262144,
+        size_limit=1048576,
     ),
     RemoteRuleSet(
         name="geoip-cn",
         url=f"{_META_RULES_BASE}/geoip/cn.mrs",
-        size_limit=262144,
+        size_limit=1048576,
     ),
 )

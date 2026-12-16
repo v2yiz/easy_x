@@ -452,7 +452,7 @@ rule-providers:
           - '+.netease.im'
           - '+.umeng.com'
           - '+.umengcloud.com'
-          # 国内金融/证券类长尾域名（仅 geosite-cn 收录、冷启动/规则集失效时仍要直连）
+          # 国内金融/证券类长尾域名（geosite-cn 未收录，冷启动/规则集失效时仍要直连）
           - '+.123ths.com'
           - '+.oceancloudapi.com'
           - '+.wwstat.com'
@@ -480,7 +480,7 @@ rule-providers:
         url: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/private.mrs'
         path: ./ruleset/geosite-private.mrs
         interval: 604800
-        size-limit: 262144
+        size-limit: 1048576
     geosite-apple-cn:
         type: http
         behavior: domain
@@ -489,7 +489,7 @@ rule-providers:
         url: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/apple-cn.mrs'
         path: ./ruleset/geosite-apple-cn.mrs
         interval: 604800
-        size-limit: 262144
+        size-limit: 1048576
     # 国内域名长尾（含非 .cn 顶级域名）；MRS 常驻约 6 MiB，冷启动失败时回退内联集合。
     geosite-cn:
         type: http
@@ -499,7 +499,7 @@ rule-providers:
         url: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs'
         path: ./ruleset/geosite-cn.mrs
         interval: 604800
-        size-limit: 2097152
+        size-limit: 8388608
     # 境外 AI 域名集合（体积极小，约 2-3 KB，自动同步社区新增 AI 服务）。
     geosite-ai:
         type: http
@@ -509,7 +509,7 @@ rule-providers:
         url: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.mrs'
         path: ./ruleset/geosite-ai.mrs
         interval: 604800
-        size-limit: 262144
+        size-limit: 1048576
     geosite-google:
         type: http
         behavior: domain
@@ -518,7 +518,7 @@ rule-providers:
         url: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/google.mrs'
         path: ./ruleset/geosite-google.mrs
         interval: 604800
-        size-limit: 262144
+        size-limit: 1048576
     geoip-cn:
         type: http
         behavior: ipcidr
@@ -527,7 +527,7 @@ rule-providers:
         url: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs'
         path: ./ruleset/geoip-cn.mrs
         interval: 604800
-        size-limit: 262144
+        size-limit: 1048576
 
 rules:
     - 'RULE-SET,private-fallback,DIRECT'

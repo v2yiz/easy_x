@@ -1,7 +1,9 @@
 """Tests for the server-hosted Mihomo rule-set mirror and its refresh command."""
 
 import json
+import re
 from io import StringIO
+from pathlib import Path
 
 from easy_x.cli.app import main
 from easy_x.domain.rulesets import REMOTE_RULESETS, ruleset_mirror_segment
@@ -115,3 +117,63 @@ def test_refresh_rulesets_cli_reports_success_and_failure(tmp_path) -> None:
     assert {entry["name"] for entry in payload["failed"]} == {
         r.name for r in REMOTE_RULESETS
     }
+
+
+def test_remote_rulesets_size_limits_match_mihomo_template() -> None:
+    template_path = (
+        Path(__file__).resolve().parents[2] / "src" / "easy_x" / "templates" / "mihomo.yaml"
+    )
+    text = template_path.read_text(encoding="utf-8")
+    in_providers = False
+    current: str | None = None
+    template_limits: dict[str, int] = {}
+    for raw in text.splitlines():
+        if re.match(r"^rule-providers:\s*$", raw):
+            in_providers = True
+            continue
+        if not in_providers:
+            continue
+        if raw and not raw[0].isspace() and not raw.startswith("#"):
+            break
+        provider_match = re.match(r"^\s{2,4}([a-z0-9-]+):\s*$", raw)
+        if provider_match:
+            current = provider_match.group(1)
+            continue
+        limit_match = re.match(r"^\s+size-limit:\s*(\d+)", raw)
+        if current and limit_match:
+            template_limits[current] = int(limit_match.group(1))
+
+    for ruleset in REMOTE_RULESETS:
+        assert ruleset.name in template_limits, f"missing size-limit for {ruleset.name}"
+        assert ruleset.size_limit == template_limits[ruleset.name], (
+            f"{ruleset.name}: REMOTE_RULESETS.size_limit={ruleset.size_limit} "
+            f"!= mihomo.yaml size-limit={template_limits[ruleset.name]}"
+        )
+
+
+def test_refresh_rule_sets_rejects_oversize_payload(tmp_path) -> None:
+    host = _Host(tmp_path)
+    oversize = max(r.size_limit for r in REMOTE_RULESETS) + 1
+    host.http.ruleset_body = _MAGIC + b"x" * (oversize - len(_MAGIC))
+    result = rulesets.refresh_rule_sets(host.container)
+    assert result.updated == ()
+    assert {name for name, _ in result.failed} == {r.name for r in REMOTE_RULESETS}
+
+
+def test_refresh_rule_sets_enforces_per_set_size_limit(tmp_path) -> None:
+    host = _Host(tmp_path)
+    # 总长 1 MiB + 1：5 个 1 MiB 规则集必须拒绝，只有 8 MiB 上限的 geosite-cn 通过。
+    one_mib_plus_one = 1048576 + 1
+    host.http.ruleset_body = _MAGIC + b"x" * (one_mib_plus_one - len(_MAGIC))
+    result = rulesets.refresh_rule_sets(host.container)
+    assert result.updated == ("geosite-cn",)
+    assert {name for name, _ in result.failed} == {
+        r.name for r in REMOTE_RULESETS if r.name != "geosite-cn"
+    }
+    assert all("超过模板 size-limit" in reason for _, reason in result.failed)
+
+    # 恰好 1 MiB 是 5 个规则集的上界（边界值本身接受）。
+    host.http.ruleset_body = _MAGIC + b"x" * (1048576 - len(_MAGIC))
+    result = rulesets.refresh_rule_sets(host.container)
+    assert result.updated == tuple(r.name for r in REMOTE_RULESETS)
+    assert result.failed == ()

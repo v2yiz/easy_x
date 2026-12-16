@@ -61,7 +61,7 @@
   1. 在 FlClash 的“规则集 / 外部资源”页看 `geosite-cn` 是否有条数（不是 0 或加载失败），客户端日志里搜 `initial rule provider geosite-cn error` / `Provider geosite-cn pull error`。
   2. 六个远端 MRS 由 easy_x 同订阅域名的 `/ruleset/<路径段>/<name>.mrs` 镜像提供（路径段由部署 `owner_token` 派生，不是固定路径；增删子用户 Token 不改变它）；升级后请在客户端更新一次订阅以拿到新 URL。服务端由 `easy_x-ruleset-refresh.timer` 每日刷新；在服务器上 `sudo easy_x refresh-rulesets` 可立即手动刷新，`journalctl -u easy_x-ruleset-refresh.service -n 20` 看失败原因。刷新失败会保留上一份可用文件。
   3. 客户端“重启”不保证重新下载：有本地缓存时先用缓存，超过 7 天才会后台刷新。可在客户端手动更新规则集，或等 Mihomo 自动重试。
-  4. `geoip-cn` 仍带 `no-resolve`，只覆盖 IPv4 字面量或已解析地址；fake-ip 的域名连接必须由 `geosite-cn` 或内联 `direct-services` 命中。之前踩到的 7 个域名现已加入 `direct-services`，若还有漏网国内域名可继续补这类内联规则。
+  4. `geoip-cn` 仍带 `no-resolve`，只覆盖 IPv4 字面量或已解析地址；fake-ip 的域名连接必须由 `geosite-cn` 或内联 `direct-services` 命中。之前踩到的 9 个域名现已加入 `direct-services`，若还有漏网国内域名可继续补这类内联规则。
 - **订阅正常但无法连接**：
   1. 确认内核版本（Mihomo ≥ 1.19.23）并开启证书校验。
   2. 确认设备已开启系统自动网络校时（Reality 直连要求两端时钟偏差在 2 分钟内）。
