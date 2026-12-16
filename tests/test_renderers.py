@@ -27,6 +27,7 @@ from easy_x.domain.models import (
     VlessRealityNode,
     VlessXhttpNode,
 )
+from easy_x.domain.rulesets import REMOTE_RULESETS, ruleset_mirror_segment
 from easy_x.domain.topology import ProtocolId, get_topology
 from easy_x.renderers import (
     CaddyPaths,
@@ -1928,3 +1929,89 @@ def test_validate_xray_server_config_rejects_top_level_and_inbound_extras() -> N
         with pytest.raises(ConfigError, match=re.escape(expected)):
             validate_xray_server_config(config, state=state, spec=spec)
     assert pristine == render_xray_server_config(state)
+
+
+def test_mihomo_rule_set_urls_point_at_the_subscription_host_mirror() -> None:
+    for protocol in ("reality", "cloudflare", "reality-cloudfront", "reality-cloudflare"):
+        state = _state(protocol)
+        host = (
+            state.cf_node_domain
+            if get_topology(protocol).cdn_provider == "cloudflare"
+            else state.subscription_domain
+        )
+        assert host is not None
+        segment = ruleset_mirror_segment(state.owner_token.reveal())
+        bundle = _bundle(protocol)
+        for filename in ("mihomo.yaml", "mihomo-all.yaml"):
+            text = bundle.files[filename].decode("utf-8")
+            assert "https://testingcf.jsdelivr.net" not in text
+            for ruleset in REMOTE_RULESETS:
+                assert (
+                    f"url: 'https://{host}/ruleset/{segment}/{ruleset.name}.mrs'" in text
+                )
+
+
+def test_mihomo_template_has_inline_cn_fallback_and_no_resolve_geoip() -> None:
+    text = _template("mihomo.yaml")
+    assert "- 'RULE-SET,geoip-cn,DIRECT,no-resolve'" in text
+    assert "- 'IP-CIDR,116.213.64.0/18,DIRECT,no-resolve'" in text
+    assert "'testingcf.jsdelivr.net':" not in text
+    geoip_block = text.split("    geosite-cn:\n", 1)[1].split("\n    geosite-ai:", 1)[0]
+    assert "        payload:" not in geoip_block
+    block = text.split("    direct-services:\n", 1)[1].split("\n    telegram-fallback:", 1)[0]
+    for domain in (
+        "123ths.com",
+        "oceancloudapi.com",
+        "wwstat.com",
+        "easytomessage.com",
+        "touzime.com",
+        "touzime.net",
+        "hxkba.com",
+    ):
+        assert f"          - '+.{domain}'" in block
+
+
+def test_validate_caddyfile_rejects_a_wildcarded_ruleset_mirror_matcher() -> None:
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    validate_caddyfile(content, state=state)
+    matcher = next(line for line in content.splitlines() if "@easy_x_ruleset path " in line)
+    mutated = content.replace(matcher, matcher.split(" path ")[0] + " path /*")
+    assert mutated != content
+    with pytest.raises(ConfigError, match="规则集镜像 matcher"):
+        validate_caddyfile(mutated, state=state)
+
+
+def test_ruleset_mirror_segment_is_derived_from_the_owner_token() -> None:
+    assert ruleset_mirror_segment("owner-a") == ruleset_mirror_segment("owner-a")
+    assert ruleset_mirror_segment("owner-a") != ruleset_mirror_segment("owner-b")
+    state = _state("reality")
+    changed = replace(
+        state,
+        subscription_config=replace(
+            state.subscription_config,
+            allowed_tokens={"carol": SecretStr("new-token-123456")},
+        ),
+    )
+    segment = ruleset_mirror_segment(state.owner_token.reveal())
+    for candidate in (state, changed):
+        text = render_subscription_bundle(
+            candidate, mihomo_template=_template("mihomo.yaml")
+        ).files["mihomo.yaml"].decode("utf-8")
+        assert f"/ruleset/{segment}/geosite-cn.mrs" in text
+
+
+def test_validate_caddyfile_requires_rule_set_strip_prefix_and_scoped_root() -> None:
+    state = _state("reality-cloudflare")
+    content = render_caddyfile(state, _caddy_paths())
+    strip_line = next(line for line in content.splitlines() if "uri strip_prefix " in line)
+    without_strip = content.replace(strip_line + "\n", "")
+    with pytest.raises(ConfigError, match="uri strip_prefix"):
+        validate_caddyfile(without_strip, state=state)
+    widened_root = content.replace(
+        "root * /var/lib/easy_x/subscriptions/ruleset",
+        "root * /var/lib/easy_x/subscriptions",
+    )
+    assert widened_root != content
+    with pytest.raises(ConfigError, match="规则集镜像 root"):
+        validate_caddyfile(widened_root, state=state)

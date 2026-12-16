@@ -61,6 +61,7 @@ from easy_x.workflows import (
     host_init,
     install,
     lifecycle,
+    rulesets,
     traffic_guard,
     uninstall,
 )
@@ -68,7 +69,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.36.0"
+DEFAULT_VERSION = "0.37.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -957,6 +958,30 @@ def _cmd_cdn_traffic_sync(
     return 0
 
 
+def _cmd_refresh_rulesets(
+    args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
+) -> int:
+    with container.lock.acquire(container.paths.runtime_write_lock):
+        result = rulesets.refresh_rule_sets(container)
+    payload = {
+        "updated": list(result.updated),
+        "failed": [
+            {"name": name, "error": message} for name, message in result.failed
+        ],
+    }
+    if args.json:
+        _write_json(out, payload)
+    else:
+        _write_lines(
+            out,
+            [
+                f"已刷新：{len(result.updated)} 个规则集",
+                *(f"失败：{name}：{message}" for name, message in result.failed),
+            ],
+        )
+    return 0 if not result.failed else 5
+
+
 def _cmd_update_core(
     args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
 ) -> int:
@@ -1302,6 +1327,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_json(sub.add_parser("renew-cert", help="续期证书"))
     _add_json(sub.add_parser("tcp-resume", help="内核重启后续装 Skyline Speeder"))
     _add_json(sub.add_parser("cdn-traffic-sync", help="采样并执行 CDN 流量保护"))
+    _add_json(sub.add_parser("refresh-rulesets", help="刷新 Mihomo 规则集镜像"))
     _add_json(sub.add_parser("probe-log-apply", help="恢复 GFW 探针日志规则（开机单元调用）"))
     update_parser = _add_json(
         sub.add_parser(
@@ -1351,6 +1377,7 @@ _HANDLERS: dict[str, _Handler] = {
     "renew-cert": _cmd_renew_cert,
     "tcp-resume": _cmd_tcp_resume,
     "cdn-traffic-sync": _cmd_cdn_traffic_sync,
+    "refresh-rulesets": _cmd_refresh_rulesets,
     "probe-log-apply": _cmd_probe_log_apply,
     "update-core": _cmd_update_core,
     "upgrade": _cmd_upgrade,

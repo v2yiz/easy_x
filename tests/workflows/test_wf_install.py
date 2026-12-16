@@ -838,7 +838,9 @@ def test_first_publish_rollback_restores_the_files_and_leaves_caddy_alone(
     _install(host, ProtocolId.REALITY)
     state = host.state_store.load_state()
     products_before = {
-        path.name: path.read_bytes() for path in host.paths.subscription_dir.iterdir()
+        path.name: path.read_bytes()
+        for path in host.paths.subscription_dir.iterdir()
+        if path.is_file()
     }
     caddy_before = host.paths.caddy_config.read_bytes()
     reloads_before = host.runner.count(str(host.paths.caddy_bin), "reload")
@@ -851,7 +853,9 @@ def test_first_publish_rollback_restores_the_files_and_leaves_caddy_alone(
 
     assert host.paths.caddy_config.read_bytes() == caddy_before
     assert {
-        path.name: path.read_bytes() for path in host.paths.subscription_dir.iterdir()
+        path.name: path.read_bytes()
+        for path in host.paths.subscription_dir.iterdir()
+        if path.is_file()
     } == products_before
     assert host.runner.count(str(host.paths.caddy_bin), "reload") == reloads_before
     assert (

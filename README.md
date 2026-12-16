@@ -91,6 +91,7 @@ easy_x show
 | `easy_x apply` | 在本机重建代理、Caddy 与订阅配置 |
 | `easy_x apply-cloud` | 同步收敛云端 DNS、CDN 与证书资源 |
 | `easy_x renew-cert` | 续期 TLS 证书并重载 Caddy |
+| `easy_x refresh-rulesets` | 刷新 6 个 Mihomo 远端规则集镜像（每日定时器也会调用） |
 | `easy_x upgrade` | 更新 easy_x 代码 |
 | `easy_x update-core` | 更新 Xray-Core（最新稳定版，可用 `--xray-version` 指定）与锁定版 Caddy `2.11.9` 并重启 |
 | `easy_x uninstall` | 清理关联云端资源并回滚本机部署 |

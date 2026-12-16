@@ -11,7 +11,7 @@
 
 ```bash
 easy_x upgrade               # 跟随 main 分支
-easy_x upgrade --ref v0.36.0 # 锁定到指定发版 tag
+easy_x upgrade --ref v0.37.0 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `easy_x apply` 或 `easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐时，执行 `easy_x apply-cloud` 会自动安装或跟随最新官方 AWS CLI v2 并校验版本，补齐 IAM 权限后即可收敛）。
@@ -31,6 +31,7 @@ easy_x apply
 ```
 
 - **热重载 Caddy**：通过 admin socket 就地重载配置，保持在途连接持续在线。
+- **规则集镜像刷新**：确保 `easy_x-ruleset-refresh.timer` 存在并立即刷新 6 个 Mihomo 远端规则集（`/var/lib/easy_x/subscriptions/ruleset/`）；失败时保留上一份文件并提示，由定时任务重试。也可单独执行 `easy_x refresh-rulesets`。
 - **防火墙 `443` 收敛**：模式 2 自动将 `443` 收紧至 15 条官方 Cloudflare IPv4 回源段（并将 Caddy 固定为 `bind 0.0.0.0`），同时清理旧版遗留的受管 `443 Anywhere` 或受管 `DENY` 规则；稳态下 0 次写入。
 - **Skyline 自愈**：`skyline` 模式下只重放 `/etc/sysctl.d/99-easy_x.conf` 与 `fq` 队列并检查服务健康，异常时自动执行一次幂等重装；若 `/etc/sysctl.conf` 仍固定 `tcp_congestion_control = bbr`，`apply` 会在 stderr 输出终端提示要求注释该行（避免 `sysctl --system` 覆盖 `skyline_cc`）。
 - **伪装站保护**：`apply` 保留 `/var/www/easy_x/camouflage/` 现有内容；自定义 `index.html` 的保留与清单保护由 `install` 及 `uninstall` 负责。
@@ -69,6 +70,7 @@ easy_x apply-cloud
 | `easy_x renew-cert` | 通过 Certbot DNS-01 续期本机证书并重载 Caddy |
 | `easy_x hellogfw [--log-file <path>] [--my-ip <IP>] [--top <N>] [--since <时间>]` | 分析 TCP `443` 主动探测日志（传入 `--log-file` 时免 `root`） |
 | `easy_x cdn-traffic-sync` | （模式 3）采样流量计数器并同步熔断状态 |
+| `easy_x refresh-rulesets` | 立即刷新 6 个 Mihomo 远端规则集镜像（每日定时器也会调用） |
 | `easy_x probe-log-apply` | 重建 `GFW_CHK:` iptables `LOG` 规则（开机单元调用入口） |
 | `easy_x upgrade [--ref <ref>]` | 更新 `easy_x` 代码与启动器 |
 | `easy_x update-core [--xray-version <tag>] [--arch {amd64,arm64}]` | 更新 Xray-Core（最新稳定版或指定版本）与锁定版 Caddy `2.11.9` 并重启 |
@@ -116,6 +118,7 @@ easy_x apply-cloud
 | `easy_x-skyline-setup.service` | 跨内核重启后自动触发 `easy_x tcp-resume`（完成后自清理） |
 | `easy_x-certbot-renew.timer` | 每周触发 `easy_x-certbot-renew.service` 执行证书续期 |
 | `easy_x-cdn-traffic-guard.timer` | （模式 3）每 15 秒触发 `easy_x-cdn-traffic-guard.service` 同步流量 |
+| `easy_x-ruleset-refresh.timer` | 每日触发 `easy_x-ruleset-refresh.service` 刷新 Mihomo 规则集镜像（失败保留旧文件） |
 | `easy_x-reboot.timer` | （可选）每日定时触发 `easy_x-reboot.service` 重启主机 |
 
 （启用 Skyline 时还会注册上游 `skyline-speederd.service` 与 `skyline-speeder-enable.service`。）
@@ -152,6 +155,7 @@ easy_x edit-sub --config-file sub.json     # 仅从 JSON 文件更新订阅配�
 ```
 
 - **配置结构**：顶层支持 `allowedTokens`（用户名 → Token）、`nodes`（外部 VLESS 节点列表，示例见 `src/easy_x/templates/aggregation.example.json`）、`cdnEdgeAddress`（任意 CDN 模式可设，仅作用于 Base64 单 CDN 节点与 `show` 的拨号地址，Mihomo 仍使用 6 域优选池）及 `cdnGroupName`（模式 2/3/4 自定义隐藏组 `<基名>-自动选优` 的基名，缺省继承 `cf_node_prefix`；末尾带「自动选优」「自动」「auto」等类型词时会自动归一化）。
+- **规则集镜像路径**：`/ruleset/<segment>/<name>.mrs` 的 `<segment>` 由部署的 `owner_token` 派生，`edit-sub` 增删 `allowedTokens` 不会改变它，存量客户端无需为此重新拉订阅（模板升级后仍需更新一次订阅以拿到新镜像 URL）。
 - **可选节点与默认值**：节点 `"optional": true` 仅出现在 `&node=all` 订阅中；默认 `port=443`、`udp=true`、`fp=chrome`。
 - **模式 2 / 3 / 4 订阅要点**：Base64 平铺单 CDN + 6 个固定边缘域（模式 3/4 另含直连）；Mihomo 在 `PROXY` 中嵌入隐藏 6 域自动选优组（详见 [系统架构与技术参考](technical-reference.md#1-四模式拓扑总览)）。未设置 `cdnGroupName` 时修改 CDN 节点名会同步改变组名，客户端需重选。
 - **路径与鉴权**：`/subscribe` 与 `/sub` 校验 `token`（非法返回 `403`）。模式 2/3/4 的其余路径分两种：**带** `X-Easy-X-Origin-Key` 源站头时返回 `404`；**不带**源站头时报文落到伪装站分支，仅 `GET`/`HEAD` 放行（其余方法返回 `405`），伪装站内部的未知路径返回 `404`。

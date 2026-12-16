@@ -79,6 +79,19 @@ https://node.example.com:443 {
 				}
 			}
 
+			@easy_x_ruleset path /ruleset/9d9c0e2f32d53bd0/geosite-private.mrs /ruleset/9d9c0e2f32d53bd0/geosite-apple-cn.mrs /ruleset/9d9c0e2f32d53bd0/geosite-cn.mrs /ruleset/9d9c0e2f32d53bd0/geosite-ai.mrs /ruleset/9d9c0e2f32d53bd0/geosite-google.mrs /ruleset/9d9c0e2f32d53bd0/geoip-cn.mrs
+			handle @easy_x_ruleset {
+				route {
+					@easy_x_ruleset_bad_method not method GET HEAD
+					respond @easy_x_ruleset_bad_method 405
+					header X-Robots-Tag "noindex, nofollow, noarchive"
+					header X-Content-Type-Options "nosniff"
+					header Cache-Control "no-store"
+					uri strip_prefix /ruleset/9d9c0e2f32d53bd0
+					root * /var/lib/easy_x/subscriptions/ruleset
+					file_server
+				}
+			}
 			handle {
 				respond 404
 			}

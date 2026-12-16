@@ -55,6 +55,12 @@ CERT_RENEW_UNITS: tuple[str, ...] = (
     "easy_x-certbot-renew.service",
 )
 PROBE_LOG_UNIT = "easy_x-probe-log.service"
+RULESET_REFRESH_SERVICE = "easy_x-ruleset-refresh.service"
+RULESET_REFRESH_TIMER = "easy_x-ruleset-refresh.timer"
+RULESET_REFRESH_UNITS: tuple[str, ...] = (
+    RULESET_REFRESH_TIMER,
+    RULESET_REFRESH_SERVICE,
+)
 CADDY_ADMIN_SOCKET = "/run/easy_x-caddy/admin.sock"
 
 

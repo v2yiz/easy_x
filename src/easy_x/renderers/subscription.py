@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from easy_x.domain.cdn_edges import cdn_auto_group_name, fixed_cdn_endpoints
 from easy_x.domain.errors import ConfigError
 from easy_x.domain.models import State, VlessRealityNode, VlessXhttpNode
+from easy_x.domain.rulesets import REMOTE_RULESETS, ruleset_mirror_segment
 from easy_x.domain.topology import get_topology
 from easy_x.renderers._shared import (
     json_scalar,
@@ -98,6 +99,23 @@ def render_subscription_bundle(
                 _xhttp_product(node, yaml_block=True),
             )
         products.append((node.optional, node.name, uri, block))
+    # 六个远端 MRS 由 easy_x 自己镜像转发，不再让手机直连公共 CDN：URL 与订阅
+    # 同 host，客户端才走同一条可达路径（镜像在源站头守卫作用域内、无需 Token）。
+    if state.deploy_subscription:
+        host = (
+            state.cf_node_domain
+            if spec.cdn_provider == "cloudflare"
+            else state.subscription_domain
+        )
+        if host is None:
+            raise ConfigError(f"{state.protocol.value} 缺少订阅域名，无法渲染规则集镜像 URL")
+        segment = ruleset_mirror_segment(state.owner_token.reveal())
+        for ruleset in REMOTE_RULESETS:
+            upstream = f"url: '{ruleset.url}'"
+            if mihomo_template.count(upstream) != 1:
+                raise ConfigError(f"Mihomo 模板缺少规则集 URL（或出现多次）：{ruleset.name}")
+            mirror = f"https://{host}/ruleset/{segment}/{ruleset.name}.mrs"
+            mihomo_template = mihomo_template.replace(upstream, f"url: '{mirror}'")
     lines = mihomo_template.splitlines()
     for marker in (_NODE_MARKER, _NAME_MARKER, _GROUP_MARKER):
         if sum(1 for line in lines if line == marker) != 1:

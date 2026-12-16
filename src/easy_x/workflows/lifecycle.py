@@ -47,6 +47,7 @@ from easy_x.workflows.container import (
     remove_skyline_setup_unit,
 )
 from easy_x.workflows.install import direct_lineage_domains
+from easy_x.workflows.rulesets import ensure_rule_set_refresh_units, refresh_rule_sets
 from easy_x.workflows.state_store import StateStore
 from easy_x.workflows.subscription_txn import (
     SubscriptionPublishResult,
@@ -105,6 +106,16 @@ def apply_local(
         spec = get_topology(state.protocol)
         if (blocked or unblock) and not spec.traffic_guard:
             raise ConfigError(f"{state.protocol.value} 不使用 CDN 流量保护")
+        if state.deploy_subscription:
+            ensure_rule_set_refresh_units(container)
+            refreshed = refresh_rule_sets(container)
+            if refreshed.failed:
+                notify(
+                    f"警告：Mihomo 规则集镜像刷新失败 {len(refreshed.failed)} 个，"
+                    "已保留旧文件，将由定时任务重试"
+                )
+            else:
+                notify("已完成：Mihomo 规则集镜像刷新")
         checkpoint: TrafficUsage | None = None
         effective_blocked = blocked
         counters_ready = False

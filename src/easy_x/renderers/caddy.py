@@ -17,6 +17,7 @@ from easy_x.domain.constants import (
 )
 from easy_x.domain.errors import ConfigError
 from easy_x.domain.models import State
+from easy_x.domain.rulesets import MIRROR_DIR_NAME, REMOTE_RULESETS, ruleset_mirror_segment
 from easy_x.domain.topology import TopologySpec, get_topology
 
 _SUB_PATHS = "/subscribe /sub"
@@ -276,6 +277,25 @@ def _guarded_site(
             lines += _mihomo_handler("@easy_x_sub_yaml_ua", state, indent)
             lines += _base64_handler(None, indent)
             lines += _render_template(_SUB_ROUTE_TAIL, values)
+        if subscription_ok:
+            # 规则集镜像与订阅同站同源（且在源站头守卫作用域内）。Mode 1 没有源站头
+            # 守卫，路径里用由 owner_token 派生、不可预测的段，避免固定路径探测指纹；
+            # 内容只是 MetaCubeX 的公开 MRS，所以不再要求 Token。
+            lines += [
+                f"{indent}{_ruleset_matcher_line(state)}",
+                f"{indent}handle @easy_x_ruleset {{",
+                f"{indent}\troute {{",
+                f"{indent}\t\t{_ruleset_bad_method_matcher_line()}",
+                f"{indent}\t\trespond @easy_x_ruleset_bad_method 405",
+                f'{indent}\t\theader X-Robots-Tag "noindex, nofollow, noarchive"',
+                f'{indent}\t\theader X-Content-Type-Options "nosniff"',
+                f'{indent}\t\theader Cache-Control "no-store"',
+                f"{indent}\t\turi strip_prefix {_ruleset_path_base(state)}",
+                f"{indent}\t\troot * {paths.subscription_dir}/{MIRROR_DIR_NAME}",
+                f"{indent}\t\tfile_server",
+                f"{indent}\t}}",
+                f"{indent}}}",
+            ]
     if guarded:
         lines += ["\t\t\thandle {", "\t\t\t\trespond 404", "\t\t\t}", "\t\t}", "\t\thandle {"]
     else:
@@ -428,6 +448,25 @@ def _sub_bad_method_respond_line() -> str:
     return "respond @easy_x_sub_bad_method 405"
 
 
+def _ruleset_path_base(state: State) -> str:
+    """The owner-token-derived public path prefix of the rule-set mirror."""
+    return f"/ruleset/{ruleset_mirror_segment(state.owner_token.reveal())}"
+
+
+def _ruleset_matcher_line(state: State) -> str:
+    """The owner-token-derived path matcher of the server-hosted rule-set mirror."""
+    base = _ruleset_path_base(state)
+    paths = " ".join(
+        f"{base}/{ruleset.name}.mrs" for ruleset in REMOTE_RULESETS
+    )
+    return f"@easy_x_ruleset path {paths}"
+
+
+def _ruleset_bad_method_matcher_line() -> str:
+    """The non-GET/HEAD matcher of the rule-set mirror route."""
+    return "@easy_x_ruleset_bad_method not method GET HEAD"
+
+
 def _sub_denied_respond_line() -> str:
     """The invalid-token rejection, character for character as rendered."""
     return "respond @easy_x_sub_denied 403"
@@ -460,6 +499,7 @@ _SUBSCRIPTION_HANDLES = (
         for name in _SUB_DISPATCHERS
         for label in (f"handle @easy_x_sub_{name}", "handle @easy_x_sub_all", "handle")
     ],
+    "handle @easy_x_ruleset",
     "handle @easy_x_sub_all",
     "handle",
 )
@@ -730,12 +770,96 @@ def validate_caddyfile(
                 "订阅 route 的 file_server 必须是直接子节点且排在两条 respond 之后：route "
                 "保序，排到它之后的响应永远不会执行",
             )
+            ruleset = _unique(
+                scope,
+                ("handle", "@easy_x_ruleset"),
+                "规则集镜像 handle @easy_x_ruleset 必须恰有一份且在源站头守卫作用域内",
+            )
+            ruleset_route = _unique(
+                ruleset,
+                ("route",),
+                "规则集镜像 handle 必须恰有一个 route 子节点（否则指令会被重新排序）",
+            )
+            ruleset_children = ruleset_route.children
+            _expect_directives(
+                ruleset.children,
+                ("file_server",),
+                1,
+                "规则集镜像 handle 必须用 file_server 提供订阅目录下的只读 MRS 文件",
+            )
+            _expect_directives(
+                ruleset.children,
+                ("root",),
+                1,
+                "规则集镜像 handle 必须显式 root 到订阅目录，否则会落到伪装站或别处",
+            )
+            root_directives = [
+                child for child in _walk(ruleset.children) if child.tokens[:1] == ("root",)
+            ]
+            _expect(
+                len(root_directives) == 1
+                and root_directives[0].tokens[-1].endswith(f"/{MIRROR_DIR_NAME}"),
+                "规则集镜像 root 必须收窄到 subscriptions/ruleset/，不能暴露订阅根目录",
+            )
+            _expect_directives(
+                ruleset.children,
+                ("header",),
+                3,
+                "规则集镜像 handle 必须带防索引、nosniff 与 no-store 三个响应头",
+            )
+            _expect_lines(
+                ruleset.children,
+                _ruleset_bad_method_matcher_line(),
+                1,
+                "规则集镜像必须限制 method GET/HEAD，非 GET/HEAD 返回 405",
+            )
+            _expect_lines(
+                ruleset.children,
+                "respond @easy_x_ruleset_bad_method 405",
+                1,
+                "规则集镜像的 method 拒绝必须真的被 respond 引用",
+            )
+            _expect_lines(
+                ruleset.children,
+                f"uri strip_prefix {_ruleset_path_base(state)}",
+                1,
+                "规则集镜像必须用 uri strip_prefix 去掉 /ruleset/<segment> 前缀，"
+                "才会映射到磁盘上的 ruleset/<name>.mrs",
+            )
+            serving_at = [
+                index
+                for index, child in enumerate(ruleset_children)
+                if child.tokens[:1] == ("file_server",)
+            ]
+            deny_at = [
+                index
+                for index, child in enumerate(ruleset_children)
+                if child.text == "respond @easy_x_ruleset_bad_method 405"
+            ]
+            strip_at = [
+                index
+                for index, child in enumerate(ruleset_children)
+                if child.tokens[:2] == ("uri", "strip_prefix")
+            ]
+            _expect(
+                len(serving_at) == 1
+                and len(deny_at) == 1
+                and len(strip_at) == 1
+                and max(deny_at[0], strip_at[0]) < serving_at[0],
+                "规则集镜像 route 的 respond 405 与 uri strip_prefix 必须排在 file_server 之前",
+            )
     # matcher 定义行必须逐字等于渲染期那几行：matcher 本身不拦截请求，删掉或换成通配后
     # 它们守护的路由就再也命中不到，而按指令名计数看不出来。
     for line, expected, hint in (
         (_sub_path_matcher_line(), wanted, "订阅路径 matcher"),
         (_sub_denied_matcher_line(state), wanted, "订阅鉴权守卫"),
         (_sub_bad_method_matcher_line(), wanted, "订阅方法 matcher"),
+        (_ruleset_matcher_line(state), wanted if subscription_ok else 0, "规则集镜像 matcher"),
+        (
+            _ruleset_bad_method_matcher_line(),
+            wanted if subscription_ok else 0,
+            "规则集镜像 method matcher",
+        ),
         (_vless_matcher_line(state), 1 if guarded else 0, "CDN 路径 matcher"),
     ):
         _expect_lines(

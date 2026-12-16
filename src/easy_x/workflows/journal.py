@@ -17,6 +17,7 @@ from easy_x.workflows.container import (
     CORE_UNITS,
     PROBE_LOG_UNIT,
     REBOOT_UNITS,
+    RULESET_REFRESH_UNITS,
     TRAFFIC_GUARD_UNITS,
     ServiceContainer,
 )
@@ -139,6 +140,7 @@ def _revert_maintenance_timers(
         *TRAFFIC_GUARD_UNITS,
         *REBOOT_UNITS,
         *CERT_RENEW_UNITS,
+        *RULESET_REFRESH_UNITS,
         PROBE_LOG_UNIT,
     )
     for unit in units:

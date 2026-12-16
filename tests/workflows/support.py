@@ -440,6 +440,9 @@ class _Http:
         self._root = root
         self.override: Mapping[str, int] | None = None
         self.camouflage_body: bytes | None = None
+        self.ruleset_body = self._RULE_SET_BODY
+
+    _RULE_SET_BODY = b"\x28\xb5\x2f\xfd" + b"easy-x-test-ruleset"
 
     def request(
         self,
@@ -462,6 +465,8 @@ class _Http:
             return HttpResponse(status=403, headers={"X-Robots-Tag": "noindex"}, body=b"denied")
         if "/__easy_x_404_check__" in url:
             return HttpResponse(status=404, headers={}, body=b"missing")
+        if "meta-rules-dat" in url:
+            return HttpResponse(status=200, headers={}, body=self.ruleset_body)
         return HttpResponse(status=200, headers={}, body=self._camouflage())
 
     def _camouflage(self) -> bytes:

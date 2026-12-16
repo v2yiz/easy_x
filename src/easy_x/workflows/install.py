@@ -54,6 +54,7 @@ from easy_x.workflows._common import (
 from easy_x.workflows.container import CADDY_UNIT, ServiceContainer
 from easy_x.workflows.host_init import run_init
 from easy_x.workflows.journal import InstallJournal
+from easy_x.workflows.rulesets import ensure_rule_set_refresh_units, refresh_rule_sets
 from easy_x.workflows.state_store import StateStore
 from easy_x.workflows.subscription_txn import (
     SubscriptionPublishResult,
@@ -789,6 +790,14 @@ def run_install(
                 write_userinfo(container, state, traffic_usage)
             elif spec.traffic_guard:
                 seed_userinfo(container, state)
+            if state.deploy_subscription:
+                refreshed = refresh_rule_sets(container)
+                if refreshed.failed:
+                    local_warnings.append(
+                        "Mihomo 规则集镜像刷新失败（"
+                        + "、".join(name for name, _ in refreshed.failed)
+                        + "）；客户端暂时拿不到这些规则集，定时任务会重试"
+                    )
             subscription = publish_subscription_transaction(
                 container, state, blocked=blocked, verify=False, reload_caddyfile=False
             )
@@ -850,6 +859,8 @@ def run_install(
                 ]
                 timer_names.append(REBOOT_TIMER)
             container.systemd.install_units(maintenance)
+            if state.deploy_subscription:
+                ensure_rule_set_refresh_units(container)
             for timer in timer_names:
                 container.systemd.enable_and_start(timer)
             notify("已完成：维护定时器启用")

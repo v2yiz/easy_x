@@ -124,7 +124,6 @@ dns:
     nameserver-policy:
       'rule-set:private-fallback,geosite-private': system
       'rule-set:captive-portal': system
-      'testingcf.jsdelivr.net': ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query']
       # 仅用于抢在 +.cn / 国内集合前命中（如 services.googleapis.cn），并非更换默认解析器。
       'rule-set:proxy-services,geosite-ai,geosite-google': ['https://1.1.1.1/dns-query#PROXY', 'https://8.8.8.8/dns-query#PROXY']
       'rule-set:ntp-services,wechat-services,steam-download,windows-update,apple-cn-fallback,geosite-apple-cn,direct-services,geosite-cn': ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query']
@@ -451,6 +450,14 @@ rule-providers:
           - '+.netease.im'
           - '+.umeng.com'
           - '+.umengcloud.com'
+          # 国内金融/证券类长尾域名（仅 geosite-cn 收录、冷启动/规则集失效时仍要直连）
+          - '+.123ths.com'
+          - '+.oceancloudapi.com'
+          - '+.wwstat.com'
+          - '+.easytomessage.com'
+          - '+.touzime.com'
+          - '+.touzime.net'
+          - '+.hxkba.com'
     telegram-fallback:
         type: inline
         behavior: ipcidr
@@ -548,7 +555,11 @@ rules:
     - 'RULE-SET,geosite-apple-cn,DIRECT'
     - 'RULE-SET,direct-services,DIRECT'
     - 'RULE-SET,geosite-cn,DIRECT'
-    # 私网 IP 已在前面直连；CN GeoIP 兜底同样不触发额外 DNS 解析。
+    # MetaCubeX geoip-cn 未收录的 CN 段（APNIC: VOLCANO-ENGINE，116.213.64.0/18）。
+    # no-resolve 使它只对 IPv4 字面量生效，域名连接仍由上面的 geosite-cn 负责。
+    - 'IP-CIDR,116.213.64.0/18,DIRECT,no-resolve'
+    # 私网 IP 已在前面直连；CN GeoIP 兜底同样不触发额外 DNS 解析（no-resolve 只覆盖
+    # IPv4 字面量或已解析地址；fake-ip 域名连接必须靠上面的域名规则命中）。
     - 'RULE-SET,geoip-cn,DIRECT,no-resolve'
     # 所有 DIRECT 规则之后拦截全部兜底代理流量（含直连 Google IP）的 UDP/443（QUIC）。
     - 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'
