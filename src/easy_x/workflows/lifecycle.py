@@ -43,6 +43,7 @@ from easy_x.workflows._common import (
 from easy_x.workflows.container import (
     CADDY_UNIT,
     ServiceContainer,
+    ensure_core_service_units,
     install_skyline_setup_unit,
     remove_skyline_setup_unit,
 )
@@ -75,6 +76,7 @@ class StatusSummary:
     traffic_usage: TrafficUsage | None
     masked_state: Mapping[str, object]
     skyline_status: str | None = None
+    traffic_usage_corrupt: bool = False
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,8 @@ def apply_local(
         spec = get_topology(state.protocol)
         if (blocked or unblock) and not spec.traffic_guard:
             raise ConfigError(f"{state.protocol.value} 不使用 CDN 流量保护")
+        # 存量节点升级后由 apply 收敛单元文件，自动补上 LimitNOFILE 等加固指令。
+        ensure_core_service_units(container, state)
         if state.deploy_subscription:
             ensure_rule_set_refresh_units(container)
             refreshed = refresh_rule_sets(container)
@@ -478,7 +482,14 @@ def edit_subscription(
             direct_node_name=effective_direct_node_name,
             cf_node_prefix=effective_cf_node_prefix,
         )
-        usage = read_traffic_usage(container) if spec.traffic_guard else None
+        try:
+            usage = read_traffic_usage(container) if spec.traffic_guard else None
+        except StateError:
+            # 与 apply_local 对齐：损坏的检查点先隔离，本次按熔断态发布。
+            quarantine_traffic_usage(container)
+            usage = TrafficUsage(
+                1, container.clock.now_utc().strftime("%Y-%m"), 0, 0, 0, True, False
+            )
         if usage is not None and not usage.enforced:
             _, result = apply_cdn_traffic_state(
                 container, updated, usage, blocked=usage.blocked, verify=True
@@ -567,15 +578,24 @@ def get_status(container: ServiceContainer) -> StatusSummary:
     """Report service health and the masked persisted state without taking the write lock."""
     state = StateStore(container.fs, container.paths).load_state()
     spec = get_topology(state.protocol)
+    traffic_usage: TrafficUsage | None = None
+    traffic_corrupt = False
+    if spec.traffic_guard:
+        try:
+            traffic_usage = read_traffic_usage(container)
+        except StateError:
+            # 只读路径不写盘：只标记损坏，隔离与熔断留给 apply / cdn-traffic-sync。
+            traffic_corrupt = True
     return StatusSummary(
         protocol=state.protocol,
         proxy_service_active=container.systemd.is_active(container.proxy_unit(state)),
         caddy_service_active=container.systemd.is_active(CADDY_UNIT),
-        traffic_usage=read_traffic_usage(container) if spec.traffic_guard else None,
+        traffic_usage=traffic_usage,
         masked_state=state.to_json_dict(include_secrets=False),
         skyline_status=(
             container.skyline.status() if state.tcp_acceleration == "skyline" else None
         ),
+        traffic_usage_corrupt=traffic_corrupt,
     )
 
 

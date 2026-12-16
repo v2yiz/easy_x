@@ -4,6 +4,7 @@ import http.client
 import io
 import socket
 import threading
+import urllib.error
 import urllib.request
 
 import pytest
@@ -54,6 +55,84 @@ def test_https_client_drops_the_bearer_token_on_a_cross_host_redirect() -> None:
         "Bearer secret-token"
     )
     assert "Authorization" not in follow("https://attacker.example/collect").headers
+
+
+def test_https_client_deadline_includes_connect_before_the_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = {"now": 0.0}
+    monkeypatch.setattr("easy_x.adapters.http.time.monotonic", lambda: clock["now"])
+
+    class _Response(io.BytesIO):
+        status = 200
+        headers: dict[str, str] = {}
+
+        def geturl(self) -> str:
+            return "https://example.com/x"
+
+        def __enter__(self) -> "_Response":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    class _SlowOpener:
+        def open(self, request: urllib.request.Request, timeout: float = 0.0) -> _Response:
+            clock["now"] += timeout + 1.0
+            return _Response(b"body")
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_k: _SlowOpener())
+    with pytest.raises(ExternalCommandError, match="exceeded 5 seconds"):
+        UrllibHttpClient().request("GET", "https://example.com/x", timeout=5.0)
+
+
+def test_https_client_deadline_rejects_an_empty_body_after_a_slow_connect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = {"now": 0.0}
+    monkeypatch.setattr("easy_x.adapters.http.time.monotonic", lambda: clock["now"])
+
+    class _Response(io.BytesIO):
+        status = 204
+        headers: dict[str, str] = {}
+
+        def geturl(self) -> str:
+            return "https://example.com/x"
+
+        def __enter__(self) -> "_Response":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    class _SlowOpener:
+        def open(self, request: urllib.request.Request, timeout: float = 0.0) -> _Response:
+            clock["now"] += timeout + 1.0
+            return _Response(b"")
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_k: _SlowOpener())
+    with pytest.raises(ExternalCommandError, match="exceeded 5 seconds"):
+        UrllibHttpClient().request("GET", "https://example.com/x", timeout=5.0)
+
+
+def test_https_client_deadline_bounds_http_error_bodies(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = {"now": 0.0}
+    monkeypatch.setattr("easy_x.adapters.http.time.monotonic", lambda: clock["now"])
+
+    class _SlowBody(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            clock["now"] += 10.0
+            return b"error-body"
+
+    class _ErrorOpener:
+        def open(self, request: urllib.request.Request, timeout: float = 0.0) -> object:
+            raise urllib.error.HTTPError(
+                "https://example.com/x", 500, "boom", http.client.HTTPMessage(), _SlowBody()
+            )
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_k: _ErrorOpener())
+    with pytest.raises(ExternalCommandError, match="exceeded 5 seconds"):
+        UrllibHttpClient().request("GET", "https://example.com/x", timeout=5.0)
 
 
 def test_https_client_maps_connection_failures() -> None:

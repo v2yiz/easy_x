@@ -238,6 +238,37 @@ class ServiceContainer:
         return (live / "fullchain.pem", live / "privkey.pem")
 
 
+def ensure_core_service_units(container: ServiceContainer, state: State) -> None:
+    """Write the xray and Caddy units with the current hardening directives."""
+    paths = container.paths
+    container.systemd.install_units(
+        (
+            (
+                container.proxy_unit(state),
+                container.systemd.render_service_unit(
+                    description="easy_x xray",
+                    exec_start=f"{paths.xray_bin} run -c {paths.xray_config}",
+                    hardened=True,
+                ),
+            ),
+            (
+                CADDY_UNIT,
+                container.systemd.render_service_unit(
+                    description="easy_x caddy",
+                    exec_start=(
+                        f"{paths.caddy_bin} run --config {paths.caddy_config} --adapter caddyfile"
+                    ),
+                    runtime_directory="easy_x-caddy",
+                    # Caddy 优雅关闭会等在途长流，而 Caddyfile 为了让这些流
+                    # 不被掐已关掉空闲超时：不给上限就得等 systemd 的 90 秒 SIGKILL。
+                    timeout_stop_sec=15,
+                    hardened=True,
+                ),
+            ),
+        )
+    )
+
+
 SKYLINE_SETUP_UNIT = "easy_x-skyline-setup.service"
 
 

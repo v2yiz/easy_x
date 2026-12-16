@@ -197,17 +197,16 @@ def period_end_epoch(period: str) -> int:
 
 
 def write_userinfo(container: ServiceContainer, state: State, usage: TrafficUsage) -> None:
-    """Publish the subscription-userinfo header: GiB-scaled usage with month-end expiry.
+    """Publish the subscription-userinfo header: raw used bytes with month-end expiry.
 
-    客户端按二进制 GiB 换算显示，所以把十进制字节按 10^9 → 2^30 等比映射，进度比例不变；
-    末尾不带换行，避免把 Caddy 的响应头撑断。未部署订阅时 Caddyfile 不引用这个文件，不再维护。
+    ``used_bytes`` 与 ``limit_bytes_for`` 都是原始字节（上限按二进制 GiB 计），直接写入即可
+    让客户端的进度比例与熔断口径一致；末尾不带换行，避免把 Caddy 的响应头撑断。
+    未部署订阅时 Caddyfile 不引用这个文件，不再维护。
     """
     if not state.deploy_subscription:
         return
-    used = usage.used_bytes
-    display_used = used // 10**9 * 2**30 + (used % 10**9) * 2**30 // 10**9
     payload = (
-        f"upload=0; download={display_used}; total={limit_bytes_for(state)}; "
+        f"upload=0; download={usage.used_bytes}; total={limit_bytes_for(state)}; "
         f"expire={period_end_epoch(usage.period)}"
     )
     path = container.userinfo_file()

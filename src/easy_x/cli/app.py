@@ -39,6 +39,7 @@ from easy_x.cli.prompts import (
     prompt_zone_setting_retry,
 )
 from easy_x.domain.cdn_edges import cdn_auto_group_name, fixed_cdn_endpoints
+from easy_x.domain.constants import CF_OWNED_COMMENT_PREFIX
 from easy_x.domain.errors import (
     CloudApiError,
     ConfigError,
@@ -69,7 +70,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.38.1"
+DEFAULT_VERSION = "0.38.2"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -238,13 +239,20 @@ def _require_confirmation(io: PromptIO, args: argparse.Namespace, label: str) ->
 
 
 def _confirm_dns_takeover(io: PromptIO, record: DnsRecord, new_content: str) -> bool:
-    """Ask before overwriting a same-name DNS record easy_x does not own."""
-    return prompt_confirm(
-        io,
-        f"DNS 记录 {record.record_type} {record.name} 已存在且不属于 easy_x"
-        f"（当前内容 {record.content}，注释 {record.comment or '空'}），"
-        f"接管并覆盖为 {new_content}",
-    )
+    """Ask before replacing a same-name DNS record that conflicts with the new one."""
+    if record.comment.startswith(CF_OWNED_COMMENT_PREFIX):
+        label = (
+            f"DNS 记录 {record.record_type} {record.name} 是 easy_x 自有记录"
+            f"（当前内容 {record.content}，注释 {record.comment}），与本次要写入的记录类型互斥，"
+            f"接管并覆盖为 {new_content}"
+        )
+    else:
+        label = (
+            f"DNS 记录 {record.record_type} {record.name} 已存在且不属于 easy_x"
+            f"（当前内容 {record.content}，注释 {record.comment or '空'}），"
+            f"接管并覆盖为 {new_content}"
+        )
+    return prompt_confirm(io, label)
 
 
 def _choose_grub_pc(io: PromptIO, container: ServiceContainer) -> str | None:
@@ -638,6 +646,7 @@ def _cmd_status(
                 "proxy_service_active": summary.proxy_service_active,
                 "caddy_service_active": summary.caddy_service_active,
                 "traffic_usage": usage,
+                "traffic_usage_corrupt": summary.traffic_usage_corrupt,
                 "state": dict(summary.masked_state),
                 "skyline_status": summary.skyline_status,
             },
@@ -649,6 +658,8 @@ def _cmd_status(
         f"Caddy 服务：{'运行中' if summary.caddy_service_active else '未运行'}",
         f"本月流量：{'未采样' if usage is None else usage['used_bytes']}",
     ]
+    if summary.traffic_usage_corrupt:
+        lines.append("流量检查点：已损坏（请执行 apply 或等待 cdn-traffic-sync 隔离并熔断）")
     if summary.skyline_status is not None:
         lines.append(f"Skyline：{_SKYLINE_LABELS[summary.skyline_status]}")
     _write_lines(out, lines)

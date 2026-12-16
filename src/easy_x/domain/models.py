@@ -6,7 +6,7 @@ from dataclasses import dataclass, fields
 from types import MappingProxyType
 from typing import Literal, cast
 
-from easy_x.domain.cdn_edges import fixed_cdn_endpoints
+from easy_x.domain.cdn_edges import cdn_auto_group_name, fixed_cdn_endpoints
 from easy_x.domain.constants import (
     HOST_INIT_SCHEMA_VERSION,
     INSTALL_PROGRESS_SCHEMA_VERSION,
@@ -275,9 +275,17 @@ class State:
         cdn_group_name = self.subscription_config.cdn_group_name
         if cdn_group_name is not None:
             validators.validate_local_node_name(cdn_group_name, field_name="cdnGroupName")
-        # 派生组名（<CDN 名称>-自动选优）的撞名校验统一在
-        # validators.validate_subscription_config 里做（它知道 cf_node_prefix），
-        # 避免两份实现漂移；这里只保留加载期的本机节点不变量。
+        # 加载期由 validate_subscription_config 判定；这里再补一道，保证 dataclasses.replace
+        # 直接改写字段时也不会绕过派生组名与本机节点名的冲突校验。
+        if spec.cdn_provider != "none" and self.cf_node_prefix is not None:
+            derived_group = cdn_auto_group_name(self.cf_node_prefix, cdn_group_name)
+            local_names = [
+                name for name in (self.direct_node_name, self.cf_node_prefix) if name is not None
+            ]
+            if any(name.lower() == derived_group.lower() for name in local_names):
+                raise StateError(
+                    f"CDN proxy group name collides with a local node: {derived_group}"
+                )
         if self.cf_node_domain is not None and self.direct_domain == self.cf_node_domain:
             raise StateError("direct_domain must differ from cf_node_domain")
         if self.cdn_traffic_protection_gb is not None and self.cdn_traffic_protection_gb <= 0:

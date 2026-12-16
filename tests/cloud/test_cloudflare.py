@@ -117,9 +117,7 @@ def test_cloudflare_list_dns_records_rejects_a_malformed_result() -> None:
 def test_cloudflare_upsert_dns_record_creates_a_managed_record() -> None:
     http = _FakeHttpClient(
         {
-            ("GET", _dns_records_url("zone-1", name="cdn.example.com", record_type="A")): (
-                _cf_success([])
-            ),
+            ("GET", _dns_records_url("zone-1", name="cdn.example.com")): (_cf_success([])),
             ("POST", _cf_url("/zones/zone-1/dns_records")): _cf_success(_dns_payload("new-record")),
         }
     )
@@ -142,7 +140,7 @@ def test_cloudflare_upsert_accepts_acm_underscore_validation_cname() -> None:
         {
             (
                 "GET",
-                _dns_records_url("zone-1", name="_abc123.sub.example.com", record_type="CNAME"),
+                _dns_records_url("zone-1", name="_abc123.sub.example.com"),
             ): _cf_success([]),
             ("POST", _cf_url("/zones/zone-1/dns_records")): _cf_success(
                 _dns_payload(
@@ -172,7 +170,7 @@ def test_cloudflare_upsert_accepts_acm_underscore_validation_cname() -> None:
 def test_cloudflare_upsert_dns_record_patches_a_managed_record() -> None:
     http = _FakeHttpClient(
         {
-            ("GET", _dns_records_url("zone-1", name="cdn.example.com", record_type="A")): (
+            ("GET", _dns_records_url("zone-1", name="cdn.example.com")): (
                 _cf_success([_dns_payload("record-1")])
             ),
             ("PATCH", _cf_url("/zones/zone-1/dns_records/record-1")): _cf_success(
@@ -195,7 +193,7 @@ def test_cloudflare_upsert_dns_record_patches_a_managed_record() -> None:
 def test_cloudflare_upsert_dns_record_refuses_to_overwrite_a_foreign_record() -> None:
     http = _FakeHttpClient(
         {
-            ("GET", _dns_records_url("zone-1", name="cdn.example.com", record_type="A")): (
+            ("GET", _dns_records_url("zone-1", name="cdn.example.com")): (
                 _cf_success([_dns_payload("record-1", comment="user-note")])
             )
         }
@@ -215,7 +213,7 @@ def test_cloudflare_upsert_dns_record_refuses_to_overwrite_a_foreign_record() ->
 def test_cloudflare_upsert_dns_record_takes_over_a_foreign_record_when_confirmed() -> None:
     http = _FakeHttpClient(
         {
-            ("GET", _dns_records_url("zone-1", name="cdn.example.com", record_type="A")): (
+            ("GET", _dns_records_url("zone-1", name="cdn.example.com")): (
                 _cf_success([_dns_payload("record-1", comment="user-note")])
             ),
             ("PATCH", _cf_url("/zones/zone-1/dns_records/record-1")): _cf_success(
@@ -250,7 +248,7 @@ def test_cloudflare_upsert_dns_record_takes_over_a_foreign_record_when_confirmed
 def test_cloudflare_upsert_dns_record_keeps_the_foreign_record_when_takeover_is_declined() -> None:
     http = _FakeHttpClient(
         {
-            ("GET", _dns_records_url("zone-1", name="cdn.example.com", record_type="A")): (
+            ("GET", _dns_records_url("zone-1", name="cdn.example.com")): (
                 _cf_success([_dns_payload("record-1", comment="user-note")])
             )
         }
@@ -271,7 +269,7 @@ def test_cloudflare_upsert_dns_record_keeps_the_foreign_record_when_takeover_is_
 def test_cloudflare_takeover_stamps_ownership_so_the_next_run_needs_no_takeover() -> None:
     first = _FakeHttpClient(
         {
-            ("GET", _dns_records_url("zone-1", name="cdn.example.com", record_type="A")): (
+            ("GET", _dns_records_url("zone-1", name="cdn.example.com")): (
                 _cf_success([_dns_payload("record-1", comment="user-note")])
             ),
             ("PATCH", _cf_url("/zones/zone-1/dns_records/record-1")): _cf_success(
@@ -296,7 +294,7 @@ def test_cloudflare_takeover_stamps_ownership_so_the_next_run_needs_no_takeover(
     # 接管后注释即归属凭证：下一次运行不再需要确认，直接按自有记录收敛。
     second = _FakeHttpClient(
         {
-            ("GET", _dns_records_url("zone-1", name="cdn.example.com", record_type="A")): (
+            ("GET", _dns_records_url("zone-1", name="cdn.example.com")): (
                 _cf_success([_dns_payload("record-1", comment=adopted_comment)])
             ),
             ("PATCH", _cf_url("/zones/zone-1/dns_records/record-1")): _cf_success(
@@ -319,7 +317,7 @@ def test_cloudflare_takeover_stamps_ownership_so_the_next_run_needs_no_takeover(
 def test_cloudflare_upsert_dns_record_rejects_duplicate_records() -> None:
     http = _FakeHttpClient(
         {
-            ("GET", _dns_records_url("zone-1", name="cdn.example.com", record_type="A")): (
+            ("GET", _dns_records_url("zone-1", name="cdn.example.com")): (
                 _cf_success([_dns_payload("record-1"), _dns_payload("record-2")])
             )
         }
@@ -333,6 +331,63 @@ def test_cloudflare_upsert_dns_record_rejects_duplicate_records() -> None:
             content="203.0.113.5",
             proxied=True,
         )
+
+
+def test_cloudflare_upsert_reports_a_cross_type_conflict_without_overwriting() -> None:
+    http = _FakeHttpClient(
+        {
+            ("GET", _dns_records_url("zone-1", name="cdn.example.com")): _cf_success(
+                [
+                    _dns_payload(
+                        "cname-1",
+                        record_type="CNAME",
+                        content="target.example.net",
+                        comment="user-note",
+                    )
+                ]
+            )
+        }
+    )
+    with pytest.raises(CloudApiError, match="冲突类型"):
+        CloudflareAdapter(http).upsert_dns_record(
+            _CF_TOKEN,
+            "zone-1",
+            record_type="A",
+            name="cdn.example.com",
+            content="203.0.113.5",
+            proxied=True,
+        )
+    assert http.methods() == ["GET"]
+
+
+def test_cloudflare_upsert_replaces_a_conflicting_cname_after_takeover() -> None:
+    http = _FakeHttpClient(
+        {
+            ("GET", _dns_records_url("zone-1", name="cdn.example.com")): _cf_success(
+                [
+                    _dns_payload(
+                        "cname-1",
+                        record_type="CNAME",
+                        content="target.example.net",
+                        comment="user-note",
+                    )
+                ]
+            ),
+            ("DELETE", _cf_url("/zones/zone-1/dns_records/cname-1")): _cf_success(None),
+            ("POST", _cf_url("/zones/zone-1/dns_records")): _cf_success(_dns_payload("new-record")),
+        }
+    )
+    record = CloudflareAdapter(http).upsert_dns_record(
+        _CF_TOKEN,
+        "zone-1",
+        record_type="A",
+        name="cdn.example.com",
+        content="203.0.113.5",
+        proxied=True,
+        confirm_takeover=lambda existing, new_content: existing.record_type == "CNAME",
+    )
+    assert record.id == "new-record"
+    assert http.methods() == ["GET", "DELETE", "POST"]
 
 
 def test_cloudflare_delete_owned_dns_record_deletes_a_fully_owned_record() -> None:

@@ -70,8 +70,8 @@ def test_traffic_guard_state_machine(tmp_path: Path) -> None:
     assert blocked.usage.enforced is True
     assert blocked.limit_bytes == limit
     userinfo = host.container.userinfo_file().read_text(encoding="utf-8")
-    # 客户端按二进制 GiB 显示：十进制字节按 10^9 → 2^30 映射，进度比例不变。
-    assert f"download={1152924736}" in userinfo
+    # 用量与上限同为原始字节（上限按二进制 GiB 计），直接下发才能保持进度比例。
+    assert f"download={limit + 3010}" in userinfo
     assert f"total={limit}" in userinfo
     assert userinfo.endswith("expire=1780272000")
     assert len(_subscription_products(host)) == 4

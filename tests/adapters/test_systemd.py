@@ -37,6 +37,16 @@ def test_systemd_renders_complete_units(tmp_path: Path) -> None:
         exec_start="/usr/bin/caddy run",
         timeout_stop_sec=15,
     )
+    hardened = manager.render_service_unit(
+        description="easy_x caddy",
+        exec_start="/usr/bin/caddy run",
+        timeout_stop_sec=15,
+        hardened=True,
+    )
+    assert "LimitNOFILE=65535" in hardened
+    assert "NoNewPrivileges=yes" in hardened
+    assert "PrivateTmp=yes" in hardened
+    assert "LimitNOFILE" not in service
     # 0 在 systemd 里是「无限等待」，负数无意义：一律在边界拒掉。
     for invalid in (0, -5):
         with pytest.raises(ValidationError):

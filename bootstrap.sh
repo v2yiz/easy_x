@@ -159,16 +159,28 @@ mkdir -p "$parent_dir"
 stage_dir="$(mktemp -d "$parent_dir/.easy_x-stage.XXXXXX")"
 backup_dir="$parent_dir/.easy_x-backup.$$"
 cleanup_stage() {
+  # 原子替换窗口被信号打断时把备份目录换回原位，避免 /usr/local/lib/easy_x 消失。
+  if [ -n "${backup_dir:-}" ] && [ -e "$backup_dir" ]; then
+    if [ ! -e "$install_dir" ]; then
+      mv "$backup_dir" "$install_dir" || true
+    else
+      rm -rf "$backup_dir"
+    fi
+  fi
   # 反写判断：变量已清空时必须返回 0，否则 set -e 会在 EXIT trap 里中止并让脚本以 1 退出。
   [ -z "${stage_dir:-}" ] || rm -rf "$stage_dir"
 }
 trap cleanup_stage EXIT
+# 部分非交互 Shell 收到信号会直接终止而不先走 EXIT trap：显式 exit 确保清理/恢复执行。
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 git clone --depth 1 --branch "$ref" -- "$repo_url" "$stage_dir"
 if [ -e "$install_dir" ]; then
   mv "$install_dir" "$backup_dir"
   if ! mv "$stage_dir" "$install_dir"; then
     mv "$backup_dir" "$install_dir"
+    backup_dir=""
     die "更新 $install_dir 失败，已恢复原目录" 1
   fi
   stage_dir=""
@@ -201,12 +213,14 @@ if ! mv -f "$temporary_bin" "$bin_path"; then
   if [ -d "$backup_dir" ]; then
     rm -rf "$install_dir"
     mv "$backup_dir" "$install_dir"
+    backup_dir=""
   fi
   die "写入 $bin_path 失败，已恢复原安装目录" 1
 fi
 temporary_bin=""
 if [ -d "$backup_dir" ]; then
   rm -rf "$backup_dir"
+  backup_dir=""
 fi
 
 if [ "${#forward_args[@]}" -gt 0 ]; then

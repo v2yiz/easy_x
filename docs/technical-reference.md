@@ -34,7 +34,7 @@
 - **SSRF 防护**：服务端路由首条 field 规则引用 `domain/constants.py` 中 12 条 `PRIVATE_IPV4_CIDRS`（回环、私网、CGNAT、链路本地、多播与保留段）与 4 条 `PRIVATE_IPV6_CIDRS`（`::/128`、`::1/128`、`fc00::/7`、`fe80::/10`）并指向 blackhole 出站，`routing.domainStrategy` 为 `IPIfNonMatch`；freedom 出站 `sockopt.domainStrategy: ForceIPv4` 在解析失败时直接拒连；外部聚合节点的 IPv4 字面量执行同一 CIDR 校验；IPv4-mapped 字面量由 Xray 解映射后交由 IPv4 私网段规则统一拦截。
 - **密钥隔离**：内存密钥统一封装为 `SecretStr`；`easy_x status --json` 自动脱敏所有密钥、UUID 与路径；`install-identity.json` 仅存身份信息。Cloudflare Token 以 `0600` 存盘，AWS 密钥仅存于进程内存。
 - **二进制校验**：Caddy 锁定 `2.11.9` 并校验内置 SHA-512；Xray 获取官方最新稳定版并核对同名 `.dgst` 里的 `SHA2-256` 摘要，再以 `xray version` 自检；模式 3 的官方 AWS CLI v2 安装脚本下载后先用内嵌 AWS 公钥（固定指纹）验签再执行。
-- **云资源归属**：Cloudflare DNS 记录以 `easy_x` 注释前缀标识归属，CloudFront 分发以 `Comment=easy_x-managed` 标识，ACM 证书与受管 AWS WAF Web ACL 均以 `easy_x-managed=true` 标签标识，确保管理、Flat-Rate Free 套餐绑定与清理仅作用于受管资源。
+- **云资源归属**：Cloudflare DNS 记录以 `easy_x` 注释前缀标识归属（与 CNAME 互斥的跨类型同名记录也走接管确认），CloudFront 分发以 `Comment=easy_x-managed` 标识，ACM 证书与受管 AWS WAF Web ACL 均以 `easy_x-managed=true` 标签标识，确保管理、Flat-Rate Free 套餐绑定与清理仅作用于受管资源。
 - **模式 2 源站 `443` 白名单**：`install` 与 `apply` 均按「先检未受管放行 → 仅补缺口（先加后删、稳态 0 次写入）→ 清理多余受管 `443` 规则（含遗留受管 `DENY`）→ 回读校验」收敛 15 条 Cloudflare IPv4 回源段，并在其后重建 `GFW_CHK:` `LOG` 规则；Caddy 强制 `bind 0.0.0.0`。白名单仅以全局放行规则为准（对 `on eth1` 或 `to <ip>` 限定规则，来源在回源段内时补写全局规则并保留原规则，来源在白名单外时按冲突报错）；覆盖整段回源段的超网 `DENY` 报冲突，单 IP 封禁（fail2ban）保持兼容；删规则前逐条重读编号，避开 fail2ban `ufw insert 1` 的编号漂移。
 - **原子锁与回滚**：写操作通过 `/var/lib/easy_x/runtime-write.lock`（`flock`）串行化；安装进度记录于 `/var/lib/easy_x/install-progress.json`，异常时按步骤逆序回滚本机改动。
 - **探测持久化**：`easy_x-probe-log.service`（`After=ufw.service`）在开机时自动重建 `GFW_CHK:` iptables `LOG` 规则，限速按 `srcip` 分桶（每源 `10/min`、突发 20），各来源独立享有日志配额。
@@ -73,17 +73,18 @@
 
 ## 6. CDN 流量计量与熔断（模式 3）
 
-- **计量与周期**：`adapters/mangle.py` 读取 `127.0.0.1:10086` 下行字节计数，按 UTC 月份 `YYYY-MM` 写入 `/var/lib/easy_x/cdn-traffic.json`，并同步 `/etc/easy_x/caddy/subscription-userinfo`（`expire` 为下月 1 日 00:00 UTC）。
+- **计量与周期**：`adapters/mangle.py` 读取 `127.0.0.1:10086` 下行字节计数，按 UTC 月份 `YYYY-MM` 写入 `/var/lib/easy_x/cdn-traffic.json`，并同步 `/etc/easy_x/caddy/subscription-userinfo`（原始字节直接写入 `download`/`total`，与二进制 GiB 熔断阈值同口径；`expire` 为下月 1 日 00:00 UTC）。
 - **采样失败**：读不到 `mangle` 计数器时先就地重试（共 3 次、间隔 2 秒，`ensure_rules` 幂等重跑能修好被并发 reload 冲掉的规则）；仍失败才落阻断态并退出非零，等人工 `apply --unblock` 确认。
 - **检查点先行**：切换阻断或解封前先持久化目标状态（`enforced=false`），待订阅头、Xray-Core 与 Caddy 全部落地后置 `enforced=true`；未收敛状态由下次 `cdn-traffic-sync`、`apply` 或 `edit-sub` 自动补齐。
 - **跨月重置**：进入新 UTC 月份时自动清零用量并解除阻断。
 - **跨卸载续算**：`uninstall` 保留 `cdn-traffic.json`，同月重装按该检查点的 `blocked` 状态渲染配置与订阅头（熔断态验收跳过 `10086`），跨月旧检查点自动失效；未收敛态由 `cdn-traffic-sync` 补齐。
+- **检查点损坏**：`cdn-traffic.json` 不可读时，`install`、`apply`、`edit-sub` 与 `cdn-traffic-sync` 都先隔离为 `cdn-traffic.json.invalid` 并直接落阻断态（fail-closed）；`status` 只读不写盘，输出 `traffic_usage_corrupt: true`。
 
 ## 7. TCP 加速（Skyline Speeder / Zabbly / `fq`）
 
 - **统一 sysctl**：所有加速模式共用 `/etc/sysctl.d/99-easy_x.conf`。
 - **内核与队列**：运行内核低于 6.12 时自动安装 Zabbly 6.12+ LTS 内核并登记 `easy_x-skyline-setup.service` 供重启后续装；默认出口网卡根队列备份后切换为 `fq`。
-- **版本跟随**：Skyline Speeder 解析上游 `releases/latest` 标签并校验 `.sha256` 与二进制版本，`amd64` + glibc ≥ 2.34 使用预编译包，其余走源码编译。
+- **版本跟随**：Skyline Speeder 解析上游 `releases/latest` 标签并校验 `.sha256` 与二进制版本，`amd64` + glibc ≥ 2.34 使用预编译包，其余走源码编译；解包前清空目标目录并拒收符号链接/硬链接成员。
 - **状态报告**：`easy_x status --json` 输出 `skyline_status`（`active` / `pending_reboot` / `pending_activation` / `degraded`）。
 
 ## 8. 代码分层与架构门禁

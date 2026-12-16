@@ -114,6 +114,27 @@ class _PinnedHttpsHandler(urllib.request.HTTPSHandler):
             raise
 
 
+def _read_body(response: IO[bytes], *, hostname: str, deadline: float, timeout: float) -> bytes:
+    """Read a bounded response body while enforcing one overall deadline."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        if time.monotonic() > deadline:
+            # socket 级 timeout 拦不住慢速滴流，整体下载时长也要封顶；
+            # 放在读取之前，空响应体（204 / HEAD / 空 500）也不会跳过检查。
+            raise ExternalCommandError(f"https request to {hostname} exceeded {timeout:g} seconds")
+        chunk = response.read(_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > _MAX_BODY_BYTES:
+            raise ExternalCommandError(
+                f"https response from {hostname} exceeds {_MAX_BODY_BYTES} bytes"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class UrllibHttpClient:
     """HttpClient implementation built only on the standard library."""
 
@@ -146,30 +167,18 @@ class UrllibHttpClient:
                 _PinnedHttpsHandler(resolve_ip=resolve_ip, context=context, timeout=timeout),
             )
         request = urllib.request.Request(url, data=body, headers=dict(headers or {}), method=method)
+        deadline = time.monotonic() + timeout
         try:
             with opener.open(request, timeout=timeout) as response:
-                chunks: list[bytes] = []
-                total = 0
-                deadline = time.monotonic() + timeout
-                while True:
-                    chunk = response.read(_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > _MAX_BODY_BYTES:
-                        raise ExternalCommandError(
-                            f"https response from {parsed.hostname} exceeds {_MAX_BODY_BYTES} bytes"
-                        )
-                    if time.monotonic() > deadline:
-                        # socket 级 timeout 拦不住慢速滴流，整体下载时长也要封顶。
-                        raise ExternalCommandError(
-                            f"https request to {parsed.hostname} exceeded {timeout:g} seconds"
-                        )
-                    chunks.append(chunk)
                 return HttpResponse(
                     status=response.status,
                     headers=dict(response.headers.items()),
-                    body=b"".join(chunks),
+                    body=_read_body(
+                        response,
+                        hostname=parsed.hostname,
+                        deadline=deadline,
+                        timeout=timeout,
+                    ),
                     final_url=response.geturl(),
                 )
         except urllib.error.HTTPError as exc:
@@ -177,7 +186,12 @@ class UrllibHttpClient:
                 return HttpResponse(
                     status=exc.code,
                     headers=dict(exc.headers.items()) if exc.headers is not None else {},
-                    body=exc.read(_MAX_BODY_BYTES),
+                    body=_read_body(
+                        exc,
+                        hostname=parsed.hostname,
+                        deadline=deadline,
+                        timeout=timeout,
+                    ),
                     final_url=exc.geturl(),
                 )
             finally:

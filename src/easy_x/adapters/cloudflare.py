@@ -276,7 +276,17 @@ class CloudflareAdapter:
         normalized_content = (
             content.strip().rstrip(".") if record_type.upper() == "CNAME" else content
         )
-        existing = self.list_dns_records(token, zone_id, name=fqdn, record_type=record_type)
+        # 按名字取全量记录：CNAME 与同名的其他类型互斥，只看同类型会漏掉冲突，
+        # 直接 POST 只会拿到 Cloudflare 的 HTTP 400 原始报错。
+        all_records = self.list_dns_records(token, zone_id, name=fqdn)
+        record_kind = record_type.upper()
+        existing = [record for record in all_records if record.record_type.upper() == record_kind]
+        conflicts = [
+            record
+            for record in all_records
+            if record.record_type.upper() != record_kind
+            and "CNAME" in {record.record_type.upper(), record_kind}
+        ]
         if len(existing) > 1:
             raise CloudApiError(f"cloudflare returned {len(existing)} records for {fqdn}")
         payload: dict[str, object] = {
@@ -287,6 +297,22 @@ class CloudflareAdapter:
             "ttl": ttl,
             "comment": comment,
         }
+        for conflict in conflicts:
+            if confirm_takeover is None or not confirm_takeover(conflict, normalized_content):
+                raise CloudApiError(
+                    f"cloudflare 在 {fqdn} 已存在冲突类型的记录（{conflict.record_type}），"
+                    f"无法创建 {record_kind}；请在 Cloudflare 控制台删除它，"
+                    "或在交互终端重跑并在提示时选择接管"
+                )
+        for conflict in conflicts:
+            record_path = (
+                f"{self._zone_path(zone_id, '/dns_records')}/{_api_id(conflict.id, 'record id')}"
+            )
+            try:
+                self._api_json("DELETE", record_path, token=token)
+            except CloudApiError as exc:
+                if not _is_not_found(exc):
+                    raise
         if not existing:
             created, _ = self._api_json(
                 "POST", self._zone_path(zone_id, "/dns_records"), token=token, payload=payload

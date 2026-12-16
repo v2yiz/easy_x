@@ -1,6 +1,8 @@
 """Tests split from test_skyline.py."""
 
 import hashlib
+import io
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -130,6 +132,27 @@ def test_extract_lets_a_filesystem_error_through_instead_of_calling_it_corruptio
     blocked.write_bytes(b"x")
     with pytest.raises(OSError):
         skyline._extract(_source_archive(), blocked)
+
+
+def test_extract_clears_stale_files_and_refuses_link_members(tmp_path: Path) -> None:
+    skyline, _, _ = _manager(tmp_path, _healthy_host())
+    target = tmp_path / "unpack"
+    target.mkdir()
+    (target / "stale.txt").write_text("old", encoding="utf-8")
+    skyline._extract(_source_archive(), target)
+    assert not (target / "stale.txt").exists()
+    assert (target / "install.sh").exists()
+
+    for link_type in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as bundle:
+            link = tarfile.TarInfo("skyline-speeder-v0.1.0/install.sh")
+            link.type = link_type
+            link.linkname = "/etc/passwd"
+            bundle.addfile(link)
+        with pytest.raises(ExternalCommandError, match="链接成员"):
+            label = "sym" if link_type == tarfile.SYMTYPE else "lnk"
+            skyline._extract(buffer.getvalue(), tmp_path / f"links-{label}")
 
 
 def test_old_kernel_installs_zabbly_and_defers_to_a_reboot(tmp_path: Path) -> None:

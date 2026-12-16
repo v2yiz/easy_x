@@ -7,6 +7,7 @@ from typing import Literal
 
 from easy_x.domain.cdn_edges import cdn_auto_group_name, fixed_cdn_endpoints
 from easy_x.domain.constants import (
+    NODE_FP_RE,
     PRIVATE_IPV4_CIDRS,
     REALITY_PUBLIC_KEY_RE,
     REALITY_SHORT_ID_RE,
@@ -277,6 +278,9 @@ def validate_vless_path(value: str) -> str:
         raise ValidationError("vless path is invalid or has an unsupported length")
     if VLESS_PATH_RE.match(value) is None:
         raise ValidationError("vless path is invalid")
+    # Caddy 匹配 path 前会规范化请求路径：含空段（//）或 . / .. 段会让路径匹配失效。
+    if any(segment in {"", ".", ".."} for segment in value.split("/")[1:]):
+        raise ValidationError("vless path must not contain empty, '.' or '..' segments")
     return value
 
 
@@ -431,7 +435,13 @@ def validate_subscription_config(
                 raise ValidationError("node port must be 1..65535")
             uuid = validate_uuid(_node_str(entry, "uuid"))
             sni = validate_fqdn(_node_str(entry, "sni"), field_name="sni")
-            fingerprint = _node_optional_str(entry, "fp") or "chrome"
+            fingerprint_raw = _node_optional_str(entry, "fp")
+            if fingerprint_raw is None:
+                fingerprint = "chrome"
+            elif NODE_FP_RE.match(fingerprint_raw) is None:
+                raise ValidationError("node field fp is invalid")
+            else:
+                fingerprint = fingerprint_raw
             udp = _node_bool(entry, "udp", default=True)
             optional = _node_bool(entry, "optional", default=False)
             if security == "reality":

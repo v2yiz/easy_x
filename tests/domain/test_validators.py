@@ -318,11 +318,36 @@ def test_subscription_domain_conflict_rejects_cname_collisions_only() -> None:
 
 @pytest.mark.parametrize(
     "value",
-    ["/edge\n", "/edge/", "/edge extra", '/edge"x', "/edge\\x", "/edge#x", "/edge?x", "/", ""],
+    [
+        "/edge\n",
+        "/edge/",
+        "/edge extra",
+        '/edge"x',
+        "/edge\\x",
+        "/edge#x",
+        "/edge?x",
+        "/",
+        "",
+    ],
 )
 def test_validate_vless_path_rejects_trailing_slash_specials_and_newlines(value: str) -> None:
     with pytest.raises(ValidationError):
         validate_vless_path(value)
+
+
+@pytest.mark.parametrize("value", ["//ws", "/a//b", "/a/../b", "/a/./b", "/a/.", "/a/.."])
+def test_validate_vless_path_rejects_empty_dot_and_parent_segments(value: str) -> None:
+    # Caddy 匹配 path 前会规范化请求路径：这些段会让代理流量无法命中 @easy_x_vless。
+    with pytest.raises(ValidationError, match="segments"):
+        validate_vless_path(value)
+
+
+def test_validate_subscription_config_rejects_a_malformed_fingerprint() -> None:
+    for fingerprint in ("bad fp", "x" * 65, "chr(1)"):
+        config, node = _subscription_with_node(0)
+        node["fp"] = fingerprint
+        with pytest.raises(ValidationError, match="fp"):
+            validate_subscription_config(config)
 
 
 def test_validate_vless_path_enforces_the_length_window() -> None:

@@ -11,7 +11,7 @@
 
 ```bash
 easy_x upgrade               # 跟随 main 分支
-easy_x upgrade --ref v0.38.1 # 锁定到指定发版 tag
+easy_x upgrade --ref v0.38.2 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `easy_x apply` 或 `easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐时，执行 `easy_x apply-cloud` 会自动安装或跟随最新官方 AWS CLI v2 并校验版本，补齐 IAM 权限后即可收敛）。
@@ -112,8 +112,8 @@ easy_x apply-cloud
 
 | 单元 | 作用 |
 | :--- | :--- |
-| `easy_x-xray.service` | Xray-Core 代理核心（`/etc/easy_x/xray/config.json`） |
-| `easy_x-caddy.service` | Caddy 订阅、回源与伪装站（`/etc/easy_x/caddy/Caddyfile`） |
+| `easy_x-xray.service` | Xray-Core 代理核心（`/etc/easy_x/xray/config.json`；带 `LimitNOFILE=65535`、`NoNewPrivileges=yes`、`PrivateTmp=yes`） |
+| `easy_x-caddy.service` | Caddy 订阅、回源与伪装站（`/etc/easy_x/caddy/Caddyfile`；同带上述三项加固指令） |
 | `easy_x-probe-log.service` | 开机重建 `GFW_CHK:` iptables `LOG` 规则 |
 | `easy_x-skyline-setup.service` | 跨内核重启后自动触发 `easy_x tcp-resume`（完成后自清理） |
 | `easy_x-certbot-renew.timer` | 每周触发 `easy_x-certbot-renew.service` 执行证书续期 |
@@ -122,6 +122,8 @@ easy_x apply-cloud
 | `easy_x-reboot.timer` | （可选）每日定时触发 `easy_x-reboot.service` 重启主机 |
 
 （启用 Skyline 时还会注册上游 `skyline-speederd.service` 与 `skyline-speeder-enable.service`。）
+
+新装以及每次 `easy_x apply` 都会重写 `easy_x-xray.service` / `easy_x-caddy.service` 并执行 `daemon-reload`，存量节点升级后执行 `easy_x apply` 即可收敛上述加固指令。
 
 实时查看日志：
 
@@ -219,11 +221,11 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 | **SSH 无法连接** | 核对 `/var/lib/easy_x/host-init.json`（或 `/etc/ssh/sshd_config.d/99-easy_x-port.conf`）中的 `ssh_port`、云安全组放行与 `fail2ban-client status sshd`；应急时通过云控制台 VNC 执行 `ufw allow <旧端口>/tcp comment easy_x-managed && systemctl restart ssh`。 |
 | **安装后加速未生效** | 执行 `reboot` 完成首次重启，重启后运行 `easy_x status` 复核。 |
 | **安装中断有残留** | 执行 `easy_x cleanup-partial --yes` 清理本机残留，并按提示用 `easy_x purge-cloud` 清理云端资源。部分失败（退出码 `8`）后 `install-progress.json` 已删除，**不能重跑** `cleanup-partial`（重跑必报 `StateError`、退出码 `4`），需按输出里的失败步骤手工清理；云端残留用 `easy_x purge-cloud` 清理。 |
-| **DNS 记录归属冲突** | 在交互终端重跑 `install` 或 `apply-cloud`，按提示选择接管该记录，或在 Cloudflare 控制台清理旧记录。 |
+| **DNS 记录归属冲突** | 在交互终端重跑 `install` 或 `apply-cloud`，按提示选择接管该记录（含 CNAME 与同名其他类型的互斥记录），或在 Cloudflare 控制台清理旧记录。 |
 | **`command not found`** | 重新运行一次 `bootstrap.sh` 重建 `/usr/local/bin/easy_x`。 |
 | **`systemctl` 超时** | 执行 `systemctl status <unit>` 与 `journalctl -u <unit> -n 50` 定位卡点，服务恢复后重跑 `easy_x apply`。 |
 | **CloudFront 返回 502** | 检查安全组 TCP `443` 放行，执行 `easy_x renew-cert` 核对源站证书。 |
-| **CDN 回源返回 503** | 触发本机月度流量熔断，执行 `easy_x status --json` 查看 `traffic_usage`（`used_bytes`、`blocked`、`enforced`；`null` 表示尚未采样）与 `state.cdn_traffic_protection_gb` 配额（文本模式仅输出已用字节，完整字段通过 `--json` 查看）。`enforced: false` 时执行 `easy_x cdn-traffic-sync` 或 `easy_x apply` 收敛，日常先切换至直连节点。 |
+| **CDN 回源返回 503** | 触发本机月度流量熔断，执行 `easy_x status --json` 查看 `traffic_usage`（`used_bytes`、`blocked`、`enforced`；`null` 表示尚未采样或检查点损坏，后者由 `traffic_usage_corrupt: true` 标出并在文本模式提示）与 `state.cdn_traffic_protection_gb` 配额（文本模式仅输出已用字节，完整字段通过 `--json` 查看）。`enforced: false` 或 `traffic_usage_corrupt: true` 时执行 `easy_x cdn-traffic-sync` 或 `easy_x apply` 收敛，日常先切换至直连节点。 |
 | **模式 2 / 模式 4 CDN 连不上** | 核对 Cloudflare SSL/TLS 为 `Full (strict)` 与 Network → gRPC 开关已开启，执行 `easy_x apply-cloud` 重建 Transform Rule 并用 `journalctl -u easy_x-xray -n 50` 检查 `10086` 监听；服务端配置语法可用 `/etc/easy_x/xray/xray run -test -c /etc/easy_x/xray/config.json` 自检。模式 2 若出现 Cloudflare `522`，可执行 `curl -fsSL https://www.cloudflare.com/ips-v4` 与 `ufw status numbered` 对照核查回源段是否完整（回源段常量内置于包内，随 `easy_x upgrade` 刷新，升级后执行 `easy_x apply` 即可自动收敛）；若两侧清单一致仍 `522`，执行 `journalctl -k --since -15min | grep -o 'GFW_CHK:.*SRC=[0-9.]*'` 核对实测回源 IP（规则按源限速、每源 `10/min`，各来源独立计数），若 `SRC` 落在官方 `ips-v4` 清单之外（如 Cloudflare 中国网络合作方线路），需改用直连拓扑（模式 1 / 4）或自建直连节点（模式 2 订阅仅含 CDN 节点）；日志为空时再用 `tcpdump -ni any 'tcp[tcpflags] & tcp-syn != 0 and dst port 443'` 或 `dmesg | grep 'UFW BLOCK'` 交叉确认。若 `apply` 报未受管 `443` 冲突（含目标地址限定或网卡限定的放行、覆盖整段回源段的超网 `DENY`）、`UFW 未启用`、`白名单回读校验失败` 或 `无法识别 ufw status numbered 状态头`，请清理手工规则、核对 `ufw status numbered`（端口判定针对显式端口规则，app profile 如 `Nginx Full` 需人工核对；白名单仅认全局放行规则，对 `on eth1` 或 `to <ip>` 限定规则，来源属于回源段时补写全局规则并保留原规则，来源在白名单外时按冲突报错）或先执行 `easy_x init --force`（或 `ufw --force enable`）后重跑 `easy_x apply`；应急全网放行可执行 `ufw allow 443/tcp comment easy_x-managed`（下次 `easy_x apply` 自动收敛回白名单）。 |
 | **Reality 直连回落伪装站** | 核对服务端与客户端时间同步（`timedatectl status`），保持两端时钟偏差在 2 分钟内。 |
 | **订阅返回 403 / 404** | 403 核对 Token，404 核对路径（`/subscribe` 或 `/sub`），执行 `easy_x show` 获取正确链接。 |

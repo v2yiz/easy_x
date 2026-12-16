@@ -152,6 +152,8 @@ def test_state_direct_construction_enforces_invariants() -> None:
         dataclasses.replace(state, scheduled_reboot_enabled=True)
     with pytest.raises(StateError):
         dataclasses.replace(state, schema_version=1)
+    with pytest.raises(StateError, match="CDN proxy group name"):
+        dataclasses.replace(state, direct_node_name="edge-自动选优")
 
 
 def test_state_direct_construction_strips_local_node_names() -> None:

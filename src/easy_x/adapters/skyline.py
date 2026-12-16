@@ -434,10 +434,21 @@ class SkylineManager:
                 listed = bundle.getmembers()
                 for member in listed:
                     safe_archive_path(member.name)
+                    if member.issym() or member.islnk():
+                        raise ExternalCommandError(
+                            f"Skyline Speeder 归档包含链接成员：{member.name}"
+                        )
+                    if not (member.isfile() or member.isdir()):
+                        raise ExternalCommandError(
+                            f"Skyline Speeder 归档包含非普通文件成员：{member.name}"
+                        )
                 members = [member for member in listed if member.isfile()]
                 paths = [safe_archive_path(member.name) for member in members]
                 prefixes = {path.parts[0] for path in paths}
                 strip = len(prefixes) == 1 and all(len(path.parts) > 1 for path in paths)
+                if self._fs.exists(target):
+                    # 旧版本残留文件不能带进新解包目录：先整体清掉再写入本次成员。
+                    self._fs.remove_tree(target)
                 for member, path in zip(members, paths, strict=True):
                     handle = bundle.extractfile(member)
                     if handle is None:

@@ -46,6 +46,7 @@ class SystemdManager:
         condition_path_exists: Sequence[str] | str | None = None,
         runtime_directory: str | None = None,
         timeout_stop_sec: int | None = None,
+        hardened: bool = False,
     ) -> str:
         lines = ["[Unit]", f"Description={_single_line(description, 'Description')}"]
         conditions = (
@@ -74,6 +75,12 @@ class SystemdManager:
             if timeout_stop_sec <= 0:
                 raise ValidationError("systemd TimeoutStopSec must be positive")
             lines.append(f"TimeoutStopSec={timeout_stop_sec}")
+        if hardened:
+            lines += [
+                "LimitNOFILE=65535",
+                "NoNewPrivileges=yes",
+                "PrivateTmp=yes",
+            ]
         lines += [
             "",
             "[Install]",

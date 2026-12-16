@@ -39,6 +39,21 @@ from tests.workflows.support import (
 )
 
 
+def test_apply_local_converges_hardened_core_service_units(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    for unit in ("easy_x-xray.service", "easy_x-caddy.service"):
+        (host.paths.systemd_dir / unit).write_text("[Unit]\nDescription=legacy\n", encoding="utf-8")
+
+    lifecycle.apply_local(host.container)
+
+    for unit in ("easy_x-xray.service", "easy_x-caddy.service"):
+        content = (host.paths.systemd_dir / unit).read_text(encoding="utf-8")
+        assert "LimitNOFILE=65535" in content
+        assert "NoNewPrivileges=yes" in content
+        assert "PrivateTmp=yes" in content
+
+
 def test_apply_local_never_calls_the_cloud(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFLARE)
@@ -151,6 +166,35 @@ def test_edit_subscription_keeps_a_steady_traffic_block(tmp_path: Path) -> None:
     assert (
         host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service") == reloads_before
     )
+
+
+def test_edit_subscription_fails_closed_on_a_corrupt_traffic_checkpoint(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.paths.traffic_state_file.write_text("{truncated", encoding="utf-8")
+
+    lifecycle.edit_subscription(host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []})
+
+    assert host.paths.traffic_state_file.with_name("cdn-traffic.json.invalid").exists()
+    usage = traffic_guard.read_traffic_usage(host.container)
+    assert usage is not None and usage.blocked and usage.enforced
+    assert _caddy_is_blocked(host)
+    assert _xray_tags(host) == ["vless-reality-in"]
+
+
+def test_status_reports_a_corrupt_traffic_checkpoint_without_mutating_it(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    host.paths.traffic_state_file.write_text("{truncated", encoding="utf-8")
+
+    status = lifecycle.get_status(host.container)
+
+    assert status.traffic_usage is None
+    assert status.traffic_usage_corrupt is True
+    assert host.paths.traffic_state_file.read_text(encoding="utf-8") == "{truncated"
+    assert not host.paths.traffic_state_file.with_name("cdn-traffic.json.invalid").exists()
 
 
 def test_edit_subscription_completes_a_pending_unblock(tmp_path: Path) -> None:

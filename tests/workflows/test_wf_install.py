@@ -33,6 +33,7 @@ from easy_x.workflows import (
     host_init,
     install,
     lifecycle,
+    traffic_guard,
     uninstall,
 )
 from easy_x.workflows.journal import APPLICATION_STEP_ORDER
@@ -50,6 +51,7 @@ from tests.workflows.support import (
     _request,
     _Skyline,
     _subscription_products,
+    _xray_tags,
 )
 
 
@@ -153,6 +155,23 @@ def test_install_blocks_an_over_limit_checkpoint_without_the_flag(tmp_path: Path
 
     assert _caddy_is_blocked(host)
     assert any("熔断态发布" in warning for warning in result.warnings)
+
+
+def test_install_fails_closed_on_a_corrupt_traffic_checkpoint(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    host.paths.traffic_state_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.traffic_state_file.write_text("{truncated", encoding="utf-8")
+
+    result = _install(host, ProtocolId.REALITY_CLOUDFRONT)
+
+    # 损坏的检查点必须立即隔离并按熔断态安装，不能留给 15 秒后的采样去补救。
+    quarantined = host.paths.traffic_state_file.with_name("cdn-traffic.json.invalid")
+    assert quarantined.read_text(encoding="utf-8") == "{truncated"
+    usage = traffic_guard.read_traffic_usage(host.container)
+    assert usage is not None and usage.blocked and not usage.enforced
+    assert _caddy_is_blocked(host)
+    assert _xray_tags(host) == ["vless-reality-in"]
+    assert any("流量检查点已损坏" in warning for warning in result.warnings)
 
 
 def test_install_ignores_a_traffic_checkpoint_from_another_month(tmp_path: Path) -> None:

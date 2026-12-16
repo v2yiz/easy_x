@@ -9,9 +9,10 @@ from pathlib import Path
 import pytest
 
 from easy_x.adapters.host_init import restore_managed_ports
-from easy_x.cli.app import main
+from easy_x.cli.app import _confirm_dns_takeover, main
 from easy_x.cli.prompts import StdioPromptIO, prompt_grub_pc
 from easy_x.domain.constants import (
+    CF_MANAGED_COMMENT,
     CLOUDFLARE_FIXED_EDGE_ENDPOINTS,
     CLOUDFRONT_FIXED_EDGE_ENDPOINTS,
 )
@@ -19,6 +20,7 @@ from easy_x.domain.errors import UserInputError
 from easy_x.domain.models import (
     SecretStr,
 )
+from easy_x.ports.cloud import DnsRecord
 from tests.cli.support import (
     _AWS_KEY,
     _AWS_SECRET,
@@ -156,6 +158,37 @@ def test_install_asks_before_taking_over_a_foreign_dns_record(
     assert host.paths.state_file.exists() is (expected_code == 0)
     if expected_code != 0:
         assert "不属于 easy_x" in json.loads(out)["error"]
+
+
+def test_confirm_dns_takeover_wording_distinguishes_owned_cross_type_records() -> None:
+    owned = DnsRecord(
+        id="rec-1",
+        record_type="CNAME",
+        name="node.example.com",
+        content="target.example.net",
+        proxied=False,
+        ttl=1,
+        comment=CF_MANAGED_COMMENT,
+    )
+    io = _FakeIO(tty=True, lines=["y"])
+    assert _confirm_dns_takeover(io, owned, "203.0.113.10") is True
+    message = io.written[0]
+    assert "是 easy_x 自有记录" in message
+    assert "不属于 easy_x" not in message
+    assert "接管并覆盖为 203.0.113.10" in message
+
+    foreign = DnsRecord(
+        id="rec-2",
+        record_type="CNAME",
+        name="node.example.com",
+        content="target.example.net",
+        proxied=False,
+        ttl=1,
+        comment="user-note",
+    )
+    io = _FakeIO(tty=True, lines=["n"])
+    assert _confirm_dns_takeover(io, foreign, "203.0.113.10") is False
+    assert "不属于 easy_x" in io.written[0]
 
 
 def test_install_requires_a_terminal(tmp_path: Path) -> None:

@@ -51,7 +51,7 @@ from easy_x.workflows._common import (
     read_camouflage_manifest,
     require_ssl_strict,
 )
-from easy_x.workflows.container import CADDY_UNIT, ServiceContainer
+from easy_x.workflows.container import CADDY_UNIT, ServiceContainer, ensure_core_service_units
 from easy_x.workflows.host_init import run_init
 from easy_x.workflows.journal import InstallJournal
 from easy_x.workflows.rulesets import ensure_rule_set_refresh_units, refresh_rule_sets
@@ -61,10 +61,13 @@ from easy_x.workflows.subscription_txn import (
     publish_subscription_transaction,
 )
 from easy_x.workflows.traffic_guard import (
+    TRAFFIC_USAGE_SCHEMA_VERSION,
     TrafficUsage,
     ensure_sampling_units,
     limit_bytes_for,
+    quarantine_traffic_usage,
     read_traffic_usage,
+    save_traffic_usage,
     seed_userinfo,
     write_userinfo,
 )
@@ -717,14 +720,28 @@ def run_install(
             # 卸载会保留 cdn-traffic.json（同月重装继续计量），所以新装必须继承检查点：
             # 否则运行时会放行、订阅头却写着额度耗尽，形成 fail-open 的不一致态。
             traffic_usage: TrafficUsage | None = None
+            traffic_corrupt = False
             if spec.traffic_guard:
                 try:
                     traffic_usage = read_traffic_usage(container)
                 except StateError:
-                    # 损坏的检查点不拦住安装：cdn-traffic-sync 会备份并按熔断处理。
+                    # 损坏的检查点不能静默按 0 重计：立即隔离并落阻断态检查点，
+                    # 与 apply_local / sync_cdn_traffic 的 fail-closed 语义一致。
+                    quarantine_traffic_usage(container)
+                    traffic_corrupt = True
+                    traffic_usage = TrafficUsage(
+                        TRAFFIC_USAGE_SCHEMA_VERSION,
+                        container.clock.now_utc().strftime("%Y-%m"),
+                        0,
+                        0,
+                        0,
+                        True,
+                        False,
+                    )
+                    save_traffic_usage(container, traffic_usage)
                     local_warnings.append(
-                        "现有流量检查点不可读，本次安装不继承计量；"
-                        "cdn-traffic-sync 会备份该文件并按熔断处理"
+                        "现有流量检查点已损坏并备份为 cdn-traffic.json.invalid，"
+                        "本次安装按熔断态发布，次月 1 日 UTC 自动恢复"
                     )
                 if (
                     traffic_usage is not None
@@ -738,38 +755,14 @@ def run_install(
             blocked = traffic_usage is not None and (
                 traffic_usage.blocked or traffic_usage.used_bytes >= limit_bytes
             )
-            if traffic_usage is not None and blocked:
+            if traffic_usage is not None and blocked and not traffic_corrupt:
                 local_warnings.append(
                     f"本机保留了本月流量计量（已用 {traffic_usage.used_bytes / 1024**3:.1f} GiB，"
                     f"上限 {limit_bytes / 1024**3:.0f} GiB）："
                     "本次安装按熔断态发布，次月 1 日 UTC 自动恢复"
                 )
             container.write_proxy_config(state, blocked=blocked)
-            container.systemd.install_units(
-                (
-                    (
-                        container.proxy_unit(state),
-                        container.systemd.render_service_unit(
-                            description="easy_x xray",
-                            exec_start=f"{paths.xray_bin} run -c {paths.xray_config}",
-                        ),
-                    ),
-                    (
-                        CADDY_UNIT,
-                        container.systemd.render_service_unit(
-                            description="easy_x caddy",
-                            exec_start=(
-                                f"{paths.caddy_bin} run --config {paths.caddy_config} "
-                                "--adapter caddyfile"
-                            ),
-                            runtime_directory="easy_x-caddy",
-                            # Caddy 优雅关闭会等在途长流，而 Caddyfile 为了让这些流
-                            # 不被掐已关掉空闲超时：不给上限就得等 systemd 的 90 秒 SIGKILL。
-                            timeout_stop_sec=15,
-                        ),
-                    ),
-                )
-            )
+            ensure_core_service_units(container, state)
             proxy_unit = container.proxy_unit(state)
             if container.systemd.is_active(proxy_unit):
                 container.systemd.enable(proxy_unit)
