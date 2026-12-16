@@ -473,7 +473,8 @@ rule-providers:
         path: ./ruleset/geosite-apple-cn.mrs
         interval: 604800
         size-limit: 1048576
-    # 国内域名长尾（含非 .cn 顶级域名）；上游 MRS 约 0.5 MiB，size-limit 限制下载字节数，留 8 MiB 余量；冷启动失败时回退内联集合。
+    # 国内域名长尾（含非 .cn 顶级域名）；上游 MRS 约 0.5 MiB，但 FlClash/Concord 把 size-limit
+    # 同时用作 MRS 解压窗口上限，其 zstd 窗口为 8 MiB，故不能按压缩体积收紧；冷启动失败回退内联集合。
     geosite-cn:
         type: http
         behavior: domain
@@ -513,6 +514,7 @@ rule-providers:
         size-limit: 1048576
     # anti-AD 官方去广告域名 MRS：主路由在 captive-portal / QUIC 前置规则之后、
     # PROXY/DIRECT 域名分流之前 REJECT；与其重叠的旧直连域名已删除。7 天更新一次。
+    # size-limit 取 8 MiB（同 geosite-cn），覆盖上游 zstd 帧的 8 MiB 解压窗口。
     ads-antiad:
         type: http
         behavior: domain
@@ -521,7 +523,7 @@ rule-providers:
         url: 'https://anti-ad.net/mihomo.mrs'
         path: ./ruleset/ads-antiad.mrs
         interval: 604800
-        size-limit: 2097152
+        size-limit: 8388608
 
 rules:
     - 'RULE-SET,private-fallback,DIRECT'

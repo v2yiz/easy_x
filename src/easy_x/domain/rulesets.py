@@ -63,10 +63,11 @@ REMOTE_RULESETS: tuple[RemoteRuleSet, ...] = (
         size_limit=1048576,
     ),
     # anti-AD 官方去广告域名 MRS（约 10 万条 '+.' 后缀）。主路由把它前置 REJECT，
-    # 与广告集重叠的旧直连域名已删除；2 MiB 上限留出约一倍增长余量。
+    # 与广告集重叠的旧直连域名已删除。size-limit 同时是 FlClash/Concord 的 MRS
+    # 解压窗口上限；上游 zstd 帧窗口为 8 MiB（同 geosite-cn），不能按压缩体积收紧。
     RemoteRuleSet(
         name="ads-antiad",
         url=_ANTI_AD_MRS,
-        size_limit=2097152,
+        size_limit=8388608,
     ),
 )

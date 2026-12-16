@@ -64,6 +64,7 @@
   3. 客户端“重启”不保证重新下载：有本地缓存时先用缓存，超过 7 天才会后台刷新。可在客户端手动更新规则集，或等 Mihomo 自动重试。
   4. `geoip-cn` 仍带 `no-resolve`，只覆盖 IPv4 字面量或已解析地址；fake-ip 的域名连接必须由 `geosite-cn` 或内联 `direct-services` 命中。之前踩到的域名中，未被 `ads-antiad` 覆盖的已加入 `direct-services`，若还有漏网国内域名可继续补这类内联规则。
 - **广告拦截**：Mihomo 订阅内置 anti-AD 去广告域名集，在本地/认证门户与 QUIC 前置拒绝之后、PROXY/DIRECT 域名分流之前直接 `REJECT`；与去广告集重叠的旧直连域名已删除。`gvt2.com` 作为 Google Play 连通性监测/诊断域保留原有 `PROXY` 分流。若某个域名仍需要放行，应在其前增加精确放行规则，不要改回 `direct-services`。
+- **FlClash 报 `ads-antiad: length limit exceeded`**：FlClash 的 Concord 内核把 `size-limit` 同时用作 MRS 解压窗口上限。`ads-antiad` 的上游 zstd 帧窗口为 8 MiB，不能按压缩后的 0.85 MiB 收紧；0.38.1 起与 `geosite-cn` 一样设为 8 MiB。
 - **订阅正常但无法连接**：
   1. 确认内核版本（Mihomo ≥ 1.19.23）并开启证书校验。
   2. 确认设备已开启系统自动网络校时（Reality 直连要求两端时钟偏差在 2 分钟内）。

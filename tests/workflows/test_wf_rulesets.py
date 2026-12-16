@@ -160,7 +160,7 @@ def test_refresh_rule_sets_rejects_oversize_payload(tmp_path) -> None:
 
 def test_refresh_rule_sets_enforces_per_set_size_limit(tmp_path) -> None:
     host = _Host(tmp_path)
-    # 总长 1 MiB + 1：1 MiB 上限的规则集必须拒绝，8 MiB 的 geosite-cn 与 2 MiB 的
+    # 总长 1 MiB + 1：1 MiB 上限的规则集必须拒绝，8 MiB 的 geosite-cn 与
     # ads-antiad 通过。
     one_mib_plus_one = 1048576 + 1
     host.http.ruleset_body = _MAGIC + b"x" * (one_mib_plus_one - len(_MAGIC))
@@ -181,12 +181,24 @@ def test_refresh_rule_sets_enforces_per_set_size_limit(tmp_path) -> None:
     assert result.updated == tuple(r.name for r in REMOTE_RULESETS)
     assert result.failed == ()
 
-    # 2 MiB + 1：2 MiB 上限的 ads-antiad 超限被拒，只有 8 MiB 的 geosite-cn 通过。
-    two_mib_plus_one = 2 * 1048576 + 1
-    host.http.ruleset_body = _MAGIC + b"x" * (two_mib_plus_one - len(_MAGIC))
+    # 8 MiB 恰好是 geosite-cn 与 ads-antiad 的上界，必须接受。
+    eight_mib = 8 * 1048576
+    host.http.ruleset_body = _MAGIC + b"x" * (eight_mib - len(_MAGIC))
     result = rulesets.refresh_rule_sets(host.container)
-    assert result.updated == ("geosite-cn",)
+    assert result.updated == tuple(r.name for r in REMOTE_RULESETS if r.size_limit >= eight_mib)
     assert {name for name, _ in result.failed} == {
-        r.name for r in REMOTE_RULESETS if r.size_limit < two_mib_plus_one
+        r.name for r in REMOTE_RULESETS if r.size_limit < eight_mib
     }
-    assert "ads-antiad" in {name for name, _ in result.failed}
+
+    # 8 MiB + 1：两个 8 MiB 规则集都超限（FlClash/Concord 的 MRS 解压窗口也是这个上限）。
+    host.http.ruleset_body = _MAGIC + b"x" * (eight_mib + 1 - len(_MAGIC))
+    result = rulesets.refresh_rule_sets(host.container)
+    assert result.updated == ()
+    assert {name for name, _ in result.failed} == {r.name for r in REMOTE_RULESETS}
+
+
+def test_ads_antiad_size_limit_covers_upstream_mrs_zstd_window() -> None:
+    # FlClash/Concord 同时把 size-limit 用作 MRS 解压窗口上限；anti-AD 上游帧窗口
+    # 为 8 MiB（与 geosite-cn 相同），不能按 0.85 MiB 的压缩体积收紧到 2 MiB。
+    limits = {r.name: r.size_limit for r in REMOTE_RULESETS}
+    assert limits["ads-antiad"] == limits["geosite-cn"] == 8 * 1048576
