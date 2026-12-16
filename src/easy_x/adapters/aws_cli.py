@@ -70,14 +70,11 @@ def verify_aws_cli_version(runner: CommandRunner) -> str:
         )
     match = _AWS_CLI_VERSION_RE.search(output)
     if match is None:
-        raise CloudApiError(
-            f"无法识别 AWS CLI 版本（需要 v2 >= {_MINIMUM_TEXT}）：{_tail(result)}"
-        )
+        raise CloudApiError(f"无法识别 AWS CLI 版本（需要 v2 >= {_MINIMUM_TEXT}）：{_tail(result)}")
     parsed = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
     if parsed < AWS_CLI_MIN_VERSION:
         raise CloudApiError(
-            f"模式 3 Flat-Rate Free 套餐需要 AWS CLI v2 >= {_MINIMUM_TEXT}，"
-            f"当前为 {match.group(0)}"
+            f"模式 3 Flat-Rate Free 套餐需要 AWS CLI v2 >= {_MINIMUM_TEXT}，当前为 {match.group(0)}"
         )
     return match.group(0)
 
@@ -126,9 +123,7 @@ def ensure_aws_cli(
         missing = [package for package in _DEPENDENCY_PACKAGES if package not in installed]
         if missing:
             notify(f"开始：安装 AWS CLI 依赖（{'、'.join(missing)}）")
-            updated = _run(
-                runner, ["apt-get", *_APT_LOCK, "update"], timeout=600.0, env=_APT_ENV
-            )
+            updated = _run(runner, ["apt-get", *_APT_LOCK, "update"], timeout=600.0, env=_APT_ENV)
             if updated.returncode != 0:
                 raise CloudApiError(f"apt-get update 失败：{_tail(updated)}")
             installed_packages = _run(
@@ -316,9 +311,7 @@ def ensure_aws_cli(
         try:
             current = verify_aws_cli_version(runner)
         except CloudApiError as recheck:
-            raise CloudApiError(
-                f"AWS CLI 跟随最新失败（{exc}），复核也失败（{recheck}）"
-            ) from None
+            raise CloudApiError(f"AWS CLI 跟随最新失败（{exc}），复核也失败（{recheck}）") from None
         notify(f"已跳过：AWS CLI 跟随最新失败（{exc}），当前 {current} 仍满足下限")
         return current
     try:

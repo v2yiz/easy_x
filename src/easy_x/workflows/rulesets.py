@@ -46,9 +46,7 @@ def refresh_rule_sets(container: ServiceContainer) -> RuleSetRefreshResult:
                 raise ExternalCommandError("超过模板 size-limit")
             if not response.body.startswith(_ZSTD_MAGIC):
                 raise ExternalCommandError("响应不是 zstd MRS")
-            container.fs.write_atomic(
-                directory / f"{ruleset.name}.mrs", response.body, mode=0o644
-            )
+            container.fs.write_atomic(directory / f"{ruleset.name}.mrs", response.body, mode=0o644)
             updated.append(ruleset.name)
         except (EasyXError, OSError) as exc:
             failed.append((ruleset.name, str(exc)))

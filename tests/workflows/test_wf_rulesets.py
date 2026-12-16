@@ -34,9 +34,7 @@ def test_install_mirrors_rule_sets_and_enables_daily_refresh(tmp_path) -> None:
         encoding="utf-8"
     )
     assert "refresh-rulesets" in service
-    timer = (host.paths.systemd_dir / "easy_x-ruleset-refresh.timer").read_text(
-        encoding="utf-8"
-    )
+    timer = (host.paths.systemd_dir / "easy_x-ruleset-refresh.timer").read_text(encoding="utf-8")
     assert "OnCalendar=daily" in timer
     assert "OnBootSec=2min" in timer
     assert "RandomizedDelaySec=1h" in timer
@@ -114,9 +112,7 @@ def test_refresh_rulesets_cli_reports_success_and_failure(tmp_path) -> None:
     assert code == 5
     payload = json.loads(out.getvalue())
     assert payload["updated"] == []
-    assert {entry["name"] for entry in payload["failed"]} == {
-        r.name for r in REMOTE_RULESETS
-    }
+    assert {entry["name"] for entry in payload["failed"]} == {r.name for r in REMOTE_RULESETS}
 
 
 def test_remote_rulesets_size_limits_match_mihomo_template() -> None:

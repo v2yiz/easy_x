@@ -55,6 +55,7 @@ _GRUB_PC_SKIP_WARNING = (
     "内核升级仍会 update-grub）；要补写引导器请执行 sudo dpkg-reconfigure grub-pc"
 )
 
+
 def sshd_owned_ports(listing: str) -> set[int]:
     """Ports ``ss -ltnp`` attributes to sshd itself.
 
@@ -252,11 +253,11 @@ class HostInitializer:
                     if device is None
                     else f"grub-pc grub-pc/install_devices multiselect {device}\n".encode()
                 )
-                self._runner.run(
-                    ["debconf-set-selections"], env=_APT_ENV, input_data=preseed
-                )
-                warning = _GRUB_PC_SKIP_WARNING if device is None else (
-                    f"grub-pc 引导器已按你的选择写入 {device}"
+                self._runner.run(["debconf-set-selections"], env=_APT_ENV, input_data=preseed)
+                warning = (
+                    _GRUB_PC_SKIP_WARNING
+                    if device is None
+                    else (f"grub-pc 引导器已按你的选择写入 {device}")
                 )
             self._runner.run(["dpkg", "--configure", "-a"], env=_APT_ENV, timeout=timeout)
             result = self._runner.run(argv, env=_APT_ENV, timeout=timeout)
@@ -300,14 +301,9 @@ class HostInitializer:
         swaps = self._fs.read_text(_SWAPS_FILE) if self._fs.exists(_SWAPS_FILE) else ""
         if total_mb <= 1024 and len(swaps.splitlines()) < 2:
             raise ConfigError("低内存主机没有已激活的 swap")
-        tuning = (
-            self._fs.read_text(self._sysctl_file) if self._fs.exists(self._sysctl_file) else ""
-        )
+        tuning = self._fs.read_text(self._sysctl_file) if self._fs.exists(self._sysctl_file) else ""
         expected = {
-            name: value
-            for name, value in (
-                line.split(" = ", 1) for line in TCP_TUNING_SETTINGS
-            )
+            name: value for name, value in (line.split(" = ", 1) for line in TCP_TUNING_SETTINGS)
         }
         if marker.tcp_acceleration == "bbr":
             expected["net.ipv4.tcp_congestion_control"] = "bbr"
@@ -353,9 +349,11 @@ class HostInitializer:
         that only ``--force`` can fix: the marker is the source of truth, the drop-in and
         sshd follow it.
         """
-        drop_in = self._fs.read_text(self._sshd_dropin_file) if self._fs.exists(
-            self._sshd_dropin_file
-        ) else None
+        drop_in = (
+            self._fs.read_text(self._sshd_dropin_file)
+            if self._fs.exists(self._sshd_dropin_file)
+            else None
+        )
         if marker.ssh_port is not None and marker.ssh_port not in ssh_ports:
             raise ConfigError(f"sshd 未监听初始化端口 {marker.ssh_port}")
         if marker.ssh_port is None and drop_in is not None:
@@ -377,9 +375,7 @@ class HostInitializer:
                     "却没有登记端口；请执行 sudo easy_x init --force 修复"
                 )
             return
-        stray = sorted(
-            {int(entry) for entry in _PORT_LINE_RE.findall(config)} - {marker.ssh_port}
-        )
+        stray = sorted({int(entry) for entry in _PORT_LINE_RE.findall(config)} - {marker.ssh_port})
         if stray:
             raise ConfigError(
                 f"服务器初始化校验失败：主配置里还有未注释的 Port "
@@ -405,22 +401,16 @@ class HostInitializer:
         before = self._sshd_bound_ports() or self._sshd_configured_ports()
         reloaded = False
         try:
-            self._fs.write_atomic(
-                self._sshd_dropin_file, f"Port {port}\n".encode(), mode=0o644
-            )
+            self._fs.write_atomic(self._sshd_dropin_file, f"Port {port}\n".encode(), mode=0o644)
             config = self._read_config_text()
             commented: tuple[int, ...] = ()
             if config is not None:
                 updated, commented = comment_foreign_ports(config, port)
                 if updated != config:
-                    self._fs.write_atomic(
-                        self._sshd_config_file, updated.encode(), mode=0o644
-                    )
+                    self._fs.write_atomic(self._sshd_config_file, updated.encode(), mode=0o644)
             syntax = self._runner.run(["sshd", "-t"])
             if syntax.returncode != 0:
-                detail = (syntax.stderr or syntax.stdout).strip() or (
-                    f"退出码 {syntax.returncode}"
-                )
+                detail = (syntax.stderr or syntax.stdout).strip() or (f"退出码 {syntax.returncode}")
                 raise ExternalCommandError(f"sshd -t 拒绝了配置：{detail}")
             configured = self._sshd_configured_ports()
             if configured != {port}:
@@ -432,9 +422,7 @@ class HostInitializer:
                 )
             run_checked(self._runner, ["systemctl", "reload", _SSH_UNIT])
             reloaded = True
-            self._confirm_listening(
-                {port}, leaving=(before | set(commented)) - {port}, target=port
-            )
+            self._confirm_listening({port}, leaving=(before | set(commented)) - {port}, target=port)
         except (ExternalCommandError, OSError, UnicodeDecodeError):
             self._restore_files(previous_drop_in, previous_config)
             if reloaded:
@@ -458,23 +446,19 @@ class HostInitializer:
             if previous_drop_in_text is not None
             else set()
         )
-        managed = (
-            {int(entry) for entry in _PORT_LINE_RE.findall(config or "")} - base_ports
-        ) | (dropped - base_ports)
+        managed = ({int(entry) for entry in _PORT_LINE_RE.findall(config or "")} - base_ports) | (
+            dropped - base_ports
+        )
         before = self._sshd_bound_ports() or self._sshd_configured_ports()
         reloaded = False
         try:
             if drop_in_exists:
                 self._fs.remove(self._sshd_dropin_file)
             if restored is not None and restored != config:
-                self._fs.write_atomic(
-                    self._sshd_config_file, restored.encode(), mode=0o644
-                )
+                self._fs.write_atomic(self._sshd_config_file, restored.encode(), mode=0o644)
             syntax = self._runner.run(["sshd", "-t"])
             if syntax.returncode != 0:
-                detail = (syntax.stderr or syntax.stdout).strip() or (
-                    f"退出码 {syntax.returncode}"
-                )
+                detail = (syntax.stderr or syntax.stdout).strip() or (f"退出码 {syntax.returncode}")
                 raise ExternalCommandError(f"sshd -t 拒绝了配置：{detail}")
             configured = self._sshd_configured_ports()
             if not base_ports <= configured:

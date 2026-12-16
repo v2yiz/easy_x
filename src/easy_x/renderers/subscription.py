@@ -35,9 +35,7 @@ class SubscriptionBundle:
     files: Mapping[str, bytes]
 
 
-def render_subscription_bundle(
-    state: State, *, mihomo_template: str
-) -> SubscriptionBundle:
+def render_subscription_bundle(state: State, *, mihomo_template: str) -> SubscriptionBundle:
     """Render every subscription product once per node for both default and -all variants.
 
     全模式统一使用 Xray 核心，均产出 ``base64{,-all}.txt`` 与 ``mihomo{,-all}.yaml``
@@ -74,9 +72,7 @@ def render_subscription_bundle(
                 build_mihomo_xray_cdn_yaml(state),
             )
         )
-        cdn_auto_group = cdn_auto_group_name(
-            cdn_prefix, state.subscription_config.cdn_group_name
-        )
+        cdn_auto_group = cdn_auto_group_name(cdn_prefix, state.subscription_config.cdn_group_name)
         for name, domain in fixed_cdn_endpoints(cdn_prefix, spec.cdn_provider):
             fixed_cdn_names.append(name)
             products.append(
@@ -103,9 +99,7 @@ def render_subscription_bundle(
     # 同 host，客户端才走同一条可达路径（镜像在源站头守卫作用域内、无需 Token）。
     if state.deploy_subscription:
         host = (
-            state.cf_node_domain
-            if spec.cdn_provider == "cloudflare"
-            else state.subscription_domain
+            state.cf_node_domain if spec.cdn_provider == "cloudflare" else state.subscription_domain
         )
         if host is None:
             raise ConfigError(f"{state.protocol.value} 缺少订阅域名，无法渲染规则集镜像 URL")

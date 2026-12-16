@@ -215,9 +215,7 @@ def test_ufw_recover_corrupt_snapshot_refuses_a_foreign_backup(tmp_path: Path) -
     snapshot.write_text("{broken", encoding="utf-8")
     backup = Path(f"{snapshot}.invalid.bak")
     backup.write_text("other bytes", encoding="utf-8")
-    manager = UfwFirewallManager(
-        _RecordingRunner(), AtomicFileStore(), tmp_path / "ufw"
-    )
+    manager = UfwFirewallManager(_RecordingRunner(), AtomicFileStore(), tmp_path / "ufw")
 
     with pytest.raises(ConfigError, match="备份位已被占用"):
         manager.recover_corrupt_snapshot(snapshot, b"{broken")
@@ -386,18 +384,14 @@ def test_ufw_destination_scoped_rules_follow_the_host_address(tmp_path: Path) ->
     manager.assert_no_unmanaged_port_allows(
         443, allowed_sources=("104.16.0.0/13",), public_ipv4="203.0.113.5"
     )
-    manager.verify_port_allowlist(
-        443, ("104.16.0.0/13",), public_ipv4="203.0.113.5"
-    )
+    manager.verify_port_allowlist(443, ("104.16.0.0/13",), public_ipv4="203.0.113.5")
     # 目标地址就是本机：等价于全局放行 Anywhere，预检和回读都必须报。
     with pytest.raises(ConfigError, match="未受管.*ALLOW"):
         manager.assert_no_unmanaged_port_allows(
             443, allowed_sources=("104.16.0.0/13",), public_ipv4="203.0.113.10"
         )
     with pytest.raises(ConfigError, match="白名单之外的放行来源"):
-        manager.verify_port_allowlist(
-            443, ("104.16.0.0/13",), public_ipv4="203.0.113.10"
-        )
+        manager.verify_port_allowlist(443, ("104.16.0.0/13",), public_ipv4="203.0.113.10")
 
 
 def test_ufw_destination_targets_without_protocol_or_port_are_parsed(tmp_path: Path) -> None:
@@ -422,14 +416,13 @@ def test_ufw_destination_targets_without_protocol_or_port_are_parsed(tmp_path: P
     manager.assert_no_unmanaged_port_allows(
         443, allowed_sources=("104.16.0.0/13",), public_ipv4="198.51.100.9"
     )
-    manager.verify_port_allowlist(
-        443, ("104.16.0.0/13",), public_ipv4="198.51.100.9"
-    )
+    manager.verify_port_allowlist(443, ("104.16.0.0/13",), public_ipv4="198.51.100.9")
     for host in ("203.0.113.5", "203.0.113.10", "198.18.0.7"):
         with pytest.raises(ConfigError, match="未受管.*ALLOW"):
             manager.assert_no_unmanaged_port_allows(
                 443, allowed_sources=("104.16.0.0/13",), public_ipv4=host
             )
+
 
 def test_ufw_single_ip_deny_inside_a_segment_is_not_reported(tmp_path: Path) -> None:
     """段内单 IP 封禁（fail2ban）只丢一个边缘，不能把每次 apply 都变成致命错误。"""
@@ -465,9 +458,7 @@ def test_ufw_strips_log_markers_from_the_source_column(tmp_path: Path) -> None:
             f"{marker}      # easy_x-managed\n"
         )
         manager = UfwFirewallManager(
-            _RecordingRunner(
-                _table({("ufw", "status", "numbered"): CommandResult(0, status, "")})
-            ),
+            _RecordingRunner(_table({("ufw", "status", "numbered"): CommandResult(0, status, "")})),
             AtomicFileStore(),
             tmp_path / "ufw",
         )
@@ -622,9 +613,7 @@ def test_ufw_verify_port_allowlist_checks_exact_match_and_denies(tmp_path: Path)
     ).verify_port_allowlist(443, ("104.16.0.0/13", "172.64.0.0/13"))
 
     missing = _ufw_status([(443, "104.16.0.0/13", "easy_x-managed", "ALLOW")])
-    with pytest.raises(
-        ConfigError, match="sudo ufw allow 443/tcp comment easy_x-managed"
-    ):
+    with pytest.raises(ConfigError, match="sudo ufw allow 443/tcp comment easy_x-managed"):
         UfwFirewallManager(
             _RecordingRunner(
                 _table({("ufw", "status", "numbered"): CommandResult(0, missing, "")})
@@ -729,17 +718,32 @@ def test_ufw_broad_targets_ignore_app_profiles_udp_and_non_overlapping_ranges(
     ("rule_line", "convergeable"),
     [
         # 受管注释只豁免 easy_x 自己会写的「精确单端口 + ALLOW/DENY」。
-        ("[ 2] 443/tcp                    ALLOW IN    Anywhere                    "
-         "# easy_x-managed\n", True),
-        ("[ 2] 443/tcp                    DENY IN     Anywhere                    "
-         "# easy_x-managed\n", True),
+        (
+            "[ 2] 443/tcp                    ALLOW IN    Anywhere                    "
+            "# easy_x-managed\n",
+            True,
+        ),
+        (
+            "[ 2] 443/tcp                    DENY IN     Anywhere                    "
+            "# easy_x-managed\n",
+            True,
+        ),
         # 宽目标 / 限速 / 拒绝形状没有清理路径：豁免它就是「装完才报错」或「假报收紧」。
-        ("[ 2] Anywhere                   ALLOW IN    198.51.100.10               "
-         "# easy_x-managed\n", False),
-        ("[ 2] 443/tcp                    LIMIT IN    Anywhere                    "
-         "# easy_x-managed\n", False),
-        ("[ 2] 443/tcp                    REJECT IN   Anywhere                    "
-         "# easy_x-managed\n", False),
+        (
+            "[ 2] Anywhere                   ALLOW IN    198.51.100.10               "
+            "# easy_x-managed\n",
+            False,
+        ),
+        (
+            "[ 2] 443/tcp                    LIMIT IN    Anywhere                    "
+            "# easy_x-managed\n",
+            False,
+        ),
+        (
+            "[ 2] 443/tcp                    REJECT IN   Anywhere                    "
+            "# easy_x-managed\n",
+            False,
+        ),
     ],
 )
 def test_ufw_preflight_rejects_managed_shapes_it_cannot_converge(

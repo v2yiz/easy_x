@@ -69,7 +69,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.37.3"
+DEFAULT_VERSION = "0.37.4"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -343,9 +343,7 @@ def _offer_reboot(container: ServiceContainer, io: PromptIO, *, required: bool) 
         )
 
 
-def _ask_ssh_port(
-    io: PromptIO, container: ServiceContainer, *, recorded: int | None
-) -> int | None:
+def _ask_ssh_port(io: PromptIO, container: ServiceContainer, *, recorded: int | None) -> int | None:
     """Ask the one-time SSH port question and resolve "keep" for this host's state.
 
     A recorded port means "keep" keeps it. Without one, "keep" means going back to the
@@ -360,11 +358,7 @@ def _ask_ssh_port(
         keep_text = f"保持现状（{recorded}）"
     else:
         base = host_init.base_ssh_ports(container)
-        note = (
-            f"；撤掉 easy_x 写的 {'、'.join(map(str, drop_in_ports))}"
-            if drop_in_ports
-            else ""
-        )
+        note = f"；撤掉 easy_x 写的 {'、'.join(map(str, drop_in_ports))}" if drop_in_ports else ""
         keep_text = f"保持现状（{base[0]}{note}）"
     return prompt_ssh_port(
         io,
@@ -467,12 +461,8 @@ def _cmd_init(
             {
                 "already_initialized": "服务器初始化已完成（无需变更）",
                 "ssh_port_changed": f"SSH 端口已迁到 {marker.ssh_port}",
-                "ssh_port_repaired": (
-                    f"SSH 端口配置已修复为 {marker.ssh_port}（监听端口未变）"
-                ),
-                "ssh_port_cleared": (
-                    "已撤销 easy_x 的 SSH 端口托管，sshd 回到镜像自带端口"
-                ),
+                "ssh_port_repaired": (f"SSH 端口配置已修复为 {marker.ssh_port}（监听端口未变）"),
+                "ssh_port_cleared": ("已撤销 easy_x 的 SSH 端口托管，sshd 回到镜像自带端口"),
                 "initialized": "服务器初始化已完成",
             }[result.status],
             *(
@@ -506,9 +496,7 @@ def _cmd_install(
     progress = store.load_progress()
     if progress is not None:
         # 有未完成的安装在先：先问怎么处理，免得填完问答才被"拒绝覆盖"挡回。
-        action = prompt_residue_action(
-            io, protocol=progress.protocol.value, stage=progress.stage
-        )
+        action = prompt_residue_action(io, protocol=progress.protocol.value, stage=progress.stage)
         if action == "cancel":
             raise UserInputError("已取消安装（未做任何改动）")
         if action == "cleanup":
@@ -538,9 +526,7 @@ def _cmd_install(
             if ssh_port is not None
             else "SSH 端口保持镜像自带端口（不迁移、不托管）"
         )
-        host_init.assert_init_ready(
-            container, tcp_acceleration=tcp_acceleration, ssh_port=ssh_port
-        )
+        host_init.assert_init_ready(container, tcp_acceleration=tcp_acceleration, ssh_port=ssh_port)
     else:
         ssh_port = existing_marker.ssh_port
         try:
@@ -562,9 +548,7 @@ def _cmd_install(
         io.write(f"{port_hint}；请在云厂商安全组同步放行对应端口。\n")
     answers = collect_install_answers(io, http=container.http)
     # 定时重启策略在凭据全部收齐后问：命令行已给小时就不再问。
-    reboot_hour = (
-        args.reboot_hour if args.reboot_hour is not None else prompt_scheduled_reboot(io)
-    )
+    reboot_hour = args.reboot_hour if args.reboot_hour is not None else prompt_scheduled_reboot(io)
     # 凭据收齐后逐步打印进度：每个安装步骤完成即输出一行，而不是装完才一次性汇报。
     result = install.run_install(
         container,
@@ -592,9 +576,7 @@ def _cmd_install(
     state = result.state
     info = lifecycle.get_show_info(container)
     domains = {
-        name: getattr(state, name)
-        for name in _SUMMARY_FIELDS
-        if getattr(state, name) is not None
+        name: getattr(state, name) for name in _SUMMARY_FIELDS if getattr(state, name) is not None
     }
     if args.json:
         # 结果先落 stdout：选「立即重启」且命令成功时进程会随机器一起被杀，挪到重启
@@ -818,9 +800,7 @@ def _cmd_edit_sub(
         # 本机节点名与外部聚合节点/cdnGroupName 重名只有在后面的 JSON 里才能改：
         # 先提示一句，不在这里硬拦（旧配置自愈与“同一轮改名+删同名节点”都是合法路径）。
         fixed_names = (
-            tuple(
-                name for name, _domain in fixed_cdn_endpoints(cf_node_prefix, spec.cdn_provider)
-            )
+            tuple(name for name, _domain in fixed_cdn_endpoints(cf_node_prefix, spec.cdn_provider))
             if spec.cdn_provider != "none" and cf_node_prefix is not None
             else ()
         )
@@ -900,9 +880,7 @@ def _cmd_edit_sub(
             {
                 "written_files": list(result.written_files),
                 "allowed_tokens": sorted(tokens),
-                "external_nodes": [
-                    node["name"] for node in nodes if isinstance(node, Mapping)
-                ]
+                "external_nodes": [node["name"] for node in nodes if isinstance(node, Mapping)]
                 if isinstance(nodes, list)
                 else [],
                 "warnings": list(result.warnings),
@@ -965,9 +943,7 @@ def _cmd_refresh_rulesets(
         result = rulesets.refresh_rule_sets(container)
     payload = {
         "updated": list(result.updated),
-        "failed": [
-            {"name": name, "error": message} for name, message in result.failed
-        ],
+        "failed": [{"name": name, "error": message} for name, message in result.failed],
     }
     if args.json:
         _write_json(out, payload)
@@ -1054,14 +1030,10 @@ def _cmd_hellogfw(
         summary = analyze_probe_logs(text.splitlines(), my_ips=args.my_ip, top_n=args.top)
     else:
         assert container is not None  # 已由 _dispatch 注入容器
-        sampled = container.runner.run(
-            ["journalctl", "-k", "--no-pager", "--since", args.since]
-        )
+        sampled = container.runner.run(["journalctl", "-k", "--no-pager", "--since", args.since])
         if sampled.returncode != 0:
             raise ExternalCommandError(f"journalctl 退出码 {sampled.returncode}")
-        summary = analyze_probe_logs(
-            sampled.stdout.splitlines(), my_ips=args.my_ip, top_n=args.top
-        )
+        summary = analyze_probe_logs(sampled.stdout.splitlines(), my_ips=args.my_ip, top_n=args.top)
     if args.json:
         _write_json(
             out,
@@ -1107,9 +1079,7 @@ def _cmd_cleanup_partial(
             *(f"回滚失败（{step}）：{msg}" for step, msg in report.non_critical_errors),
             *(f"云端残留（需另行清理）：{item}" for item in report.retained_cloud_inventory),
             *(
-                [
-                    "回滚记录已清除，cleanup-partial 不能重跑：请按上面的失败步骤手工清理本机残留"
-                ]
+                ["回滚记录已清除，cleanup-partial 不能重跑：请按上面的失败步骤手工清理本机残留"]
                 if report.non_critical_errors
                 else []
             ),
@@ -1145,9 +1115,7 @@ def _cmd_purge_cloud(
     zone: str | None = args.zone
     if not all_zones and zone is None:
         if not io.is_tty():
-            raise UserInputError(
-                "purge-cloud 需要 --zone 或 --all（也可在交互终端中选择清理范围）"
-            )
+            raise UserInputError("purge-cloud 需要 --zone 或 --all（也可在交互终端中选择清理范围）")
         if prompt_purge_scope(io) == "all":
             all_zones = True
         else:
@@ -1162,9 +1130,7 @@ def _cmd_purge_cloud(
                     "只清理该域名（留空=清理整个 Zone）",
                     default="",
                     validator=lambda value: (
-                        value
-                        if not value
-                        else validate_fqdn(value, field_name="target_domain")
+                        value if not value else validate_fqdn(value, field_name="target_domain")
                     ),
                 )
                 if target:
@@ -1232,9 +1198,7 @@ def _cmd_uninstall(
             io, "AWS Access Key ID（留空跳过 CloudFront、ACM 与 WAF 清理）", default=""
         )
         if aws_key_id:
-            aws_password = aws_password or prompt_secret(
-                io, "AWS Secret Access Key（输入不回显）"
-            )
+            aws_password = aws_password or prompt_secret(io, "AWS Secret Access Key（输入不回显）")
     report = uninstall.run_uninstall(
         container,
         cf_token=_env_secret(io, CF_TOKEN_ENV),
@@ -1265,10 +1229,7 @@ def _cmd_uninstall(
             *(f"回滚失败（{step}）：{msg}" for step, msg in rollback.non_critical_errors),
             *(f"保留待重试：{entry}" for entry in rollback.retained_cloud_inventory),
             *(
-                [
-                    "已保留 state.json 与 cloudflare.token，修复后重跑 "
-                    "sudo easy_x uninstall 即可收敛"
-                ]
+                ["已保留 state.json 与 cloudflare.token，修复后重跑 sudo easy_x uninstall 即可收敛"]
                 if exit_code
                 else []
             ),
@@ -1320,9 +1281,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_json(sub.add_parser("apply-cloud", help="收敛云端资源"))
 
     edit_parser = _add_json(sub.add_parser("edit-sub", help="发布新的订阅配置"))
-    edit_parser.add_argument(
-        "--config-file", help="订阅配置 JSON 文件；省略时在交互终端里粘贴录入"
-    )
+    edit_parser.add_argument("--config-file", help="订阅配置 JSON 文件；省略时在交互终端里粘贴录入")
 
     _add_json(sub.add_parser("renew-cert", help="续期证书"))
     _add_json(sub.add_parser("tcp-resume", help="内核重启后续装 Skyline Speeder"))
@@ -1330,9 +1289,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_json(sub.add_parser("refresh-rulesets", help="刷新 Mihomo 规则集镜像"))
     _add_json(sub.add_parser("probe-log-apply", help="恢复 GFW 探针日志规则（开机单元调用）"))
     update_parser = _add_json(
-        sub.add_parser(
-            "update-core", help="更新核心（Xray 最新稳定版 + 固定版 Caddy）"
-        )
+        sub.add_parser("update-core", help="更新核心（Xray 最新稳定版 + 固定版 Caddy）")
     )
     update_parser.add_argument("--arch", choices=("amd64", "arm64"))
     update_parser.add_argument(

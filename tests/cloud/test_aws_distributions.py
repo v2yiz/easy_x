@@ -363,9 +363,7 @@ def test_aws_delete_distribution_disables_waits_and_deletes() -> None:
         [
             _aws_result({"DistributionConfig": {"Enabled": True}, "ETag": "E1"}),
             _aws_result({"subscriptionSummaries": []}),
-            _aws_result(
-                {"Distribution": _distribution_description("dist-1"), "ETag": "E2"}
-            ),
+            _aws_result({"Distribution": _distribution_description("dist-1"), "ETag": "E2"}),
             _aws_result({"Distribution": {"Status": "InProgress"}, "ETag": "E2"}),
             _aws_result({"Distribution": {"Status": "Deployed"}, "ETag": "E2"}),
             # delete-distribution 成功时没有任何输出（AWS CLI 的 Output 就是 None）。
@@ -411,9 +409,7 @@ def test_aws_delete_distribution_cancels_free_plan_and_cleans_managed_waf() -> N
             ),
             _aws_result({"subscription": {"arn": sub_arn, "status": "CANCELED"}}),
             _aws_result({"subscriptionSummaries": []}),
-            _aws_result(
-                {"Distribution": _distribution_description("dist-1"), "ETag": "E2"}
-            ),
+            _aws_result({"Distribution": _distribution_description("dist-1"), "ETag": "E2"}),
             _aws_result({"Distribution": {"Status": "Deployed"}, "ETag": "E2"}),
             CommandResult(0, "", ""),
             _aws_result(
@@ -816,9 +812,7 @@ def test_aws_delete_distribution_times_out_waiting_for_deployment() -> None:
         [
             _aws_result({"DistributionConfig": {"Enabled": True}, "ETag": "E1"}),
             _aws_result({"subscriptionSummaries": []}),
-            _aws_result(
-                {"Distribution": _distribution_description("dist-1"), "ETag": "E2"}
-            ),
+            _aws_result({"Distribution": _distribution_description("dist-1"), "ETag": "E2"}),
             in_progress,
             in_progress,
             in_progress,
@@ -876,9 +870,7 @@ def test_aws_delete_distribution_treats_a_missing_distribution_as_deleted() -> N
             )
         ]
     )
-    AwsCloudFrontAdapter(runner, _FakeClock()).delete_distribution(
-        _ACCESS_KEY, _SECRET_KEY, "gone"
-    )
+    AwsCloudFrontAdapter(runner, _FakeClock()).delete_distribution(_ACCESS_KEY, _SECRET_KEY, "gone")
     assert len(runner.calls) == 1
 
 
@@ -1073,9 +1065,7 @@ def test_aws_retries_a_throttled_read() -> None:
     )
     clock = _FakeClock()
 
-    distributions = AwsCloudFrontAdapter(runner, clock).list_distributions(
-        _ACCESS_KEY, _SECRET_KEY
-    )
+    distributions = AwsCloudFrontAdapter(runner, clock).list_distributions(_ACCESS_KEY, _SECRET_KEY)
 
     assert distributions == ()
     assert len(runner.calls) == 2

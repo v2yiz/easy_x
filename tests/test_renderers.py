@@ -197,9 +197,7 @@ def _no_sub_state(protocol: str) -> State:
 
 
 def _bundle(protocol: str) -> SubscriptionBundle:
-    return render_subscription_bundle(
-        _state(protocol), mihomo_template=_template("mihomo.yaml")
-    )
+    return render_subscription_bundle(_state(protocol), mihomo_template=_template("mihomo.yaml"))
 
 
 def _uri_query(uri: str) -> dict[str, str]:
@@ -512,17 +510,13 @@ def test_parse_xray_x25519_output_and_errors() -> None:
 @pytest.mark.parametrize("protocol", _TOPOLOGIES)
 @pytest.mark.parametrize("blocked", [False, True])
 @pytest.mark.parametrize("subscription_ok", [True, False])
-def test_caddyfile_full_matrix(
-    protocol: str, blocked: bool, subscription_ok: bool
-) -> None:
+def test_caddyfile_full_matrix(protocol: str, blocked: bool, subscription_ok: bool) -> None:
     state = _state(protocol)
     spec = get_topology(protocol)
     content = render_caddyfile(
         state, _caddy_paths(), blocked=blocked, subscription_ok=subscription_ok
     )
-    validate_caddyfile(
-        content, state=state, blocked=blocked, subscription_ok=subscription_ok
-    )
+    validate_caddyfile(content, state=state, blocked=blocked, subscription_ok=subscription_ok)
     assert "auto_https off" in content
     assert "grace_period 5s" in content
     assert "read_body_idle -1s" in content
@@ -583,9 +577,7 @@ def test_caddyfile_full_matrix(
 def test_validate_caddyfile_rejects_blocked_cdn_handle_that_is_not_503() -> None:
     """阻断态断言必须落在 @easy_x_vless 块：嵌套的订阅块也有 respond 503，不能替它放行。"""
     state = _state("reality-cloudflare")
-    content = render_caddyfile(
-        state, _caddy_paths(), blocked=True, subscription_ok=False
-    )
+    content = render_caddyfile(state, _caddy_paths(), blocked=True, subscription_ok=False)
     validate_caddyfile(content, state=state, blocked=True, subscription_ok=False)
     marker = "handle @easy_x_vless {"
     head, _, tail = content.partition(marker)
@@ -638,9 +630,7 @@ def test_validate_caddyfile_rejects_a_503_on_a_live_cdn_handle() -> None:
 def _handle_block_span(lines: list[str], matcher: str) -> tuple[int, int]:
     """The half-open line range of the `handle <matcher> { ... }` block in ``lines``."""
     marker = f"handle {matcher} {{"
-    start = next(
-        index for index, line in enumerate(lines) if line.strip().startswith(marker)
-    )
+    start = next(index for index, line in enumerate(lines) if line.strip().startswith(marker))
     depth = 0
     for index in range(start, len(lines)):
         depth += lines[index].count("{") - lines[index].count("}")
@@ -657,10 +647,7 @@ def _origin_guard_text() -> str:
 
 
 def _token_guard_text() -> str:
-    return (
-        "@easy_x_sub_denied expression "
-        f"!({{query.token}} in ['{_TOKEN_ALICE}','{_TOKEN_BOB}'])"
-    )
+    return f"@easy_x_sub_denied expression !({{query.token}} in ['{_TOKEN_ALICE}','{_TOKEN_BOB}'])"
 
 
 def test_validate_caddyfile_rejects_a_tautological_origin_guard() -> None:
@@ -704,9 +691,7 @@ def test_validate_caddyfile_rejects_a_disabled_token_guard() -> None:
     with pytest.raises(ConfigError, match="订阅鉴权守卫"):
         validate_caddyfile(disabled, state=state)
     # 同一个缺口也能用「多一个后门 Token」打开：白名单不再是渲染期那一份。
-    backdoor = content.replace(
-        f"'{_TOKEN_BOB}']", f"'{_TOKEN_BOB}','backdoor-token']"
-    )
+    backdoor = content.replace(f"'{_TOKEN_BOB}']", f"'{_TOKEN_BOB}','backdoor-token']")
     with pytest.raises(ConfigError, match="订阅鉴权守卫"):
         validate_caddyfile(backdoor, state=state)
 
@@ -806,9 +791,7 @@ def test_validate_caddyfile_rejects_a_missing_token_denial_response() -> None:
     validate_caddyfile(content, state=state)
     assert content.count("respond @easy_x_sub_denied 403") == 1
     with pytest.raises(ConfigError, match="Token 校验"):
-        validate_caddyfile(
-            _without_line(content, "respond @easy_x_sub_denied 403"), state=state
-        )
+        validate_caddyfile(_without_line(content, "respond @easy_x_sub_denied 403"), state=state)
     # 改成放行状态码同样是拆掉守卫：整行不再逐字等于渲染期那一行。
     with pytest.raises(ConfigError, match="Token 校验"):
         validate_caddyfile(
@@ -893,12 +876,8 @@ def test_validate_caddyfile_rejects_a_file_server_variant_in_the_unavailable_sta
     validate_caddyfile(content, state=state, subscription_ok=False)
     lines = content.splitlines(keepends=True)
     start, end = _handle_block_span(lines, "@easy_x_sub")
-    insert_at = next(
-        index for index in range(start, end) if lines[index].strip() == "respond 503"
-    )
-    mutated = "".join(
-        [*lines[:insert_at], "\t\t\t\t\tfile_server browse\n", *lines[insert_at:]]
-    )
+    insert_at = next(index for index in range(start, end) if lines[index].strip() == "respond 503")
+    mutated = "".join([*lines[:insert_at], "\t\t\t\t\tfile_server browse\n", *lines[insert_at:]])
     assert "file_server browse" in mutated
     assert mutated.count("{") == mutated.count("}")
     with pytest.raises(ConfigError, match="file_server"):
@@ -945,9 +924,7 @@ def test_caddyfile_parse_matrix(
         state, _caddy_paths(), blocked=blocked, subscription_ok=subscription_ok
     )
     nodes = _parse_caddyfile(content)
-    validate_caddyfile(
-        content, state=state, blocked=blocked, subscription_ok=subscription_ok
-    )
+    validate_caddyfile(content, state=state, blocked=blocked, subscription_ok=subscription_ok)
     # 首节点是全局选项块（标签为空、行号 1），其余顶层节点都是站点头。
     assert nodes[0].label == "" and nodes[0].lineno == 1
     assert all(node.children for node in nodes)
@@ -1183,18 +1160,13 @@ def test_subscription_base64_order_and_external_contract() -> None:
     assert len(all_uris) == 12
     assert "#opt-reality-ext" in all_uris[11]
     # 真正下发给客户端的 Mihomo 产物也得带上 ML-KEM 开关，否则直连节点仍只跑经典握手。
-    assert (
-        "      support-x25519mlkem768: true"
-        in bundle.files["mihomo.yaml"].decode("utf-8")
-    )
+    assert "      support-x25519mlkem768: true" in bundle.files["mihomo.yaml"].decode("utf-8")
 
 
 def test_fixed_edge_node_names_do_not_repeat_a_provider_token() -> None:
     # 前缀常被写成「🇺🇸AWS」这类带厂商标记的名字：标签不应再叠一次 AWS/CF。
     state = replace(_state("reality-cloudfront"), cf_node_prefix="🇺🇸AWS")
-    bundle = render_subscription_bundle(
-        state, mihomo_template=_template("mihomo.yaml")
-    )
+    bundle = render_subscription_bundle(state, mihomo_template=_template("mihomo.yaml"))
     mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
     groups = mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
     auto_group = groups.split('- name: "🇺🇸AWS-自动选优"', 1)[1]
@@ -1330,9 +1302,7 @@ def test_subscription_cdn_modes_render_the_fixed_edge_pool(
     assert "type: load-balance" not in proxy_groups
     assert "strategy: round-robin" not in proxy_groups
 
-    auto_block = proxy_groups.split(f'- name: "{auto_group}"', 1)[1].split(
-        "\n    - name:", 1
-    )[0]
+    auto_block = proxy_groups.split(f'- name: "{auto_group}"', 1)[1].split("\n    - name:", 1)[0]
     assert "type: url-test" in auto_block
     assert "hidden: true" in auto_block
     assert "interval: 300" in auto_block
@@ -1350,9 +1320,7 @@ def test_subscription_cdn_modes_render_the_fixed_edge_pool(
     base_state = _state(protocol)
     custom_state = replace(
         base_state,
-        subscription_config=replace(
-            base_state.subscription_config, cdn_group_name=custom_base
-        ),
+        subscription_config=replace(base_state.subscription_config, cdn_group_name=custom_base),
     )
     custom_bundle = render_subscription_bundle(
         custom_state, mihomo_template=_template("mihomo.yaml")
@@ -1371,13 +1339,9 @@ def test_subscription_normalizes_a_type_suffixed_cdn_group_name() -> None:
     base_state = _state("reality-cloudflare")
     state = replace(
         base_state,
-        subscription_config=replace(
-            base_state.subscription_config, cdn_group_name="🇺🇸AWS-Auto"
-        ),
+        subscription_config=replace(base_state.subscription_config, cdn_group_name="🇺🇸AWS-Auto"),
     )
-    bundle = render_subscription_bundle(
-        state, mihomo_template=_template("mihomo.yaml")
-    )
+    bundle = render_subscription_bundle(state, mihomo_template=_template("mihomo.yaml"))
     mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
     assert '    - name: "🇺🇸AWS-自动选优"' in mihomo
     assert "🇺🇸AWS-Auto" not in mihomo
@@ -1491,23 +1455,17 @@ def test_subscription_rejects_broken_templates() -> None:
         "# EASY_X_PROXY_GROUP", "# EASY_X_PROXY_GROUP\n# EASY_X_PROXY_GROUP"
     )
     with pytest.raises(ConfigError):
-        render_subscription_bundle(
-            _state("reality-cloudfront"), mihomo_template=duplicated
-        )
+        render_subscription_bundle(_state("reality-cloudfront"), mihomo_template=duplicated)
 
 
 def test_subscription_rejects_secret_leaks() -> None:
     polluted = _template("mihomo.yaml") + f"\n# {_ORIGIN_SECRET}\n"
     with pytest.raises(ConfigError) as error:
-        render_subscription_bundle(
-            _state("reality-cloudfront"), mihomo_template=polluted
-        )
+        render_subscription_bundle(_state("reality-cloudfront"), mihomo_template=polluted)
     assert _ORIGIN_SECRET not in str(error.value)
     leaked_reality = _template("mihomo.yaml") + f"\n# {_REALITY_PRIVATE_KEY}\n"
     with pytest.raises(ConfigError):
-        render_subscription_bundle(
-            _state("reality-cloudflare"), mihomo_template=leaked_reality
-        )
+        render_subscription_bundle(_state("reality-cloudflare"), mihomo_template=leaked_reality)
 
 
 @pytest.mark.parametrize(
@@ -1582,9 +1540,13 @@ def test_camouflage_h1_matches_the_seeded_title_without_placeholders() -> None:
     template = _template("camouflage-status.html")
     titles = set()
     for seed in (1, 2, 3):
-        page = render_camouflage_site(
-            domain="direct.example.com", archetype="status", html_template=template, seed=seed
-        ).files["index.html"].decode("utf-8")
+        page = (
+            render_camouflage_site(
+                domain="direct.example.com", archetype="status", html_template=template, seed=seed
+            )
+            .files["index.html"]
+            .decode("utf-8")
+        )
         assert "__TITLE__" not in page
         heading = re.search(r"<h1>(.*?)</h1>", page)
         assert heading is not None
@@ -1684,9 +1646,7 @@ def test_reality_cloudflare_xray_server_uris_subscription_and_caddy() -> None:
     assert "      support-x25519mlkem768: true" in build_mihomo_xray_reality_yaml(state)
     cdn_yaml = build_mihomo_xray_cdn_yaml(state)
     assert "    network: xhttp" in cdn_yaml and "      - h2" in cdn_yaml
-    bundle = render_subscription_bundle(
-        state, mihomo_template=_template("mihomo.yaml")
-    )
+    bundle = render_subscription_bundle(state, mihomo_template=_template("mihomo.yaml"))
     assert set(bundle.files) == {
         "base64.txt",
         "base64-all.txt",
@@ -1712,9 +1672,7 @@ def test_reality_cloudflare_caddyfile_matrix_and_without_subscription(
     content = render_caddyfile(
         state, _caddy_paths(), blocked=blocked, subscription_ok=subscription_ok
     )
-    validate_caddyfile(
-        content, state=state, blocked=blocked, subscription_ok=subscription_ok
-    )
+    validate_caddyfile(content, state=state, blocked=blocked, subscription_ok=subscription_ok)
     assert ("reverse_proxy" in content) is (not blocked)
     assert ("h2c://" in content) is (not blocked)
     assert ("flush_interval -1" in content) is (not blocked)
@@ -1946,9 +1904,7 @@ def test_mihomo_rule_set_urls_point_at_the_subscription_host_mirror() -> None:
             text = bundle.files[filename].decode("utf-8")
             assert "https://testingcf.jsdelivr.net" not in text
             for ruleset in REMOTE_RULESETS:
-                assert (
-                    f"url: 'https://{host}/ruleset/{segment}/{ruleset.name}.mrs'" in text
-                )
+                assert f"url: 'https://{host}/ruleset/{segment}/{ruleset.name}.mrs'" in text
 
 
 def test_mihomo_template_has_inline_cn_fallback_and_no_resolve_geoip() -> None:
@@ -1997,9 +1953,11 @@ def test_ruleset_mirror_segment_is_derived_from_the_owner_token() -> None:
     )
     segment = ruleset_mirror_segment(state.owner_token.reveal())
     for candidate in (state, changed):
-        text = render_subscription_bundle(
-            candidate, mihomo_template=_template("mihomo.yaml")
-        ).files["mihomo.yaml"].decode("utf-8")
+        text = (
+            render_subscription_bundle(candidate, mihomo_template=_template("mihomo.yaml"))
+            .files["mihomo.yaml"]
+            .decode("utf-8")
+        )
         assert f"/ruleset/{segment}/geosite-cn.mrs" in text
 
 

@@ -140,9 +140,7 @@ def test_apply_cloud_refuses_a_zone_that_is_not_strict(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_reality_cloudflare_state())
     host.cloudflare.ssl_mode = "flexible"
-    code, out, err = _run(
-        ["apply-cloud", "--json"], host=host, env={"EASY_X_CF_TOKEN": _CF_TOKEN}
-    )
+    code, out, err = _run(["apply-cloud", "--json"], host=host, env={"EASY_X_CF_TOKEN": _CF_TOKEN})
     assert code == 4, err or out
     assert "SSL 模式必须是 strict" in json.loads(out)["error"]
     # 非 strict 时一个云端写入都不能发生。
@@ -177,9 +175,7 @@ def test_apply_cloud_refuses_a_takeover_without_a_terminal(tmp_path: Path) -> No
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_reality_cloudflare_state())
     host.cloudflare.foreign = {"node.example.com"}
-    code, out, err = _run(
-        ["apply-cloud", "--json"], host=host, env={"EASY_X_CF_TOKEN": _CF_TOKEN}
-    )
+    code, out, err = _run(["apply-cloud", "--json"], host=host, env={"EASY_X_CF_TOKEN": _CF_TOKEN})
     assert code == 2, err or out
     assert "需要在终端中确认" in json.loads(out)["error"]
 
@@ -250,8 +246,6 @@ def test_apply_cloud_converges_the_zone(tmp_path: Path) -> None:
     )
     assert code == 0, err
     assert json.loads(out)["cloudflare_zone_id"] == "zone-1"
-
-
 
 
 def test_apply_cloud_waits_for_the_deployment_and_repairs_the_certificate(tmp_path: Path) -> None:
@@ -438,9 +432,7 @@ def test_apply_blocked_and_unblock_round_trip(tmp_path: Path) -> None:
     assert _xray_tags(host) == ["vless-reality-in"]
     assert "respond 503" in host.paths.caddy_config.read_text(encoding="utf-8")
 
-    unblocked_code, unblocked_out, unblocked_err = _run(
-        ["apply", "--unblock", "--json"], host=host
-    )
+    unblocked_code, unblocked_out, unblocked_err = _run(["apply", "--unblock", "--json"], host=host)
 
     assert unblocked_code == 0, unblocked_err
     assert json.loads(unblocked_out)["written_files"]
@@ -514,9 +506,7 @@ def test_purge_cloud_prints_each_cloud_step_as_it_starts_and_finishes(
     )
 
     assert code == 0, err.getvalue() or out.getvalue()
-    steps = [
-        message for message in io.written if message.startswith(("开始：", "已完成："))
-    ]
+    steps = [message for message in io.written if message.startswith(("开始：", "已完成："))]
     zone_start = steps.index("开始：清理 Zone example.com 的 DNS 记录与 Transform Rule\n")
     assert steps[zone_start + 1] == "已完成：Zone example.com\n"
     # 删除分发要禁用 + 等部署，必须先说明等待时间再阻塞。
@@ -829,9 +819,7 @@ def test_uninstall_prints_each_cloud_step_as_it_starts_and_finishes(
 
     assert code == 0, err.getvalue() or out.getvalue()
     steps = [
-        message
-        for message in io.written
-        if message.startswith(("开始：", "已完成：", "已跳过："))
+        message for message in io.written if message.startswith(("开始：", "已完成：", "已跳过："))
     ]
     dns_start = next(
         index
@@ -848,9 +836,7 @@ def test_uninstall_prints_each_cloud_step_as_it_starts_and_finishes(
     assert "5-15 分钟" in steps[wait_index]
     assert steps[wait_index + 1].startswith("已完成：CloudFront 分发 dist-1 删除")
     acm_index = next(
-        index
-        for index, message in enumerate(steps)
-        if message.startswith("开始：删除 ACM 证书")
+        index for index, message in enumerate(steps) if message.startswith("开始：删除 ACM 证书")
     )
     assert "arn:aws:acm:us-east-1:1:certificate/cert-1" in steps[acm_index]
     assert steps[acm_index + 1] == "已完成：ACM 证书删除\n"
@@ -947,9 +933,7 @@ def test_uninstall_returns_8_and_keeps_state_when_a_rollback_step_fails(tmp_path
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_reality_cloudflare_state())
     host.firewall.fail_delete = ExternalCommandError("ufw 不可用")
-    code, out, err = _run(
-        ["uninstall", "--yes"], host=host, env={"EASY_X_CF_TOKEN": _CF_TOKEN}
-    )
+    code, out, err = _run(["uninstall", "--yes"], host=host, env={"EASY_X_CF_TOKEN": _CF_TOKEN})
     assert code == 8, err
     assert "回滚失败（ufw_rules）：ufw 不可用" in out
     assert "已保留 state.json" in out
@@ -1093,6 +1077,7 @@ def test_cleanup_partial_without_cloud_leftovers_skips_the_purge_hint(tmp_path: 
     assert code == 8, err
     assert "失败步骤" in out
     assert "purge-cloud" not in out
+
 
 def test_install_json_keeps_the_result_when_the_reboot_fails(tmp_path: Path) -> None:
     """重启失败只能在 io 流里报错：stdout 那份安装结果必须已送达且只有一份。"""

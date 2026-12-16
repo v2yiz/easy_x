@@ -155,9 +155,7 @@ def _resolve_mode(
     # 半途失败会留下装前快照但没有标记：没有显式模式时不能静默回落 skyline。
     drop_in = _read_drop_in(container)
     port_note = (
-        f"；已存在 {drop_in.path}（当前 Port {drop_in.port_hint}）"
-        if drop_in is not None
-        else ""
+        f"；已存在 {drop_in.path}（当前 Port {drop_in.port_hint}）" if drop_in is not None else ""
     )
     raise UserInputError(
         "未显式指定 TCP 加速模式：检测到半途中断的初始化残留"
@@ -286,9 +284,7 @@ def run_init(
         # force 重放没显式给端口时沿用标记里的端口：直接调用本函数的代码不该被
         # 静默撤销已登记的迁移（CLI 总会把“保持现状”解析成具体端口）。
         effective_port = (
-            ssh_port
-            if ssh_port is not None or marker is None or not force
-            else marker.ssh_port
+            ssh_port if ssh_port is not None or marker is None or not force else marker.ssh_port
         )
         if effective_port is not None and effective_port not in current_ssh_ports(container):
             container.host_init.assert_ssh_port_changeable()
@@ -379,14 +375,11 @@ def run_init(
             container.host_init.restore_base_ssh_port()
             ssh_ports = current_ssh_ports(container)
             for port in sorted(
-                container.firewall.managed_allow_ports()
-                - _NON_SSH_MANAGED_PORTS
-                - set(ssh_ports)
+                container.firewall.managed_allow_ports() - _NON_SSH_MANAGED_PORTS - set(ssh_ports)
             ):
                 container.firewall.deny_tcp_port(port)
             notify(
-                "已完成：撤销 easy_x 的 SSH 端口托管"
-                f"（sshd 监听 {'、'.join(map(str, ssh_ports))}）"
+                f"已完成：撤销 easy_x 的 SSH 端口托管（sshd 监听 {'、'.join(map(str, ssh_ports))}）"
             )
         for port in ssh_ports:
             container.firewall.allow_tcp_port(port)
@@ -432,8 +425,7 @@ def change_ssh_port(container: ServiceContainer, *, port: int) -> HostInitMarker
         marker = store.load_host_init_marker()
         if marker is None:
             raise StateError(
-                f"未完成服务器初始化：缺少 {paths.host_init_marker_file}；"
-                "请先执行 sudo easy_x init"
+                f"未完成服务器初始化：缺少 {paths.host_init_marker_file}；请先执行 sudo easy_x init"
             )
         current = current_ssh_ports(container)
         drop_in = _read_drop_in(container)
@@ -464,17 +456,14 @@ def clear_ssh_port(container: ServiceContainer) -> HostInitMarker:
         marker = store.load_host_init_marker()
         if marker is None:
             raise StateError(
-                f"未完成服务器初始化：缺少 {paths.host_init_marker_file}；"
-                "请先执行 sudo easy_x init"
+                f"未完成服务器初始化：缺少 {paths.host_init_marker_file}；请先执行 sudo easy_x init"
             )
         fallback = base_ssh_ports(container)
         for port in fallback:
             container.firewall.allow_tcp_port(port)
         container.host_init.restore_base_ssh_port()
         for port in sorted(
-            container.firewall.managed_allow_ports()
-            - _NON_SSH_MANAGED_PORTS
-            - set(fallback)
+            container.firewall.managed_allow_ports() - _NON_SSH_MANAGED_PORTS - set(fallback)
         ):
             container.firewall.deny_tcp_port(port)
         container.host_init.configure_fail2ban(ssh_port=min(current_ssh_ports(container)))

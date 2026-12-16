@@ -241,16 +241,13 @@ def test_cloudflare_upsert_dns_record_takes_over_a_foreign_record_when_confirmed
     assert record.content == "198.51.100.7"
     assert http.methods() == ["GET", "PATCH"]
     assert [
-        (entry.name, entry.content, entry.comment, new_content)
-        for entry, new_content in asked
+        (entry.name, entry.content, entry.comment, new_content) for entry, new_content in asked
     ] == [("cdn.example.com", "203.0.113.5", "user-note", "198.51.100.7")]
     taken_over = json.loads(http.calls[-1][3] or b"{}")
     assert taken_over["comment"] == CF_MANAGED_COMMENT
 
 
-def test_cloudflare_upsert_dns_record_keeps_the_foreign_record_when_takeover_is_declined() -> (
-    None
-):
+def test_cloudflare_upsert_dns_record_keeps_the_foreign_record_when_takeover_is_declined() -> None:
     http = _FakeHttpClient(
         {
             ("GET", _dns_records_url("zone-1", name="cdn.example.com", record_type="A")): (
@@ -599,9 +596,7 @@ def test_cloudflare_delete_own_transform_rules_tolerates_a_vanished_rule() -> No
                             "expression": 'http.host eq "sub.example.com"',
                             "action": "rewrite",
                             "action_parameters": {
-                                "headers": {
-                                    ORIGIN_KEY_HEADER: {"operation": "set", "value": "x"}
-                                }
+                                "headers": {ORIGIN_KEY_HEADER: {"operation": "set", "value": "x"}}
                             },
                         }
                     ],

@@ -61,6 +61,7 @@ class _UfwRuleEntry:
         """
         return self.interface is None and self.destination is None
 
+
 def _normalize_ipv4_cidr(raw: str) -> str:
     """Parse and canonicalize a strict IPv4 address or CIDR (rejects empty, Anywhere, IPv6)."""
     cleaned = raw.strip()
@@ -142,9 +143,7 @@ class UfwFirewallManager:
             if tokens[action_index + 1] != "IN":
                 continue
             target = " ".join(tokens[:action_index])
-            remaining = [
-                token for token in tokens[action_index + 2 :] if token not in _LOG_MARKERS
-            ]
+            remaining = [token for token in tokens[action_index + 2 :] if token not in _LOG_MARKERS]
             marker = remaining.index("#") if "#" in remaining else None
             raw_source = " ".join(remaining if marker is None else remaining[:marker]).strip()
             comment = "" if marker is None else " ".join(remaining[marker + 1 :]).strip()
@@ -369,9 +368,7 @@ class UfwFirewallManager:
         return ipaddress.IPv4Address(public_ipv4) in network
 
     @staticmethod
-    def _blocks_expected(
-        source: str, expected: Collection[ipaddress.IPv4Network]
-    ) -> bool:
+    def _blocks_expected(source: str, expected: Collection[ipaddress.IPv4Network]) -> bool:
         """Whether a DENY/REJECT source can cut off a whole expected origin segment.
 
         ufw is first-match, so a deny only has to be flagged when it can swallow an entire
@@ -381,9 +378,7 @@ class UfwFirewallManager:
         if source == _ANYWHERE:
             return True
         network = _source_network(source)
-        return network is not None and any(
-            segment.subnet_of(network) for segment in expected
-        )
+        return network is not None and any(segment.subnet_of(network) for segment in expected)
 
     def assert_no_unmanaged_port_allows(
         self,
@@ -405,9 +400,7 @@ class UfwFirewallManager:
         """
         validate_port(port)
         entries = self._require_active_numbered_status(port)
-        segments = {
-            ipaddress.IPv4Network(_normalize_ipv4_cidr(src)) for src in allowed_sources
-        }
+        segments = {ipaddress.IPv4Network(_normalize_ipv4_cidr(src)) for src in allowed_sources}
         allowed = {str(segment) for segment in segments}
         conflicts: list[str] = []
         for entry in entries:
@@ -441,9 +434,7 @@ class UfwFirewallManager:
         """Verify UFW is active and ``port`` allows exactly the expected source CIDRs."""
         validate_port(port)
         entries = self._require_active_numbered_status(port)
-        segments = {
-            ipaddress.IPv4Network(_normalize_ipv4_cidr(cidr)) for cidr in expected_cidrs
-        }
+        segments = {ipaddress.IPv4Network(_normalize_ipv4_cidr(cidr)) for cidr in expected_cidrs}
         expected = {str(segment) for segment in segments}
         port_entries = [entry for entry in entries if entry.covers_port(port)]
         present_allows = {
@@ -579,4 +570,3 @@ class UfwFirewallManager:
             if self._fs.exists(self._ufw_default_config)
             else ""
         )
-

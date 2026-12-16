@@ -45,9 +45,7 @@ def test_install_identity_rejects_bad_protocol(protocol: str) -> None:
 def test_install_identity_declares_no_secret_fields() -> None:
     for field in dataclasses.fields(InstallIdentity):
         assert "SecretStr" not in str(field.type)
-        assert not any(
-            word in field.name for word in ("secret", "private", "password", "token")
-        )
+        assert not any(word in field.name for word in ("secret", "private", "password", "token"))
 
 
 def test_install_progress_json_round_trip() -> None:

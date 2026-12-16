@@ -92,9 +92,7 @@ def test_traffic_guard_retries_a_transient_mangle_failure(tmp_path: Path) -> Non
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFRONT)
     state = host.state_store.load_state()
-    reloads_before = host.runner.count(
-        "systemctl", "reload-or-restart", "easy_x-xray.service"
-    )
+    reloads_before = host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service")
     host.runner.downlink_bytes = 2000
     host.runner.fail_once_matches.append("iptables -t mangle -w 5 -L easy_x-cdn")
 
@@ -108,8 +106,7 @@ def test_traffic_guard_retries_a_transient_mangle_failure(tmp_path: Path) -> Non
     # 就地重试一次就够：不写阻断态、不重载代理、不动订阅。
     assert host.clock.sleeps == [2.0]
     assert (
-        host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service")
-        == reloads_before
+        host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service") == reloads_before
     )
 
 
@@ -213,8 +210,7 @@ def test_apply_local_unblock_rolls_over_a_finished_billing_period(tmp_path: Path
     assert usage.used_bytes == 0
     assert not usage.blocked and usage.enforced
     limit_bytes = (
-        host.state_store.load_state().cdn_traffic_protection_gb
-        or DEFAULT_CDN_TRAFFIC_PROTECTION_GB
+        host.state_store.load_state().cdn_traffic_protection_gb or DEFAULT_CDN_TRAFFIC_PROTECTION_GB
     ) * (1024**3)
     assert host.container.userinfo_file().read_text(encoding="utf-8") == (
         f"upload=0; download=0; total={limit_bytes}; expire=1780272000"
@@ -244,9 +240,7 @@ def test_traffic_guard_read_failure_marks_blocked_before_enforcing_and_short_cir
     host = _Host(tmp_path)
     state = _install(host, ProtocolId.REALITY_CLOUDFRONT).state
     traffic_guard.sync_cdn_traffic(host.container, state)
-    host.runner.fail_matches.extend(
-        ["-j easy_x-cdn", "reload-or-restart easy_x-xray.service"]
-    )
+    host.runner.fail_matches.extend(["-j easy_x-cdn", "reload-or-restart easy_x-xray.service"])
 
     with pytest.raises(ExternalCommandError):
         traffic_guard.sync_cdn_traffic(host.container, state)
@@ -530,8 +524,7 @@ def test_traffic_guard_on_cloudfront_blocks_the_cdn_inbound_and_rolls_over(tmp_p
     assert state.cdn_traffic_protection_gb == DEFAULT_CDN_TRAFFIC_PROTECTION_GB
     assert (host.paths.systemd_dir / "easy_x-cdn-traffic-guard.timer").exists()
     assert host.container.userinfo_file().read_text(encoding="utf-8") == (
-        f"upload=0; download=0; total={DEFAULT_CDN_TRAFFIC_PROTECTION_GB * _GIB}; "
-        "expire=1780272000"
+        f"upload=0; download=0; total={DEFAULT_CDN_TRAFFIC_PROTECTION_GB * _GIB}; expire=1780272000"
     )
 
     state = replace(state, cdn_traffic_protection_gb=1)
@@ -593,8 +586,7 @@ def test_apply_local_converges_the_guard_units_and_userinfo(tmp_path: Path) -> N
         "easy_x-cdn-traffic-guard.timer",
     ) in host.runner.calls
     assert host.container.userinfo_file().read_text(encoding="utf-8") == (
-        f"upload=0; download=0; total={DEFAULT_CDN_TRAFFIC_PROTECTION_GB * _GIB}; "
-        "expire=1780272000"
+        f"upload=0; download=0; total={DEFAULT_CDN_TRAFFIC_PROTECTION_GB * _GIB}; expire=1780272000"
     )
     assert "Subscription-Userinfo" in host.paths.caddy_config.read_text(encoding="utf-8")
 
@@ -611,4 +603,3 @@ def test_without_a_subscription_no_userinfo_file_is_maintained(tmp_path: Path) -
     # Caddyfile 不引用这个文件时，每 15 秒的采样也不应该再写它。
     assert not userinfo.exists()
     assert "Subscription-Userinfo" not in host.paths.caddy_config.read_text(encoding="utf-8")
-

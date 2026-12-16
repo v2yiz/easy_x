@@ -191,7 +191,5 @@ def run_cleanup_partial(container: ServiceContainer) -> RollbackReport:
             raise StateError("已存在 state.json，拒绝执行 cleanup-partial")
         progress = store.load_progress()
         if progress is None:
-            raise StateError(
-                f"没有 {container.paths.install_progress_file.name}，无需清理"
-            )
+            raise StateError(f"没有 {container.paths.install_progress_file.name}，无需清理")
         return InstallJournal(store, container).rollback_local(progress)

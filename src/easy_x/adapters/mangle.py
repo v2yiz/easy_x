@@ -37,9 +37,7 @@ class MangleTrafficCounter:
         for chain, match in self._jumps():
             owned = [
                 line
-                for line in run_checked(
-                    self._runner, [*_IPTABLES, "-S", chain]
-                ).stdout.splitlines()
+                for line in run_checked(self._runner, [*_IPTABLES, "-S", chain]).stdout.splitlines()
                 if f"-j {self._chain}" in line
             ]
             if not owned:

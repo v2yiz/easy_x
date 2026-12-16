@@ -224,9 +224,7 @@ def test_install_keeps_the_port_an_interrupted_migration_already_switched(
     drop_in, sshd_config = _seed_interrupted_port_migration(host)
 
     # 端口提问里选 1（迁到 22222）：沿用已写的配置，并把主机初始化完整跑完。
-    code, out, err, io = _install(
-        host, ["2", "1", *_CLOUDFLARE_ANSWERS], [_CF_TOKEN, ""]
-    )
+    code, out, err, io = _install(host, ["2", "1", *_CLOUDFLARE_ANSWERS], [_CF_TOKEN, ""])
 
     assert code == 0, err or out
     marker = host.state_store.load_host_init_marker()
@@ -246,9 +244,7 @@ def test_install_keeps_22_and_drops_the_port_an_interrupted_migration_wrote(
     drop_in, _ = _seed_interrupted_port_migration(host)
 
     # 选 2（保持现状）：回到镜像自带的 22，撤掉 easy_x 写的 22222。
-    code, out, err, io = _install(
-        host, ["2", "2", *_CLOUDFLARE_ANSWERS], [_CF_TOKEN, ""]
-    )
+    code, out, err, io = _install(host, ["2", "2", *_CLOUDFLARE_ANSWERS], [_CF_TOKEN, ""])
 
     assert code == 0, err or out
     assert "撤掉 easy_x 写的 22222" in "".join(io.written)

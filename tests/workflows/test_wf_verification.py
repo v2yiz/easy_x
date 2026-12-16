@@ -67,8 +67,7 @@ def test_verify_without_subscription_probes_the_closed_endpoint_and_the_public_e
 
     # 本机未知路径探针与公网同口径：带源站守卫的拓扑用 POST，404 才证明守卫生效。
     method, local_url, headers = next(
-        request for request in host.http.requests
-        if request[1].endswith("/__easy_x_404_check__")
+        request for request in host.http.requests if request[1].endswith("/__easy_x_404_check__")
     )
     assert method == ("POST" if guarded else "GET")
     assert (headers is not None) is guarded

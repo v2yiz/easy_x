@@ -57,10 +57,7 @@ _SUB_ROUTE_HEAD = (
     "%(indent)shandle @easy_x_sub {",
     "%(indent)s\troute {",
     "%(indent)s\t\troot * %(subscription_dir)s",
-    *(
-        '%(indent)s\t\theader ' + header
-        for header in _SUB_HEADERS
-    ),
+    *("%(indent)s\t\theader " + header for header in _SUB_HEADERS),
     "",
     "%(indent)s\t\t%(sub_bad_method_matcher)s",
     "%(indent)s\t\t%(sub_bad_method_respond)s",
@@ -68,9 +65,7 @@ _SUB_ROUTE_HEAD = (
     "%(indent)s\t\t%(sub_denied_respond)s",
 )
 
-_SUB_ROUTE_USERINFO = (
-    '%(indent)s\t\theader Subscription-Userinfo "{file.%(userinfo)s}"',
-)
+_SUB_ROUTE_USERINFO = ('%(indent)s\t\theader Subscription-Userinfo "{file.%(userinfo)s}"',)
 
 _SUB_ROUTE_UNAVAILABLE = (
     "%(indent)s\t\trespond 503",
@@ -80,8 +75,7 @@ _SUB_ROUTE_UNAVAILABLE = (
 )
 
 _SUB_ROUTE_MATCHERS = (
-    "%(indent)s\t\t@easy_x_sub_yaml_flag expression "
-    "{query.flag}.lowerAscii() in [%(yaml_flags)s]",
+    "%(indent)s\t\t@easy_x_sub_yaml_flag expression {query.flag}.lowerAscii() in [%(yaml_flags)s]",
     "%(indent)s\t\t@easy_x_sub_base64_flag expression "
     "{query.flag}.lowerAscii() in [%(base64_flags)s]",
     "%(indent)s\t\t@easy_x_sub_yaml_ua expression "
@@ -359,8 +353,7 @@ def _mihomo_handler(matcher: str, state: State, indent: str) -> list[str]:
     body = f"{indent}\t\t"
     return [
         f"{body}handle {matcher} {{",
-        f'{body}\theader Content-Disposition "attachment; '
-        f'filename={state.sub_download_name}"',
+        f'{body}\theader Content-Disposition "attachment; filename={state.sub_download_name}"',
         f"{body}\thandle @easy_x_sub_all {{",
         f"{body}\t\trewrite * /mihomo-all.yaml",
         f"{body}\t}}",
@@ -456,9 +449,7 @@ def _ruleset_path_base(state: State) -> str:
 def _ruleset_matcher_line(state: State) -> str:
     """The owner-token-derived path matcher of the server-hosted rule-set mirror."""
     base = _ruleset_path_base(state)
-    paths = " ".join(
-        f"{base}/{ruleset.name}.mrs" for ruleset in REMOTE_RULESETS
-    )
+    paths = " ".join(f"{base}/{ruleset.name}.mrs" for ruleset in REMOTE_RULESETS)
     return f"@easy_x_ruleset path {paths}"
 
 
@@ -537,7 +528,7 @@ def _parse_caddyfile(content: str) -> tuple[_CaddyNode, ...]:
                 escaped = char == "\\" and not escaped
                 word.append(char)
                 continue
-            if char in "\"`":
+            if char in '"`':
                 quote = char
                 word.append(char)
                 continue
@@ -597,9 +588,7 @@ def _unique(node: _CaddyNode, tokens: tuple[str, ...], message: str) -> _CaddyNo
     return matches[0]
 
 
-def _expect_lines(
-    nodes: Sequence[_CaddyNode], line: str, expected: int, message: str
-) -> None:
+def _expect_lines(nodes: Sequence[_CaddyNode], line: str, expected: int, message: str) -> None:
     """Assert exactly ``expected`` nodes of this subtree equal ``line`` verbatim."""
     _expect(sum(node.text == line for node in _walk(nodes)) == expected, message)
 
@@ -657,8 +646,7 @@ def validate_caddyfile(
     )
     sites = nodes[1:]
     routes = [
-        _unique(site, ("route",), f"站点 {site.label} 必须恰有一个 route 块")
-        for site in sites
+        _unique(site, ("route",), f"站点 {site.label} 必须恰有一个 route 块") for site in sites
     ]
     # 绑定地址按 token 判定：Reality 拓扑固定回环 127.0.0.1；非 Reality 拓扑（模式 2）
     # 固定 IPv4 0.0.0.0，避免 Caddy 默认监听 [::]:443 绕过 IPV6=no 的 UFW 白名单。
@@ -862,9 +850,7 @@ def validate_caddyfile(
         ),
         (_vless_matcher_line(state), 1 if guarded else 0, "CDN 路径 matcher"),
     ):
-        _expect_lines(
-            nodes, line, expected, f"{hint} 必须恰好一行且逐字等于渲染期的 `{line}`"
-        )
+        _expect_lines(nodes, line, expected, f"{hint} 必须恰好一行且逐字等于渲染期的 `{line}`")
     # reverse_proxy 只允许出现在 CDN 代理块里，阻断态一处都不能有。
     scheme = "h2c://" if spec.cdn_transport == "xhttp" else ""
     backend = f"{scheme}127.0.0.1:{PORT_LOCAL_CDN_BACKEND}"

@@ -81,9 +81,7 @@ _PRIVATE_NETWORKS: tuple[ipaddress.IPv4Network, ...] = tuple(
     ipaddress.IPv4Network(cidr) for cidr in PRIVATE_IPV4_CIDRS
 )
 
-_RESERVED_NODE_NAMES_LOWER: frozenset[str] = frozenset(
-    name.lower() for name in RESERVED_NODE_NAMES
-)
+_RESERVED_NODE_NAMES_LOWER: frozenset[str] = frozenset(name.lower() for name in RESERVED_NODE_NAMES)
 _HEADER_SECRET_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{1,256}\Z")
 _VLESS_PATH_MAX_LENGTH = 128
 _LOCAL_NODE_NAME_MAX_LENGTH = 64
@@ -177,11 +175,7 @@ def validate_hostname_labels(
             raise ValidationError(f"{field_name} labels must not start or end with '-'")
         legal = all(
             character.isascii()
-            and (
-                character.isalnum()
-                or character == "-"
-                or (allow_underscore and character == "_")
-            )
+            and (character.isalnum() or character == "-" or (allow_underscore and character == "_"))
             for character in label
         )
         if not legal:
@@ -193,9 +187,7 @@ def _is_ipv4_form_label(label: str) -> bool:
     return label.isdigit() or label.lower().startswith("0x")
 
 
-def validate_fqdn(
-    value: str, *, field_name: str = "domain", allow_underscore: bool = False
-) -> str:
+def validate_fqdn(value: str, *, field_name: str = "domain", allow_underscore: bool = False) -> str:
     """Return a normalised lowercase hostname, rejecting literals and decorations."""
     if not isinstance(value, str):
         raise ValidationError(f"{field_name} must be a string")
@@ -378,9 +370,7 @@ def validate_subscription_config(
     )
     forbidden_lower = {name.lower() for name in cdn_group_forbidden_names}
     if derived_group is not None and derived_group.lower() in forbidden_lower:
-        raise ValidationError(
-            f"CDN proxy group name collides with a local node: {derived_group}"
-        )
+        raise ValidationError(f"CDN proxy group name collides with a local node: {derived_group}")
     reserved_names = _RESERVED_NODE_NAMES_LOWER
     local_names = {name.lower() for name in local_node_names}
     if derived_group is not None:

@@ -1,7 +1,5 @@
 """End-to-end tests for the cloud adapters (fake ports, isolated files)."""
 
-
-
 import json
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -69,6 +67,7 @@ _MANAGED_DRIFT_PATHS: tuple[tuple[str, object], ...] = (
 
 """End-to-end tests for the cloud adapters (fake ports, isolated files)."""
 
+
 class _FakeHttpClient:
     """HttpClient double replaying canned responses per (method, url)."""
 
@@ -120,6 +119,7 @@ class _ScriptedHttpClient:
             raise AssertionError(f"unexpected request: {method} {url}")
         return self._responses.pop(0)
 
+
 class _ScriptedRunner:
     """CommandRunner double answering from an ordered script of results."""
 
@@ -150,6 +150,7 @@ class _ScriptedRunner:
     def assert_exhausted(self) -> None:
         assert not self._results, f"unconsumed scripted results: {self._results}"
 
+
 class _RespondingRunner:
     """CommandRunner double that answers every call through one callback."""
 
@@ -172,6 +173,7 @@ class _RespondingRunner:
         self.calls.append((command, env, input_data, timeout))
         return self._responder(command, input_data)
 
+
 class _FakeClock:
     """Clock double whose sleep advances monotonic time."""
 
@@ -190,8 +192,10 @@ class _FakeClock:
         self.sleeps.append(seconds)
         self._now += seconds
 
+
 def _cf_url(path: str) -> str:
     return f"{CLOUDFLARE_API_BASE}{path}"
+
 
 def _cf_success(result: object, info: Mapping[str, object] | None = None) -> HttpResponse:
     document: dict[str, object] = {"success": True, "result": result}
@@ -199,12 +203,14 @@ def _cf_success(result: object, info: Mapping[str, object] | None = None) -> Htt
         document["result_info"] = dict(info)
     return HttpResponse(status=200, headers={}, body=json.dumps(document).encode("utf-8"))
 
+
 def _cf_failure(status: int, code: int = 1000, message: str = "denied") -> HttpResponse:
     document: dict[str, object] = {
         "success": False,
         "errors": [{"code": code, "message": message}],
     }
     return HttpResponse(status=status, headers={}, body=json.dumps(document).encode("utf-8"))
+
 
 def _dns_records_url(
     zone_id: str,
@@ -220,8 +226,10 @@ def _dns_records_url(
         parameters.append(f"type={record_type}")
     return _cf_url(f"/zones/{zone_id}/dns_records?{'&'.join(parameters)}")
 
+
 def _rulesets_url(zone_id: str, *, page: int = 1) -> str:
     return _cf_url(f"/zones/{zone_id}/rulesets?page={page}&per_page=50")
+
 
 def _dns_payload(
     record_id: str,
@@ -242,6 +250,7 @@ def _dns_payload(
         "comment": comment,
     }
 
+
 def _owned_record() -> DnsRecord:
     return DnsRecord(
         id="record-1",
@@ -253,8 +262,10 @@ def _owned_record() -> DnsRecord:
         comment=CF_MANAGED_COMMENT,
     )
 
+
 def _aws_result(payload: object) -> CommandResult:
     return CommandResult(returncode=0, stdout=json.dumps(payload), stderr="")
+
 
 def _distribution_summary(
     distribution_id: str,
@@ -281,6 +292,7 @@ def _distribution_summary(
         "ViewerCertificate": {"ACMCertificateArn": _ACM_ARN},
     }
 
+
 def _distribution_description(
     distribution_id: str,
     *,
@@ -304,6 +316,7 @@ def _distribution_description(
         },
     }
 
+
 def _assert_credentials_only_in_env(
     runner: _ScriptedRunner | _RespondingRunner, secrets: Sequence[str]
 ) -> None:
@@ -316,9 +329,11 @@ def _assert_credentials_only_in_env(
             for secret in secrets:
                 assert secret not in argument
 
+
 def _created_config() -> dict[str, object]:
     """The config AWS echoes back right after create-distribution: already managed."""
     return _managed_distribution_config()
+
 
 def _managed_distribution_config(**overrides: object) -> dict[str, object]:
     """A get-distribution-config payload whose managed fields already match."""
@@ -372,17 +387,20 @@ def _managed_distribution_config(**overrides: object) -> dict[str, object]:
     config.update(overrides)
     return config
 
+
 def _certbot_adapter(
     runner: _ScriptedRunner | _RespondingRunner, root: Path
 ) -> tuple[CertbotAdapter, Path]:
     letsencrypt = root / "letsencrypt"
     return CertbotAdapter(runner, AtomicFileStore(), letsencrypt_dir=letsencrypt), letsencrypt
 
+
 def _write_lineage(letsencrypt: Path, lineage: str = "easy_x") -> None:
     store = AtomicFileStore()
     live = letsencrypt / "live" / lineage
     for name in ("cert.pem", "privkey.pem", "fullchain.pem"):
         store.write_atomic(live / name, b"placeholder")
+
 
 def _set_path(node: object, path: str, value: object) -> None:
     keys = path.split(".")
@@ -394,10 +412,12 @@ def _set_path(node: object, path: str, value: object) -> None:
     else:
         node[last] = value  # type: ignore[index]
 
+
 def _get_path(node: object, path: str) -> object:
     for key in path.split("."):
         node = node[int(key)] if isinstance(node, list) else node[key]  # type: ignore[index]
     return node
+
 
 def _acm_summary(**overrides: object) -> dict[str, object]:
     summary: dict[str, object] = {
@@ -408,13 +428,16 @@ def _acm_summary(**overrides: object) -> dict[str, object]:
     summary.update(overrides)
     return summary
 
+
 def _managed_tags() -> CommandResult:
     return _aws_result({"Tags": [{"Key": CF_MANAGED_COMMENT, "Value": CF_MANAGED_TAG_VALUE}]})
+
 
 def _pending_describe(**certificate: object) -> CommandResult:
     document: dict[str, object] = {"Status": "PENDING_VALIDATION"}
     document.update(certificate)
     return _aws_result({"Certificate": document})
+
 
 def _cname_record() -> dict[str, object]:
     return {

@@ -1,8 +1,5 @@
 """End-to-end workflow tests with fake ports, a fake host root and isolated tmp paths."""
 
-
-
-
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
@@ -60,8 +57,6 @@ _AWS_KEY = "AKIAVAPNELVJJ9335XY"
 _AWS_SECRET = "aws-secret-value-do-not-persist"
 
 
-
-
 _RESUME_UUID = "0f0e0d0c-0b0a-4909-8807-060504030201"
 
 _CAMOUFLAGE_BYTES = b"<html>custom camouflage</html>\n"
@@ -75,6 +70,7 @@ _GIB = 1024**3
 _SSHD_DEFAULT_PORT = 22
 
 """End-to-end workflow tests with fake ports, a fake host root and isolated tmp paths."""
+
 
 class _Store:
     """AtomicFileStore that virtualises kernel pseudo files and records chmod calls."""
@@ -113,6 +109,7 @@ class _Store:
 
     def chmod(self, path: Path, mode: int) -> None:
         self.chmod_calls.append((path, mode))
+
 
 class _Runner:
     """CommandRunner double that answers the host commands the workflows issue."""
@@ -261,8 +258,7 @@ class _Runner:
                 ),
             ]
             body = "".join(
-                f"[{index}] {port}/tcp {action} IN {source}"
-                f"{f'  # {comment}' if comment else ''}\n"
+                f"[{index}] {port}/tcp {action} IN {source}{f'  # {comment}' if comment else ''}\n"
                 for index, (port, action, source, comment) in enumerate(rows, start=1)
             )
             return CommandResult(0, f"Status: active\n\n{body}", "")
@@ -344,8 +340,8 @@ class _Runner:
                 self.ufw_scoped_rules.pop(idx - len(self.ufw_denies) - len(self.ufw_rules))
             else:
                 third = sorted(self.ufw_third_party_allows)
-                offset = idx - len(self.ufw_denies) - len(self.ufw_rules) - len(
-                    self.ufw_scoped_rules
+                offset = (
+                    idx - len(self.ufw_denies) - len(self.ufw_rules) - len(self.ufw_scoped_rules)
                 )
                 if 0 <= offset < len(third):
                     self.ufw_third_party_allows.discard(third[offset])
@@ -430,6 +426,7 @@ class _Runner:
             f"tcp spt:{PORT_LOCAL_CDN_BACKEND}\n"
         )
 
+
 class _Http:
     """HttpClient double that answers the acceptance probes from the local files."""
 
@@ -477,6 +474,7 @@ class _Http:
 
     def sub_probe_headers(self) -> list[Mapping[str, str] | None]:
         return [headers for url, headers in self.calls if "token=invalid" in url]
+
 
 class _Cloudflare:
     """CloudflareGateway double with recorded ownership-aware deletions."""
@@ -583,6 +581,7 @@ class _Cloudflare:
     ) -> tuple[str, str]:
         self.calls.append(f"transform_rule:{hostname}")
         return ("ruleset-transform", "rule-transform")
+
 
 class _CloudFront:
     """AwsCloudFrontGateway double with one canned distribution per alias."""
@@ -739,6 +738,7 @@ class _CloudFront:
             )
         return self.orphan_web_acls, self.orphan_web_acl_errors
 
+
 class _Certbot:
     """CertbotGateway double backed by an in-memory lineage registry."""
 
@@ -794,6 +794,7 @@ class _Certbot:
             raise CloudApiError("injected fingerprint mismatch")
         return expected_sha256
 
+
 class _Cores:
     """CoreInstaller double that writes fake binaries instead of downloading releases."""
 
@@ -825,6 +826,7 @@ class _Cores:
         resolved_arch: ArchName = "arm64" if arch == "arm64" else "amd64"
         resolved_version = default_version if version is None else version.removeprefix("v")
         return CoreInstallResult(core, resolved_version, binary, resolved_arch)
+
 
 class _Clock:
     def __init__(self) -> None:
@@ -900,8 +902,10 @@ class _Host:
         )
         self.state_store = StateStore(self.store, self.paths)
 
+
 def _subscription() -> SubscriptionConfig:
     return SubscriptionConfig(allowed_tokens={"alice": SecretStr(_ALICE_TOKEN)}, nodes=())
+
 
 def _external_node_document() -> dict[str, object]:
     """An edit-sub document that adds one aggregated node and rotates the token."""
@@ -922,6 +926,7 @@ def _external_node_document() -> dict[str, object]:
             }
         ],
     }
+
 
 def _request(protocol: ProtocolId, **overrides: object) -> install.InstallRequest:
     spec = get_topology(protocol)
@@ -949,12 +954,14 @@ def _request(protocol: ProtocolId, **overrides: object) -> install.InstallReques
     payload.update(overrides)
     return install.InstallRequest(**payload)  # type: ignore[arg-type]
 
+
 def _init(host: _Host, *, tcp_acceleration: str = "bbr", ssh_port: int | None = None) -> None:
     host_init.run_init(
         host.container,
         tcp_acceleration=tcp_acceleration,  # type: ignore[arg-type]
         ssh_port=ssh_port,
     )
+
 
 def _install(host: _Host, protocol: ProtocolId, **overrides: object) -> install.InstallResult:
     init_overrides = {
@@ -965,19 +972,23 @@ def _install(host: _Host, protocol: ProtocolId, **overrides: object) -> install.
     host.runner.listen_ports = set(required_listen_ports(protocol))
     return install.run_install(host.container, _request(protocol, **overrides))
 
+
 def _subscription_products(host: _Host) -> list[str]:
     directory = host.paths.subscription_dir
     if not directory.exists():
         return []
     return sorted(path.name for path in directory.iterdir() if path.is_file())
 
+
 def _caddy_is_blocked(host: _Host) -> bool:
     """Whether the published Caddyfile carries the 503 CDN-blocking route."""
     return "respond 503" in host.paths.caddy_config.read_text(encoding="utf-8")
 
+
 def _xray_tags(host: _Host) -> list[str]:
     config = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
     return [str(inbound["tag"]) for inbound in config["inbounds"]]
+
 
 def _progress(protocol: ProtocolId, steps: tuple[str, ...]) -> InstallProgress:
     return InstallProgress(
@@ -987,6 +998,7 @@ def _progress(protocol: ProtocolId, steps: tuple[str, ...]) -> InstallProgress:
         completed_local_steps=steps,
         retained_cloud_inventory=(),
     )
+
 
 class _Skyline:
     """Skyline double reporting the outcome the workflow must react to."""
@@ -1001,16 +1013,12 @@ class _Skyline:
         self._sysctl_file = sysctl_file
         self._runner = runner
 
-    def install_and_enable(
-        self, arch: str, *, on_step: Callable[[str], None] | None = None
-    ) -> str:
+    def install_and_enable(self, arch: str, *, on_step: Callable[[str], None] | None = None) -> str:
         self.archs.append(arch)
         self._write_tuning()
         return self.outcome
 
-    def ensure_applied(
-        self, arch: str, *, on_step: Callable[[str], None] | None = None
-    ) -> str:
+    def ensure_applied(self, arch: str, *, on_step: Callable[[str], None] | None = None) -> str:
         self.archs.append(arch)
         self.applied = True
         self.got_on_step = on_step is not None
@@ -1021,9 +1029,7 @@ class _Skyline:
         if self._sysctl_file is None:
             return
         self._sysctl_file.parent.mkdir(parents=True, exist_ok=True)
-        self._sysctl_file.write_text(
-            "\n".join(TCP_TUNING_SETTINGS) + "\n", encoding="utf-8"
-        )
+        self._sysctl_file.write_text("\n".join(TCP_TUNING_SETTINGS) + "\n", encoding="utf-8")
         # The real manager applies its drop-in right away; only then do the sysctl
         # runtime values match the file again.
         if self._runner is not None:

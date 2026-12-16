@@ -96,9 +96,7 @@ def install_zabbly_kernel(
             "Signed-By: /etc/apt/keyrings/zabbly.asc\n"
         )
         fs.write_atomic(sources_file, sources.encode("utf-8"), mode=0o644)
-        run_checked(
-            runner, ["apt-get", *_APT_OPTIONS, "update"], env=_APT_ENV, timeout=120.0
-        )
+        run_checked(runner, ["apt-get", *_APT_OPTIONS, "update"], env=_APT_ENV, timeout=120.0)
         run_checked(
             runner,
             [
@@ -131,9 +129,7 @@ def install_zabbly_kernel(
         fs.remove(keyring_file)
         if kernel_installed:
             # 验收失败时取回本次装上的内核包，不留下无法解释的半升级状态。
-            runner.run(
-                ["apt-get", *_APT_OPTIONS, "remove", "-y", "linux-zabbly"], env=_APT_ENV
-            )
+            runner.run(["apt-get", *_APT_OPTIONS, "remove", "-y", "linux-zabbly"], env=_APT_ENV)
         runner.run(["apt-get", *_APT_OPTIONS, "update"], env=_APT_ENV, timeout=120.0)
         raise
     finally:

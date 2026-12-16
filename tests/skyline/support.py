@@ -1,7 +1,5 @@
 """End-to-end contracts for Skyline Speeder, the Zabbly kernel and TCP resume."""
 
-
-
 import hashlib
 import io
 import json
@@ -35,9 +33,7 @@ _RELEASE_TAG = "v0.6.0"
 
 _FQ_QDISC = json.dumps([{"kind": "fq", "handle": "0:", "root": True, "refcnt": 2}])
 
-_PFIFO_QDISC = json.dumps(
-    [{"kind": "pfifo_fast", "handle": "0:", "root": True, "refcnt": 2}]
-)
+_PFIFO_QDISC = json.dumps([{"kind": "pfifo_fast", "handle": "0:", "root": True, "refcnt": 2}])
 
 _GPG_KEY = (
     "tru::1:1700000000:0:3:1:5\n"
@@ -58,12 +54,11 @@ _ZABBLY_PUBLIC_KEY_BUNDLE = "\n".join(
 
 """End-to-end contracts for Skyline Speeder, the Zabbly kernel and TCP resume."""
 
+
 class _Runner:
     """CommandRunner double answering from a fixed table and recording argv."""
 
-    def __init__(
-        self, responder: Callable[[tuple[str, ...]], CommandResult] | None = None
-    ) -> None:
+    def __init__(self, responder: Callable[[tuple[str, ...]], CommandResult] | None = None) -> None:
         self.calls: list[tuple[str, ...]] = []
         self.timeouts: list[float | None] = []
         self.envs: list[Mapping[str, str] | None] = []
@@ -86,6 +81,7 @@ class _Runner:
 
     def issued(self, *prefix: str) -> list[tuple[str, ...]]:
         return [call for call in self.calls if call[: len(prefix)] == prefix]
+
 
 class _Http:
     """HttpClient double serving canned bytes per url."""
@@ -115,6 +111,7 @@ class _Http:
         )
         return HttpResponse(status=200, headers={}, body=self._responses[url], final_url=final_url)
 
+
 class _IO:
     """PromptIO double that fails loudly instead of blocking on stdin."""
 
@@ -133,8 +130,10 @@ class _IO:
     def get_env(self, name: str) -> str | None:
         return None
 
+
 def _success(argv: tuple[str, ...]) -> CommandResult:
     return CommandResult(0, "", "")
+
 
 def _table(
     entries: Mapping[tuple[str, ...], CommandResult],
@@ -147,6 +146,7 @@ def _table(
 
     return responder
 
+
 def _healthy_host(
     *,
     qdisc: str = _FQ_QDISC,
@@ -158,9 +158,7 @@ def _healthy_host(
         {
             ("uname", "-r"): CommandResult(0, kernel + "\n", ""),
             ("getconf", "GNU_LIBC_VERSION"): CommandResult(0, "glibc 2.39\n", ""),
-            ("ip", "-o", "-4", "route", "show", "to", "default"): CommandResult(
-                0, _ETH0_ROUTE, ""
-            ),
+            ("ip", "-o", "-4", "route", "show", "to", "default"): CommandResult(0, _ETH0_ROUTE, ""),
             ("tc", "-j", "qdisc", "show", "dev", "eth0"): CommandResult(0, qdisc, ""),
             ("tc", "-j", "filter", "show", "dev", "eth0"): CommandResult(0, filters, ""),
             ("sysctl", "-n", "net.ipv4.tcp_congestion_control"): CommandResult(
@@ -173,6 +171,7 @@ def _healthy_host(
         }
     )
 
+
 def _tarball(files: Mapping[str, bytes]) -> bytes:
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as bundle:
@@ -183,17 +182,22 @@ def _tarball(files: Mapping[str, bytes]) -> bytes:
             bundle.addfile(info, io.BytesIO(payload))
     return buffer.getvalue()
 
+
 def _source_archive() -> bytes:
     return _tarball({"install.sh": b"#!/bin/sh\nexit 0\n", "README.md": b"readme\n"})
+
 
 def _artifact_archive() -> bytes:
     return _tarball({"usr/bin/skyline-speederd": b"binary\n"})
 
+
 def _digest_document(data: bytes, name: str) -> bytes:
     return f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode()
 
+
 def _release_asset_url(suffix: str) -> str:
     return f"{SKYLINE_RELEASE_BASE}/{_RELEASE_TAG}/skyline-speeder-{_RELEASE_TAG}-{suffix}.tar.gz"
+
 
 def _archives(*, source_digest: bytes | None = None) -> dict[str, bytes]:
     """The latest-release redirect plus both assets and their published digests."""
@@ -210,11 +214,13 @@ def _archives(*, source_digest: bytes | None = None) -> dict[str, bytes]:
         f"{_release_asset_url('x86_64')}.sig": b"signature\n",
     }
 
+
 def _write_kernel_requirements(root: Path) -> None:
     for relative in ("sys/kernel/btf/vmlinux", "sys/fs/cgroup/cgroup.controllers"):
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"1\n")
+
 
 def _skyline(
     root: Path,
@@ -230,6 +236,7 @@ def _skyline(
         SkylineManager(runner, http, AtomicFileStore(), paths, host_root=root),
         runner,
     )
+
 
 def _state() -> State:
     return State(
@@ -264,6 +271,7 @@ def _state() -> State:
         origin_header_secret=SecretStr("origin-secret-qzxef-7"),
     )
 
+
 def _container(
     root: Path, responder: Callable[[tuple[str, ...]], CommandResult]
 ) -> ServiceContainer:
@@ -281,6 +289,7 @@ def _container(
         certbot=cast(CertbotGateway, object()),
         host_root=root,
     )
+
 
 def _run_cli(
     argv: Sequence[str],
@@ -301,16 +310,18 @@ def _run_cli(
     )
     return code, out.getvalue(), err.getvalue()
 
+
 def _save_init_marker(host: object, mode: str) -> None:
     paths = host.paths  # type: ignore[attr-defined]
     fs = host.fs  # type: ignore[attr-defined]
     fs.write_atomic(
         paths.host_init_marker_file,
-        json.dumps(
-            {"schema_version": 1, "tcp_acceleration": mode, "ssh_port": None}
-        ).encode("utf-8"),
+        json.dumps({"schema_version": 1, "tcp_acceleration": mode, "ssh_port": None}).encode(
+            "utf-8"
+        ),
         mode=0o600,
     )
+
 
 def _zabbly_key_responder(colon_output: str) -> Callable[[tuple[str, ...]], CommandResult]:
     """Answer the kernel probe and the pinned-key inspection of one install attempt."""
@@ -324,6 +335,7 @@ def _zabbly_key_responder(colon_output: str) -> Callable[[tuple[str, ...]], Comm
 
     return responder
 
+
 def _manager(
     root: Path, responder: Callable[[tuple[str, ...]], CommandResult]
 ) -> tuple[SkylineManager, _Runner, _Http]:
@@ -336,6 +348,7 @@ def _manager(
         runner,
         http,
     )
+
 
 def _installed_marker(root: Path) -> None:
     source = PathLayout.for_root(root).skyline_source_dir

@@ -197,9 +197,7 @@ class CloudflareAdapter:
         return json_string_field(result[0], "id", "cloudflare zone lookup")
 
     def get_zone_settings(self, token: SecretStr, zone_id: str) -> ZoneSettingsSnapshot:
-        result, _ = self._api_json(
-            "GET", self._zone_path(zone_id, "/settings/ssl"), token=token
-        )
+        result, _ = self._api_json("GET", self._zone_path(zone_id, "/settings/ssl"), token=token)
         if not isinstance(result, Mapping):
             raise CloudApiError("cloudflare returned a malformed zone setting")
         value = result.get("value")
@@ -210,9 +208,7 @@ class CloudflareAdapter:
     def list_active_zones(self, token: SecretStr) -> tuple[tuple[str, str], ...]:
         """Every active zone the token can see, as ``(zone_id, zone_name)`` pairs."""
         zones: list[tuple[str, str]] = []
-        for entry in self._paged_results(
-            token, "/zones", label="zone", extra=("status=active",)
-        ):
+        for entry in self._paged_results(token, "/zones", label="zone", extra=("status=active",)):
             zones.append(
                 (
                     json_string_field(entry, "id", "cloudflare zone"),
@@ -280,9 +276,7 @@ class CloudflareAdapter:
         normalized_content = (
             content.strip().rstrip(".") if record_type.upper() == "CNAME" else content
         )
-        existing = self.list_dns_records(
-            token, zone_id, name=fqdn, record_type=record_type
-        )
+        existing = self.list_dns_records(token, zone_id, name=fqdn, record_type=record_type)
         if len(existing) > 1:
             raise CloudApiError(f"cloudflare returned {len(existing)} records for {fqdn}")
         payload: dict[str, object] = {
@@ -339,13 +333,9 @@ class CloudflareAdapter:
                 raise
         return True
 
-    def _ruleset_rules(
-        self, token: SecretStr, zone_id: str, ruleset_id: str
-    ) -> list[object]:
+    def _ruleset_rules(self, token: SecretStr, zone_id: str, ruleset_id: str) -> list[object]:
         """The rule list of one ruleset."""
-        detail, _ = self._api_json(
-            "GET", self._ruleset_path(zone_id, ruleset_id), token=token
-        )
+        detail, _ = self._api_json("GET", self._ruleset_path(zone_id, ruleset_id), token=token)
         rules = detail.get("rules") if isinstance(detail, Mapping) else None
         if not isinstance(rules, list):
             raise CloudApiError("cloudflare returned a malformed ruleset")
@@ -471,6 +461,7 @@ class CloudflareAdapter:
                 deleted.append(f"cloudflare:ruleset:{ruleset_id}/{rule_id}")
         return tuple(deleted)
 
+
 def _rule_matches(existing: Mapping[str, object], expected: Mapping[str, object]) -> bool:
     """Whether a rule still carries the shape easy_x authored for that ref."""
     if existing.get("expression") != expected.get("expression"):
@@ -505,4 +496,3 @@ def _rule_id(value: object, ref: str) -> str:
         if isinstance(entry, Mapping) and entry.get("ref") == ref:
             return json_string_field(entry, "id", "cloudflare rule")
     raise CloudApiError(f"cloudflare did not return the rule with ref {ref}")
-

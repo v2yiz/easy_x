@@ -262,7 +262,8 @@ class State:
             spec.cdn_provider != "none"
             and self.cf_node_prefix is not None
             and self.direct_node_name is not None
-            and self.direct_node_name.lower() in {
+            and self.direct_node_name.lower()
+            in {
                 name.lower()
                 for name, _domain in fixed_cdn_endpoints(self.cf_node_prefix, spec.cdn_provider)
             }
@@ -329,11 +330,7 @@ class State:
                 cf_node_prefix = cf_node_prefix.strip()
             if direct_node_name is not None:
                 direct_node_name = direct_node_name.strip()
-            local_names = [
-                name
-                for name in (cf_node_prefix, direct_node_name)
-                if name is not None
-            ]
+            local_names = [name for name in (cf_node_prefix, direct_node_name) if name is not None]
             cdn_group_forbidden: list[str] = (
                 [direct_node_name] if direct_node_name is not None else []
             )
@@ -373,9 +370,7 @@ class State:
                 cf_node_prefix=(
                     None
                     if cf_node_prefix is None
-                    else v.validate_local_node_name(
-                        cf_node_prefix, field_name="cf_node_prefix"
-                    )
+                    else v.validate_local_node_name(cf_node_prefix, field_name="cf_node_prefix")
                 ),
                 vless_uuid=v.validate_uuid(_as_str(raw, "vless_uuid")),
                 vless_path=v.validate_vless_path(_as_str(raw, "vless_path")),
@@ -384,9 +379,7 @@ class State:
                 direct_node_name=(
                     None
                     if direct_node_name is None
-                    else v.validate_local_node_name(
-                        direct_node_name, field_name="direct_node_name"
-                    )
+                    else v.validate_local_node_name(direct_node_name, field_name="direct_node_name")
                 ),
                 reality_private_key=_optional_secret(raw, "reality_private_key"),
                 reality_public_key=_as_optional_str(raw, "reality_public_key"),
@@ -442,18 +435,14 @@ class InstallIdentity:
             or self.reality_public_key is not None
             or self.reality_short_id is not None
         ):
-            raise StateError(
-                f"install identity carries reality fields for {self.protocol.value}"
-            )
+            raise StateError(f"install identity carries reality fields for {self.protocol.value}")
         if self.cf_node_domain is None:
             if spec.cdn_provider != "none":
                 raise StateError(
                     f"install identity is missing cf_node_domain for {self.protocol.value}"
                 )
         elif spec.cdn_provider == "none":
-            raise StateError(
-                f"install identity carries cf_node_domain for {self.protocol.value}"
-            )
+            raise StateError(f"install identity carries cf_node_domain for {self.protocol.value}")
         if spec.cdn_provider != "cloudfront" and self.cf_origin_domain is not None:
             raise StateError(
                 f"install identity carries cloudfront fields for {self.protocol.value}"

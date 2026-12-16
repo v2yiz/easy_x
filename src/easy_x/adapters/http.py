@@ -145,9 +145,7 @@ class UrllibHttpClient:
                 _HttpsOnlyRedirectHandler(parsed.hostname),
                 _PinnedHttpsHandler(resolve_ip=resolve_ip, context=context, timeout=timeout),
             )
-        request = urllib.request.Request(
-            url, data=body, headers=dict(headers or {}), method=method
-        )
+        request = urllib.request.Request(url, data=body, headers=dict(headers or {}), method=method)
         try:
             with opener.open(request, timeout=timeout) as response:
                 chunks: list[bytes] = []

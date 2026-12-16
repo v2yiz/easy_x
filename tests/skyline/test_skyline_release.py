@@ -152,9 +152,7 @@ def test_old_kernel_installs_zabbly_and_defers_to_a_reboot(tmp_path: Path) -> No
             ),
         }
     )
-    skyline, runner = _skyline(
-        tmp_path, responder, archives={ZABBLY_KEY_URL: b"key-material"}
-    )
+    skyline, runner = _skyline(tmp_path, responder, archives={ZABBLY_KEY_URL: b"key-material"})
 
     assert skyline.install_and_enable("amd64") == "pending_reboot"
     assert _APT_INSTALL in runner.calls
@@ -174,9 +172,9 @@ def test_old_kernel_installs_zabbly_and_defers_to_a_reboot(tmp_path: Path) -> No
 def test_secure_boot_refuses_the_zabbly_kernel(tmp_path: Path) -> None:
     efivars = tmp_path / "sys" / "firmware" / "efi" / "efivars"
     efivars.mkdir(parents=True)
-    (
-        efivars / "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
-    ).write_bytes(b"\x06\x00\x00\x00\x01")
+    (efivars / "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c").write_bytes(
+        b"\x06\x00\x00\x00\x01"
+    )
     skyline, runner = _skyline(
         tmp_path,
         _table({("uname", "-r"): CommandResult(0, "6.8.0-40-generic\n", "")}),
@@ -276,9 +274,7 @@ def test_zabbly_kernel_failure_after_install_rolls_the_package_back(
 ) -> None:
     root = PathLayout.for_root(tmp_path)
     (tmp_path / "etc").mkdir(parents=True)
-    (tmp_path / "etc" / "os-release").write_text(
-        "VERSION_CODENAME=noble\n", encoding="utf-8"
-    )
+    (tmp_path / "etc" / "os-release").write_text("VERSION_CODENAME=noble\n", encoding="utf-8")
     (tmp_path / "boot").mkdir()
     key_path = str(root.var_lib_dir / "zabbly-key.asc")
     responder = _table(
@@ -289,9 +285,7 @@ def test_zabbly_kernel_failure_after_install_rolls_the_package_back(
             ),
         }
     )
-    skyline, runner = _skyline(
-        tmp_path, responder, archives={ZABBLY_KEY_URL: b"key-material"}
-    )
+    skyline, runner = _skyline(tmp_path, responder, archives={ZABBLY_KEY_URL: b"key-material"})
 
     with pytest.raises(ExternalCommandError, match="Zabbly 内核镜像"):
         skyline.install_and_enable("amd64")
@@ -303,9 +297,7 @@ def test_zabbly_kernel_failure_after_install_rolls_the_package_back(
 def test_zabbly_kernel_surfaces_a_failing_update_grub(tmp_path: Path) -> None:
     root = PathLayout.for_root(tmp_path)
     (tmp_path / "etc").mkdir(parents=True)
-    (tmp_path / "etc" / "os-release").write_text(
-        "VERSION_CODENAME=noble\n", encoding="utf-8"
-    )
+    (tmp_path / "etc" / "os-release").write_text("VERSION_CODENAME=noble\n", encoding="utf-8")
     (tmp_path / "boot").mkdir()
     (tmp_path / "boot" / "vmlinuz-6.12.9-zabbly-amd64").write_bytes(b"kernel")
     (tmp_path / "boot" / "initrd.img-6.12.9-zabbly-amd64").write_bytes(b"initrd")

@@ -1,17 +1,5 @@
 """Contract tests for the Phase 1 domain models, validators, topology helpers and paths."""
 
-
-
-
-
-
-
-
-
-
-
-
-
 _UUID_REALITY = "0f0e0d0c-0b0a-4909-8807-060504030201"
 
 _UUID_XHTTP = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
@@ -41,6 +29,7 @@ _PROTOCOLS = [
 ]
 
 """Contract tests for the Phase 1 domain models, validators, topology helpers and paths."""
+
 
 def _subscription_payload() -> dict[str, object]:
     reality_node: dict[str, object] = {
@@ -82,6 +71,7 @@ def _subscription_payload() -> dict[str, object]:
         "nodes": [reality_node, xhttp_node],
     }
 
+
 def _subscription_with_node(index: int) -> tuple[dict[str, object], dict[str, object]]:
     config = _subscription_payload()
     nodes = config["nodes"]
@@ -89,6 +79,7 @@ def _subscription_with_node(index: int) -> tuple[dict[str, object], dict[str, ob
     node = nodes[index]
     assert isinstance(node, dict)
     return config, node
+
 
 def _reality_fields() -> dict[str, object]:
     return {
@@ -99,6 +90,7 @@ def _reality_fields() -> dict[str, object]:
         "reality_short_id": "ab12cd34",
     }
 
+
 def _cloudfront_fields() -> dict[str, object]:
     return {
         "subscription_domain": "sub.example.com",
@@ -108,6 +100,7 @@ def _cloudfront_fields() -> dict[str, object]:
         "aws_acm_certificate_arn": "arn:aws:acm:us-east-1:123456789012:certificate/abc-123",
         "cdn_traffic_protection_gb": 985,
     }
+
 
 def _base_payload() -> dict[str, object]:
     return {
@@ -129,6 +122,8 @@ def _base_payload() -> dict[str, object]:
         "vless_path": "/edge",
         "deploy_subscription": True,
     }
+
+
 def _topology_payload(protocol: str) -> dict[str, object]:
     payload = _base_payload()
     payload["protocol"] = protocol
@@ -154,6 +149,7 @@ def _topology_payload(protocol: str) -> dict[str, object]:
         raise AssertionError(f"unexpected protocol in test data: {protocol}")
     return payload
 
+
 def _identity_payload() -> dict[str, object]:
     return {
         "protocol": "reality-cloudflare",
@@ -165,6 +161,7 @@ def _identity_payload() -> dict[str, object]:
         "reality_public_key": "pubkey-material-1",
         "reality_short_id": "ab12cd34",
     }
+
 
 def _progress_payload() -> dict[str, object]:
     return {

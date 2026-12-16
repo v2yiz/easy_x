@@ -45,17 +45,13 @@ def run_purge_cloud(
         raise ValidationError("必须且只能指定 zone_name 或 all_zones 之一")
     if all_zones and target_domains:
         raise ValidationError("清理 Token 可见的所有 Zone 时不能再指定目标域名")
-    validated_zone = (
-        None if zone_name is None else validate_fqdn(zone_name, field_name="zone_name")
-    )
+    validated_zone = None if zone_name is None else validate_fqdn(zone_name, field_name="zone_name")
     validated_targets = tuple(
         validate_fqdn(domain, field_name="target_domain") for domain in target_domains
     )
     # None 表示“Token 可见的所有 Zone”：此时不再按域名收敛 CloudFront/ACM。
     aws_scope: tuple[str, ...] | None = (
-        None
-        if validated_zone is None
-        else (validated_targets or (validated_zone,))
+        None if validated_zone is None else (validated_targets or (validated_zone,))
     )
     deleted: list[str] = []
     skipped: list[str] = []
@@ -135,10 +131,7 @@ def run_purge_cloud(
             for distribution in distributions:
                 managed = distribution.comment == CF_MANAGED_COMMENT and (
                     aws_scope is None
-                    or any(
-                        matches_domain_scope(alias, aws_scope)
-                        for alias in distribution.aliases
-                    )
+                    or any(matches_domain_scope(alias, aws_scope) for alias in distribution.aliases)
                 )
                 if not managed:
                     continue
@@ -152,9 +145,7 @@ def run_purge_cloud(
                         aws_key, aws_secret_access_key, distribution.distribution_id
                     )
                 except CloudApiError as exc:
-                    errors.append(
-                        f"aws:cloudfront:{distribution.distribution_id} 删除失败：{exc}"
-                    )
+                    errors.append(f"aws:cloudfront:{distribution.distribution_id} 删除失败：{exc}")
                     continue
                 deleted_ids.add(distribution.distribution_id)
                 deleted.append(f"aws:cloudfront:{distribution.distribution_id}")
@@ -218,8 +209,7 @@ def run_purge_cloud(
                     and not acl_errors
                 ):
                     skipped.append(
-                        "aws:wafv2 未匹配到分发别名"
-                        "（孤儿 ACL 请指定 --domain <订阅域名> 或 --all）"
+                        "aws:wafv2 未匹配到分发别名（孤儿 ACL 请指定 --domain <订阅域名> 或 --all）"
                     )
                 if not acl_errors:
                     notify("已完成：受管 WAF Web ACL 清理")

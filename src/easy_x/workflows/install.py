@@ -252,9 +252,7 @@ def run_install(
         if direct_domain is None or direct_node_name is None:
             raise ValidationError(f"{request.protocol.value} 需要直连域名与直连节点名")
         direct_domain = validate_fqdn(direct_domain, field_name="direct_domain")
-        direct_node_name = validate_local_node_name(
-            direct_node_name, field_name="direct_node_name"
-        )
+        direct_node_name = validate_local_node_name(direct_node_name, field_name="direct_node_name")
     elif direct_domain is not None or direct_node_name is not None:
         raise ValidationError(f"{request.protocol.value} 不使用直连域名与直连节点名")
     if spec.cdn_provider != "none":
@@ -365,8 +363,7 @@ def run_install(
         else:
             if identity.protocol != request.protocol:
                 raise StateError(
-                    f"安装身份属于 {identity.protocol.value}，"
-                    f"不能续装 {request.protocol.value}"
+                    f"安装身份属于 {identity.protocol.value}，不能续装 {request.protocol.value}"
                 )
             compared: list[tuple[str, str | None, str | None]] = [
                 ("cf_zone", identity.cf_zone, request.cf_zone)
@@ -387,9 +384,7 @@ def run_install(
                 compared.append(
                     ("cf_origin_domain", identity.cf_origin_domain, request.cf_origin_domain)
                 )
-            mismatched = [
-                name for name, saved, current in compared if saved != current
-            ]
+            mismatched = [name for name, saved, current in compared if saved != current]
             if mismatched:
                 raise StateError(
                     f"安装身份与本次域名不一致（{', '.join(mismatched)}）；"
@@ -423,13 +418,9 @@ def run_install(
                 require_ssl_strict(container, token, zone_id, retry_zone_setting)
             notify("已完成：Cloudflare 区域校验")
             origin_secret = (
-                SecretStr(secrets.token_urlsafe(32))
-                if spec.edge_guard == "origin_secret"
-                else None
+                SecretStr(secrets.token_urlsafe(32)) if spec.edge_guard == "origin_secret" else None
             )
-            cloud = _CloudResources(
-                cloudflare_zone_id=zone_id, origin_header_secret=origin_secret
-            )
+            cloud = _CloudResources(cloudflare_zone_id=zone_id, origin_header_secret=origin_secret)
             if spec.cdn_provider == "cloudfront":
                 key_id, aws_secret = aws_credentials(request)
                 if (
@@ -445,8 +436,13 @@ def run_install(
                 notify("已完成：ACM 证书申请")
                 for name, value in validation:
                     container.cloudflare.upsert_dns_record(
-                        token, zone_id, record_type="CNAME", name=name, content=value,
-                        proxied=False, confirm_takeover=confirm_takeover,
+                        token,
+                        zone_id,
+                        record_type="CNAME",
+                        name=name,
+                        content=value,
+                        proxied=False,
+                        confirm_takeover=confirm_takeover,
                     )
                     progress = journal.record_cloud_resource(progress, f"cloudflare:dns:{name}")
                 notify("已完成：ACM 验证 DNS 记录写入")
@@ -579,9 +575,7 @@ def run_install(
                 progress = journal.record_cloud_resource(
                     progress, f"cloudflare:ruleset:{ruleset_id}"
                 )
-                cloud = replace(
-                    cloud, transform_ruleset_id=ruleset_id, transform_rule_id=rule_id
-                )
+                cloud = replace(cloud, transform_ruleset_id=ruleset_id, transform_rule_id=rule_id)
                 notify("已完成：Cloudflare Transform Rule 下发")
             # --- application runtime ----------------------------------------------
             progress = journal.record_stage(progress, "local")
@@ -717,9 +711,7 @@ def run_install(
                     paths.camouflage_manifest, bundle.managed_manifest_json, mode=0o600
                 )
                 for relative, content in bundle.files.items():
-                    container.fs.write_atomic(
-                        paths.camouflage_dir / relative, content, mode=0o644
-                    )
+                    container.fs.write_atomic(paths.camouflage_dir / relative, content, mode=0o644)
                 notify("已完成：伪装站点部署")
             # --- runtime units, subscription products and host access --------------
             # 卸载会保留 cdn-traffic.json（同月重装继续计量），所以新装必须继承检查点：
@@ -895,9 +887,7 @@ def run_install(
                 *(f"已保留云端资源：{item}" for item in report.retained_cloud_inventory),
             ]
             if report.retained_cloud_inventory:
-                details.append(
-                    "如需清理云端残留，请执行 sudo easy_x purge-cloud"
-                )
+                details.append("如需清理云端残留，请执行 sudo easy_x purge-cloud")
             if not details:
                 raise
             suffix = "；".join(details)

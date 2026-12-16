@@ -85,8 +85,7 @@ def test_host_init_skips_swap_on_large_or_swapped_hosts(tmp_path: Path) -> None:
         {
             **_LOW_MEMORY,
             Path("/proc/swaps"): (
-                f"{_SWAPS_HEADER}/swapfile                               "
-                "file\t\t1024\t\t0\t\t-2\n"
+                f"{_SWAPS_HEADER}/swapfile                               file\t\t1024\t\t0\t\t-2\n"
             ),
         },
     )
@@ -258,9 +257,7 @@ def test_host_init_applies_ssh_port_and_verifies_effective_config(tmp_path: Path
     dropin = tmp_path / "sshd_config.d" / "99-easy_x-port.conf"
     assert dropin.read_text(encoding="utf-8") == "Port 22222\n"
     # reload 之后必须确认端口真的在监听，不能只看配置层。
-    assert runner.calls.index(("systemctl", "reload", "ssh")) < runner.calls.index(
-        ("ss", "-ltnH")
-    )
+    assert runner.calls.index(("systemctl", "reload", "ssh")) < runner.calls.index(("ss", "-ltnH"))
 
 
 def test_host_init_rolls_back_when_sshd_never_listens_after_the_reload(tmp_path: Path) -> None:
@@ -401,9 +398,7 @@ def test_host_init_allows_a_migration_without_socket_activation(tmp_path: Path) 
         ("systemctl", "is-active", "--quiet", "ssh.socket"): CommandResult(3, "", ""),
         ("systemctl", "is-enabled", "--quiet", "ssh.socket"): CommandResult(1, "", ""),
     }
-    _host_initializer(
-        tmp_path, _RecordingRunner(_table(entries))
-    ).assert_ssh_port_changeable()
+    _host_initializer(tmp_path, _RecordingRunner(_table(entries))).assert_ssh_port_changeable()
 
 
 def test_host_init_backfills_fstab_for_an_already_active_swap(tmp_path: Path) -> None:
@@ -530,8 +525,10 @@ def test_host_init_verifies_old_ports_are_gone_with_only_a_commented_port(
 ) -> None:
     """镜像默认只有 `#Port 22`：没有可注释的行，也必须确认 22 真的停了。"""
     (tmp_path / "sshd_config").write_text("#Port 22\n", encoding="utf-8")
-    still_both = 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n' \
+    still_both = (
+        'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n'
         'LISTEN 0 128 0.0.0.0:22222 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n'
+    )
     entries: dict[tuple[str, ...], CommandResult] = {
         ("sshd", "-t"): CommandResult(0, "", ""),
         ("sshd", "-T"): CommandResult(0, "port 22222\n", ""),

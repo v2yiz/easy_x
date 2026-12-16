@@ -358,9 +358,7 @@ def test_install_interactive_cloudfront_accepts_all_defaults_and_autogenerates_o
     assert "已完成：TLS 证书签发\n" in steps
     # 服务器初始化阶段逐条报开始与完成，不再整段静默；该段最后仍是总结行。
     progress = [
-        message
-        for message in prompts[aws_index:]
-        if message.startswith(("开始：", "已完成："))
+        message for message in prompts[aws_index:] if message.startswith(("开始：", "已完成："))
     ]
     assert progress[:3] == [
         "开始：服务器初始化\n",

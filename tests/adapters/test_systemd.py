@@ -32,13 +32,10 @@ def test_systemd_renders_complete_units(tmp_path: Path) -> None:
     assert "Restart=on-failure" in service
     assert "RestartSec=3" in service
     assert "TimeoutStopSec" not in service
-    assert (
-        "TimeoutStopSec=15"
-        in manager.render_service_unit(
-            description="easy_x caddy",
-            exec_start="/usr/bin/caddy run",
-            timeout_stop_sec=15,
-        )
+    assert "TimeoutStopSec=15" in manager.render_service_unit(
+        description="easy_x caddy",
+        exec_start="/usr/bin/caddy run",
+        timeout_stop_sec=15,
     )
     # 0 在 systemd 里是「无限等待」，负数无意义：一律在边界拒掉。
     for invalid in (0, -5):
@@ -174,9 +171,7 @@ def test_systemd_remove_unit_stops_then_deletes(tmp_path: Path) -> None:
 
 def test_systemd_batch_install_and_remove_reload_once(tmp_path: Path) -> None:
     systemd = SystemdManager(_RecordingRunner(), AtomicFileStore(), tmp_path)
-    systemd.install_units(
-        (("easy_x-a.service", "[Unit]\n"), ("easy_x-b.timer", "[Timer]\n"))
-    )
+    systemd.install_units((("easy_x-a.service", "[Unit]\n"), ("easy_x-b.timer", "[Timer]\n")))
     assert (tmp_path / "easy_x-a.service").exists()
     assert (tmp_path / "easy_x-b.timer").exists()
     systemd.remove_units(("easy_x-a.service", "easy_x-b.timer"))
@@ -193,9 +188,7 @@ def test_systemd_rejects_a_unit_name_outside_the_allowlist() -> None:
 def test_systemd_refuses_a_directive_that_injects_lines() -> None:
     systemd = SystemdManager(_RecordingRunner(), AtomicFileStore(), Path("/run"))
     with pytest.raises(ValidationError):
-        systemd.render_service_unit(
-            description="easy_x\nUser=root", exec_start="/usr/bin/true"
-        )
+        systemd.render_service_unit(description="easy_x\nUser=root", exec_start="/usr/bin/true")
 
 
 def test_systemd_timer_renders_the_optional_randomized_delay(tmp_path: Path) -> None:

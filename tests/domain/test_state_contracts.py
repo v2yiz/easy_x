@@ -158,9 +158,7 @@ def test_state_direct_construction_strips_local_node_names() -> None:
     """直接构造与 `from_json_dict` 必须归一化成同一个 State，否则比较与渲染会漂。"""
     state = State.from_json_dict(_topology_payload("reality-cloudflare"))
     assert (state.cf_node_prefix, state.direct_node_name) == ("edge", "direct-node")
-    padded = dataclasses.replace(
-        state, cf_node_prefix="\tedge ", direct_node_name=" direct-node\n"
-    )
+    padded = dataclasses.replace(state, cf_node_prefix="\tedge ", direct_node_name=" direct-node\n")
     assert (padded.cf_node_prefix, padded.direct_node_name) == ("edge", "direct-node")
     assert padded == state
     # 重名校验必须按归一化后的名字判定：`" edge "` 与 `"edge"` 是同一份配置。
@@ -246,15 +244,11 @@ def test_state_rejects_a_reality_public_key_that_is_not_43_characters(value: str
             "nodes[0]",
         ),
         (
-            lambda p: p["subscription_config"]["nodes"][0].__setitem__(
-                "name", "edge-static"
-            ),
+            lambda p: p["subscription_config"]["nodes"][0].__setitem__("name", "edge-static"),
             "collides with a local node",
         ),
         (
-            lambda p: p["subscription_config"]["nodes"][0].__setitem__(
-                "name", "edge-自动选优"
-            ),
+            lambda p: p["subscription_config"]["nodes"][0].__setitem__("name", "edge-自动选优"),
             "nodes[0] name collides with a local node",
         ),
         (
@@ -272,9 +266,7 @@ def test_state_rejects_a_reality_public_key_that_is_not_43_characters(value: str
         "direct-node-vs-cdn-group",
     ],
 )
-def test_state_rejects_legacy_documents_with_a_locatable_error(
-    mutate: object, field: str
-) -> None:
+def test_state_rejects_legacy_documents_with_a_locatable_error(mutate: object, field: str) -> None:
     payload = _topology_payload("reality-cloudfront")
     assert callable(mutate)
     mutate(payload)

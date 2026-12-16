@@ -194,9 +194,7 @@ def test_install_pure_reality_writes_only_its_own_surfaces(tmp_path: Path) -> No
     assert host.certbot.lineages["easy_x"].domains == ("direct.example.com",)
     assert host.certbot.lineages["easy_x-cdn"].domains == ("sub.example.com",)
 
-    proxy_config = json.loads(
-        host.container.proxy_config_path(state).read_text(encoding="utf-8")
-    )
+    proxy_config = json.loads(host.container.proxy_config_path(state).read_text(encoding="utf-8"))
     assert [inbound["tag"] for inbound in proxy_config["inbounds"]] == ["vless-reality-in"]
 
     caddyfile = host.paths.caddy_config.read_text(encoding="utf-8")
@@ -399,9 +397,7 @@ def test_install_rejects_a_subscription_domain_when_nothing_serves_it(
 
 def test_install_cloudfront_allows_direct_equal_to_origin(tmp_path: Path) -> None:
     host = _Host(tmp_path)
-    result = _install(
-        host, ProtocolId.REALITY_CLOUDFRONT, direct_domain="origin.example.com"
-    )
+    result = _install(host, ProtocolId.REALITY_CLOUDFRONT, direct_domain="origin.example.com")
     assert result.state.direct_domain == "origin.example.com"
     assert result.state.cf_origin_domain == "origin.example.com"
     converged = lifecycle.apply_cloud(
@@ -550,9 +546,7 @@ def test_install_rejects_invalid_static_arguments_before_touching_apt(
     host = _Host(tmp_path)
 
     with pytest.raises(ValidationError, match=message):
-        install.run_install(
-            host.container, _request(ProtocolId.REALITY_CLOUDFRONT, **kwargs)
-        )
+        install.run_install(host.container, _request(ProtocolId.REALITY_CLOUDFRONT, **kwargs))
 
     assert not any(call[:1] == ("apt-get",) for call in host.runner.calls)
 
@@ -592,9 +586,7 @@ def test_install_refuses_a_sysctl_value_that_never_reached_the_runtime(
     host_init.run_init(host.container, tcp_acceleration="bbr")
     host.runner.sysctl_runtime["net.ipv4.tcp_congestion_control"] = "cubic"
 
-    with pytest.raises(
-        ConfigError, match="sysctl 运行值 net.ipv4.tcp_congestion_control='cubic'"
-    ):
+    with pytest.raises(ConfigError, match="sysctl 运行值 net.ipv4.tcp_congestion_control='cubic'"):
         install.run_install(host.container, _request(ProtocolId.REALITY_CLOUDFLARE))
 
     assert not host.paths.state_file.exists()
@@ -859,8 +851,7 @@ def test_first_publish_rollback_restores_the_files_and_leaves_caddy_alone(
     } == products_before
     assert host.runner.count(str(host.paths.caddy_bin), "reload") == reloads_before
     assert (
-        host.runner.count("systemctl", "enable", "--now", "easy_x-caddy.service")
-        == starts_before
+        host.runner.count("systemctl", "enable", "--now", "easy_x-caddy.service") == starts_before
     )
 
 
@@ -901,10 +892,9 @@ def test_install_cloudflare_mode_restricts_443_to_origin_allowlist_and_ipv4_bind
     )
 
     assert 443 not in host.runner.ufw_rules
-    assert {
-        (port, action, source)
-        for port, action, source, _ in host.runner.ufw_scoped_rules
-    } == {(443, "ALLOW", cidr) for cidr in CLOUDFLARE_ORIGIN_IPV4_CIDRS}
+    assert {(port, action, source) for port, action, source, _ in host.runner.ufw_scoped_rules} == {
+        (443, "ALLOW", cidr) for cidr in CLOUDFLARE_ORIGIN_IPV4_CIDRS
+    }
     assert "已完成：防火墙 443 已收紧至 Cloudflare 回源段" in steps
     assert "已完成：防火墙 443 放行" not in steps
     assert "\tbind 0.0.0.0\n" in host.paths.caddy_config.read_text(encoding="utf-8")

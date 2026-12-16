@@ -86,9 +86,7 @@ def verify_local_deployment(
     lineage = CERTBOT_LINEAGE_CDN if second_site else CERTBOT_LINEAGE_DIRECT
     info = container.certbot.read_cert_info(lineage)
     if info is None:
-        checks.append(
-            ("origin_tls_fingerprint", False, f"lineage {lineage} 不存在，无法校验指纹")
-        )
+        checks.append(("origin_tls_fingerprint", False, f"lineage {lineage} 不存在，无法校验指纹"))
     else:
         try:
             container.certbot.verify_tls_handshake_fingerprint(

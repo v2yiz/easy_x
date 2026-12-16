@@ -70,8 +70,7 @@ def seed_userinfo(container: ServiceContainer, state: State) -> None:
         return
     period = container.clock.now_utc().strftime("%Y-%m")
     payload = (
-        f"upload=0; download=0; total={limit_bytes_for(state)}; "
-        f"expire={period_end_epoch(period)}"
+        f"upload=0; download=0; total={limit_bytes_for(state)}; expire={period_end_epoch(period)}"
     )
     container.fs.write_atomic(container.userinfo_file(), payload.encode(), mode=0o600)
 
@@ -177,9 +176,7 @@ def apply_cdn_traffic_state(
     write_userinfo(container, state, checkpoint)
     container.write_proxy_config(state, blocked=blocked)
     container.systemd.reload_or_restart(container.proxy_unit(state))
-    published = publish_subscription_transaction(
-        container, state, blocked=blocked, verify=verify
-    )
+    published = publish_subscription_transaction(container, state, blocked=blocked, verify=verify)
     enforced = replace(checkpoint, enforced=True)
     save_traffic_usage(container, enforced)
     return enforced, published
@@ -258,8 +255,10 @@ def sync_cdn_traffic(container: ServiceContainer, state: State) -> TrafficGuardO
                 container.clock.sleep(_SAMPLE_RETRY_SECONDS)
         if failure is not None:
             # 重试后仍读不到计数器：无法证明用量安全，落一次阻断态并等人工确认。
-            baseline = previous if previous is not None else _period_usage(
-                period, TrafficCounters(uplink_bytes=0, downlink_bytes=0)
+            baseline = (
+                previous
+                if previous is not None
+                else _period_usage(period, TrafficCounters(uplink_bytes=0, downlink_bytes=0))
             )
             if not (baseline.blocked and baseline.enforced):
                 apply_cdn_traffic_state(
@@ -290,9 +289,9 @@ def sync_cdn_traffic(container: ServiceContainer, state: State) -> TrafficGuardO
         previous_blocked = False if previous is None else previous.blocked
         previous_pending = previous is not None and not previous.enforced
         if usage.blocked != previous_blocked or previous_pending:
-            usage = apply_cdn_traffic_state(
-                container, locked_state, usage, blocked=usage.blocked
-            )[0]
+            usage = apply_cdn_traffic_state(container, locked_state, usage, blocked=usage.blocked)[
+                0
+            ]
         else:
             # Nothing to switch: this successful sample completes the current target.
             usage = replace(usage, enforced=True)

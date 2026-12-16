@@ -25,9 +25,7 @@ from tests.workflows.support import (
 
 def test_init_with_skyline_records_the_mode_and_drops_no_setup_unit(tmp_path: Path) -> None:
     host = _Host(tmp_path)
-    skyline = _Skyline(
-        "active", host.root / "etc" / "sysctl.d" / "99-easy_x.conf", host.runner
-    )
+    skyline = _Skyline("active", host.root / "etc" / "sysctl.d" / "99-easy_x.conf", host.runner)
     host.container = replace(host.container, skyline=skyline)  # type: ignore[arg-type]
 
     result = host_init.run_init(host.container, tcp_acceleration="skyline")
@@ -135,9 +133,7 @@ def test_init_is_idempotent_and_force_rebuilds_a_missing_drop_in(tmp_path: Path)
     assert again.status == "already_initialized"
     assert again.marker == first.marker
     assert host.paths.host_init_marker_file.read_bytes() == marker_before
-    assert not any(
-        call[:2] == ("apt-get", "update") for call in host.runner.calls[calls_before:]
-    )
+    assert not any(call[:2] == ("apt-get", "update") for call in host.runner.calls[calls_before:])
 
     drop_in = host.root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf"
     jail = host.root / "etc" / "fail2ban" / "jail.d" / "99-easy_x-sshd.conf"
@@ -196,9 +192,10 @@ def test_init_refuses_to_switch_the_acceleration_mode_even_with_force(tmp_path: 
     with pytest.raises(UserInputError, match="不支持通过 init 切换"):
         host_init.run_init(host.container, tcp_acceleration="skyline", force=True)
 
-    assert json.loads(host.paths.host_init_marker_file.read_text(encoding="utf-8"))[
-        "tcp_acceleration"
-    ] == "bbr"
+    assert (
+        json.loads(host.paths.host_init_marker_file.read_text(encoding="utf-8"))["tcp_acceleration"]
+        == "bbr"
+    )
 
 
 def test_init_comments_the_image_port_and_jails_the_migrated_one(tmp_path: Path) -> None:

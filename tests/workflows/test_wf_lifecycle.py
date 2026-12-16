@@ -135,9 +135,7 @@ def test_edit_subscription_keeps_a_steady_traffic_block(tmp_path: Path) -> None:
     assert steady is not None and steady.blocked and steady.enforced
     assert PORT_LOCAL_CDN_BACKEND not in host.runner.listen_ports
     assert _caddy_is_blocked(host)
-    reloads_before = host.runner.count(
-        "systemctl", "reload-or-restart", "easy_x-xray.service"
-    )
+    reloads_before = host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service")
 
     result = lifecycle.edit_subscription(
         host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
@@ -151,8 +149,7 @@ def test_edit_subscription_keeps_a_steady_traffic_block(tmp_path: Path) -> None:
     usage = traffic_guard.read_traffic_usage(host.container)
     assert usage is not None and usage.blocked and usage.enforced
     assert (
-        host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service")
-        == reloads_before
+        host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service") == reloads_before
     )
 
 
@@ -177,9 +174,7 @@ def test_edit_subscription_completes_a_pending_unblock(tmp_path: Path) -> None:
     assert _xray_tags(host) == ["vless-reality-in", "vless-cdn-in"]
     assert PORT_LOCAL_CDN_BACKEND in host.runner.listen_ports
     assert not _caddy_is_blocked(host)
-    assert "reverse_proxy 127.0.0.1:10086" in host.paths.caddy_config.read_text(
-        encoding="utf-8"
-    )
+    assert "reverse_proxy 127.0.0.1:10086" in host.paths.caddy_config.read_text(encoding="utf-8")
     settled = traffic_guard.read_traffic_usage(host.container)
     assert settled is not None and not settled.blocked and settled.enforced
     assert set(host.state_store.load_state().subscription_config.allowed_tokens) == {"bob"}
@@ -207,9 +202,7 @@ def test_edit_subscription_does_not_persist_a_pending_failure(tmp_path: Path) ->
     assert not still_pending.blocked and not still_pending.enforced
 
     host.runner.fail_matches.clear()
-    lifecycle.edit_subscription(
-        host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
-    )
+    lifecycle.edit_subscription(host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []})
     assert set(host.state_store.load_state().subscription_config.allowed_tokens) == {"bob"}
     recovered = traffic_guard.read_traffic_usage(host.container)
     assert recovered is not None and not recovered.blocked and recovered.enforced
@@ -231,9 +224,7 @@ def test_edit_subscription_state_write_failure_requires_a_retry(tmp_path: Path) 
     assert f"'{_BOB_TOKEN}'" in host.paths.caddy_config.read_text(encoding="utf-8")
 
     host.store.failed_writes.clear()
-    lifecycle.edit_subscription(
-        host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []}
-    )
+    lifecycle.edit_subscription(host.container, {"allowedTokens": {"bob": _BOB_TOKEN}, "nodes": []})
 
     assert set(host.state_store.load_state().subscription_config.allowed_tokens) == {"bob"}
 
@@ -468,10 +459,7 @@ def test_apply_cloud_persists_the_distribution_before_waiting_for_deployment(
     assert host.cloudfront.calls[0] == "ensure_cli_version:True"
     # 部署等待失败不能丢掉已收敛的分发：否则 uninstall 只按 state 里的旧 id 删除。
     converged = next(iter(host.cloudfront.distributions.values()))
-    assert (
-        host.state_store.load_state().aws_cloudfront_distribution_id
-        == converged.distribution_id
-    )
+    assert host.state_store.load_state().aws_cloudfront_distribution_id == converged.distribution_id
 
 
 def test_apply_cloud_reports_an_unreadable_cf_token_file(tmp_path: Path) -> None:
@@ -564,9 +552,7 @@ def test_apply_without_subscription_removes_the_leftover_products(tmp_path: Path
 def test_apply_blocked_is_rejected_for_pure_reality(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY)
-    before_config = host.container.proxy_config_path(
-        host.state_store.load_state()
-    ).read_bytes()
+    before_config = host.container.proxy_config_path(host.state_store.load_state()).read_bytes()
     with pytest.raises(ConfigError, match="不使用 CDN 流量保护"):
         lifecycle.apply_local(host.container, blocked=True)
     with pytest.raises(ConfigError, match="不使用 CDN 流量保护"):
@@ -636,17 +622,14 @@ def test_apply_local_cloudflare_converges_legacy_anywhere_and_stale_deny(
     host = _Host(tmp_path)
     _install(host, ProtocolId.CLOUDFLARE)
     host.runner.ufw_rules.append(443)
-    host.runner.ufw_scoped_rules.append(
-        (443, "DENY", "198.51.100.0/24", "easy_x-managed")
-    )
+    host.runner.ufw_scoped_rules.append((443, "DENY", "198.51.100.0/24", "easy_x-managed"))
 
     lifecycle.apply_local(host.container)
 
     assert 443 not in host.runner.ufw_rules
-    assert {
-        (port, action, source)
-        for port, action, source, _ in host.runner.ufw_scoped_rules
-    } == {(443, "ALLOW", cidr) for cidr in CLOUDFLARE_ORIGIN_IPV4_CIDRS}
+    assert {(port, action, source) for port, action, source, _ in host.runner.ufw_scoped_rules} == {
+        (443, "ALLOW", cidr) for cidr in CLOUDFLARE_ORIGIN_IPV4_CIDRS
+    }
 
 
 def test_apply_local_cloudflare_fails_fast_on_unmanaged_allow_and_inactive_ufw(
@@ -677,10 +660,9 @@ def test_apply_local_cloudflare_adds_missing_cidr_before_deleting_stale_rules(
     lifecycle.apply_local(host.container)
 
     assert 443 not in host.runner.ufw_rules
-    assert {
-        (port, action, source)
-        for port, action, source, _ in host.runner.ufw_scoped_rules
-    } == {(443, "ALLOW", cidr) for cidr in CLOUDFLARE_ORIGIN_IPV4_CIDRS}
+    assert {(port, action, source) for port, action, source, _ in host.runner.ufw_scoped_rules} == {
+        (443, "ALLOW", cidr) for cidr in CLOUDFLARE_ORIGIN_IPV4_CIDRS
+    }
     allow_indices = [
         idx
         for idx, call in enumerate(host.runner.calls)

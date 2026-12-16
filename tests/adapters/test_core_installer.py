@@ -102,6 +102,7 @@ def _raw_tar_gz(entries: list[tuple[str, bytes | str]]) -> bytes:
                 bundle.addfile(info, io.BytesIO(payload))
     return buf.getvalue()
 
+
 def _zip_directory_entry(name: str) -> bytes:
     """构造真目录条目：带 S_IFDIR 位、**无**尾斜杠（`ZipInfo.is_dir()` 只认尾斜杠）。"""
     buffer = io.BytesIO()
@@ -111,6 +112,7 @@ def _zip_directory_entry(name: str) -> bytes:
         info.external_attr = 0o040755 << 16
         bundle.writestr(info, b"")
     return buffer.getvalue()
+
 
 def _zip_with_truncated_stream(name: str, payload: bytes) -> bytes:
     """中央目录完好、`name` 条目的 deflate 流被截断（后半段补零）的 zip。"""
@@ -124,9 +126,7 @@ def _zip_with_truncated_stream(name: str, payload: bytes) -> bytes:
     data_start = local + 30 + name_len + extra_len
     compress_size = struct.unpack("<I", raw[local + 18 : local + 22])[0]
     keep = max(1, compress_size // 4)
-    raw[data_start + keep : data_start + compress_size] = b"\x00" * (
-        compress_size - keep
-    )
+    raw[data_start + keep : data_start + compress_size] = b"\x00" * (compress_size - keep)
     return bytes(raw)
 
 
@@ -182,9 +182,7 @@ def test_install_caddy_rejects_ambiguous_checksum_entries(
     archive = _tar_gz({"caddy": b"#!/bin/sh\n"})
     digest = hashlib.sha512(archive).hexdigest()
     asset = f"caddy_{CADDY_VERSION}_linux_amd64.tar.gz"
-    responses, _ = _caddy_responses(
-        archive, checksums=f"{digest}  {asset}\n{'b' * 128}  {asset}\n"
-    )
+    responses, _ = _caddy_responses(archive, checksums=f"{digest}  {asset}\n{'b' * 128}  {asset}\n")
     _pin_caddy_digest(monkeypatch, "amd64", digest)
     installer, _layout, http = _installer(tmp_path, _version_runner("v0\n"), responses)
 
@@ -268,9 +266,7 @@ def test_resolve_local_arch_refuses_unknown_machines() -> None:
 
 
 @pytest.mark.parametrize("arch", ["amd64", "arm64"])
-def test_install_xray_verifies_latest_stable_and_replaces_binary(
-    tmp_path: Path, arch: str
-) -> None:
+def test_install_xray_verifies_latest_stable_and_replaces_binary(tmp_path: Path, arch: str) -> None:
     binary = f"#!/bin/sh\necho '{_XRAY_STDOUT.strip()}'\n".encode()
     installer, layout, http = _installer(
         tmp_path, _version_runner(_XRAY_STDOUT), _xray_responses(_xray_zip(binary), arch=arch)
@@ -295,9 +291,7 @@ def test_install_xray_verifies_latest_stable_and_replaces_binary(
 
 
 @pytest.mark.parametrize("requested", ["26.11.9", "v26.11.9"])
-def test_install_xray_supports_explicit_stable_version(
-    tmp_path: Path, requested: str
-) -> None:
+def test_install_xray_supports_explicit_stable_version(tmp_path: Path, requested: str) -> None:
     binary = f"#!/bin/sh\necho '{_XRAY_STDOUT.strip()}'\n".encode()
     tag_url = _xray_tag_api_url("v26.11.9")
     installer, layout, http = _installer(
@@ -395,9 +389,7 @@ def test_install_xray_rejects_duplicate_sha2_256_lines(tmp_path: Path) -> None:
     ["SHA2-256= deadbeef", f"SHA2-256= {'z' * 64}"],
     ids=["short-digest", "not-hex"],
 )
-def test_install_xray_rejects_malformed_sha2_256_values(
-    tmp_path: Path, digest_line: str
-) -> None:
+def test_install_xray_rejects_malformed_sha2_256_values(tmp_path: Path, digest_line: str) -> None:
     installer, _, _ = _installer(
         tmp_path,
         _version_runner(_XRAY_STDOUT),
@@ -526,9 +518,7 @@ def test_core_self_check_runs_from_the_install_directory(tmp_path: Path) -> None
     self_check = [call for call in runner.calls if call[0].endswith("self-check")]
     assert self_check
     assert Path(self_check[0][0]).parent == layout.xray_bin.parent
-    assert not any(
-        entry.name.endswith("self-check") for entry in layout.xray_bin.parent.iterdir()
-    )
+    assert not any(entry.name.endswith("self-check") for entry in layout.xray_bin.parent.iterdir())
 
 
 def test_install_xray_reports_github_rate_limit_details(tmp_path: Path) -> None:
@@ -552,9 +542,7 @@ def test_install_xray_rejects_api_404(tmp_path: Path) -> None:
     installer, _, _ = _installer(
         tmp_path,
         _version_runner(""),
-        _xray_responses(
-            _xray_zip(b"payload"), api_status=404, api_body=b'{"message":"Not Found"}'
-        ),
+        _xray_responses(_xray_zip(b"payload"), api_status=404, api_body=b'{"message":"Not Found"}'),
     )
     with pytest.raises(ConfigError, match="HTTP 404"):
         installer.install_xray(arch="amd64")

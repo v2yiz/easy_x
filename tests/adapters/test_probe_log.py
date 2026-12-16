@@ -91,12 +91,8 @@ def test_probe_log_replaces_the_global_limit_rule_on_upgrade(tmp_path: Path) -> 
 
     ProbeLogManager(runner, AtomicFileStore(), tmp_path / "journald.conf.d").install()
 
-    deletes = [
-        call for call in runner.calls if call[:5] == ("iptables", "-w", "5", "-D", "INPUT")
-    ]
-    inserts = [
-        call for call in runner.calls if call[:5] == ("iptables", "-w", "5", "-I", "INPUT")
-    ]
+    deletes = [call for call in runner.calls if call[:5] == ("iptables", "-w", "5", "-D", "INPUT")]
+    inserts = [call for call in runner.calls if call[:5] == ("iptables", "-w", "5", "-I", "INPUT")]
     assert len(deletes) == 1
     assert "hashlimit" not in deletes[0]
     assert len(inserts) == 1

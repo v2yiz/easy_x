@@ -260,9 +260,7 @@ def install_skyline_setup_unit(container: ServiceContainer) -> None:
     container.systemd.enable(SKYLINE_SETUP_UNIT)
 
 
-def remove_skyline_setup_unit(
-    container: ServiceContainer, *, stop_first: bool = True
-) -> None:
+def remove_skyline_setup_unit(container: ServiceContainer, *, stop_first: bool = True) -> None:
     """Drop the deferred Skyline unit once the running kernel can host it."""
     if container.fs.exists(container.paths.systemd_dir / SKYLINE_SETUP_UNIT):
         container.systemd.remove_unit(SKYLINE_SETUP_UNIT, stop_first=stop_first)

@@ -82,9 +82,7 @@ class InstallJournal:
             raise ValidationError(f"未知的本地补偿步骤：{step}")
         if step in progress.completed_local_steps:
             return progress
-        updated = replace(
-            progress, completed_local_steps=(*progress.completed_local_steps, step)
-        )
+        updated = replace(progress, completed_local_steps=(*progress.completed_local_steps, step))
         self._store.save_progress(updated)
         return updated
 

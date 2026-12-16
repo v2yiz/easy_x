@@ -238,11 +238,7 @@ def test_aws_ensure_acm_certificate_skips_an_expired_pending_certificate() -> No
     runner = _ScriptedRunner(
         [
             _aws_result(
-                {
-                    "CertificateSummaryList": [
-                        _acm_summary(CreatedAt="2023-12-30T00:00:00+00:00")
-                    ]
-                }
+                {"CertificateSummaryList": [_acm_summary(CreatedAt="2023-12-30T00:00:00+00:00")]}
             ),
             _managed_tags(),
             _aws_result({"CertificateArn": _ACM_ARN}),
@@ -271,11 +267,7 @@ def test_aws_ensure_acm_certificate_accepts_a_naive_pending_timestamp() -> None:
     runner = _ScriptedRunner(
         [
             _aws_result(
-                {
-                    "CertificateSummaryList": [
-                        _acm_summary(CreatedAt="2024-01-01T00:00:00")
-                    ]
-                }
+                {"CertificateSummaryList": [_acm_summary(CreatedAt="2024-01-01T00:00:00")]}
             ),
             _managed_tags(),
             _pending_describe(
@@ -345,9 +337,7 @@ def test_aws_delete_acm_certificate_retries_while_the_distribution_releases_it()
             CommandResult(0, "", ""),
         ]
     )
-    AwsCloudFrontAdapter(runner, clock).delete_acm_certificate(
-        _ACCESS_KEY, _SECRET_KEY, _ACM_ARN
-    )
+    AwsCloudFrontAdapter(runner, clock).delete_acm_certificate(_ACCESS_KEY, _SECRET_KEY, _ACM_ARN)
     assert len(runner.calls) == 3
     assert clock.sleeps == [10.0, 10.0]
 
@@ -470,9 +460,7 @@ def test_aws_list_acm_certificates_follows_next_token_and_reads_tags() -> None:
         _ACCESS_KEY, _SECRET_KEY
     )
 
-    assert [
-        (item.arn, item.domain_name, item.in_use_by, item.tags) for item in certificates
-    ] == [
+    assert [(item.arn, item.domain_name, item.in_use_by, item.tags) for item in certificates] == [
         (_ACM_ARN, "sub.example.com", ("E1DIST",), {CF_MANAGED_COMMENT: "true"}),
         (second_arn, "cdn.example.com", (), {}),
     ]
@@ -540,9 +528,7 @@ def test_aws_list_acm_certificates_rejects_malformed_summaries(summary: object) 
         ]
     )
     with pytest.raises(CloudApiError):
-        AwsCloudFrontAdapter(runner, _FakeClock()).list_acm_certificates(
-            _ACCESS_KEY, _SECRET_KEY
-        )
+        AwsCloudFrontAdapter(runner, _FakeClock()).list_acm_certificates(_ACCESS_KEY, _SECRET_KEY)
 
 
 def test_aws_list_acm_certificates_propagates_a_failing_tag_lookup() -> None:
@@ -559,9 +545,7 @@ def test_aws_list_acm_certificates_propagates_a_failing_tag_lookup() -> None:
         ]
     )
     with pytest.raises(CloudApiError, match="AccessDenied"):
-        AwsCloudFrontAdapter(runner, _FakeClock()).list_acm_certificates(
-            _ACCESS_KEY, _SECRET_KEY
-        )
+        AwsCloudFrontAdapter(runner, _FakeClock()).list_acm_certificates(_ACCESS_KEY, _SECRET_KEY)
 
 
 def test_aws_ensure_acm_certificate_never_reuses_an_untagged_certificate() -> None:
@@ -570,9 +554,7 @@ def test_aws_ensure_acm_certificate_never_reuses_an_untagged_certificate() -> No
             _aws_result({"CertificateSummaryList": [_acm_summary(Status="ISSUED")]}),
             _aws_result({"Tags": [{"Key": "Owner", "Value": "user"}]}),
             _aws_result({"CertificateArn": _ACM_ARN}),
-            _pending_describe(
-                DomainValidationOptions=[{"ResourceRecord": _cname_record()}]
-            ),
+            _pending_describe(DomainValidationOptions=[{"ResourceRecord": _cname_record()}]),
         ]
     )
     arn, _ = AwsCloudFrontAdapter(runner, _FakeClock()).ensure_acm_certificate(

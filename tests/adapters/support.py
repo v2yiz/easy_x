@@ -1,8 +1,5 @@
 """End-to-end tests for the local and system adapters (fake ports, isolated files)."""
 
-
-
-
 import hashlib
 import http.client
 import io
@@ -60,6 +57,7 @@ _NO_SWAP = {Path("/proc/swaps"): _SWAPS_HEADER}
 
 """End-to-end tests for the local and system adapters (fake ports, isolated files)."""
 
+
 class _RecordingRunner:
     """CommandRunner double that records argv and answers from a responder."""
 
@@ -85,6 +83,7 @@ class _RecordingRunner:
         self.envs.append(env)
         self.inputs.append(input_data)
         return self._responder(command)
+
 
 class _VirtualStore:
     """AtomicFileStore with canned content for kernel pseudo files."""
@@ -116,6 +115,7 @@ class _VirtualStore:
     def chmod(self, path: Path, mode: int) -> None:
         self._store.chmod(path, mode)
 
+
 class _FakeHttpClient:
     """HttpClient double that replays canned responses per url."""
 
@@ -139,8 +139,10 @@ class _FakeHttpClient:
             raise AssertionError(f"unexpected url requested: {url}")
         return self._responses[url]
 
+
 def _success(argv: tuple[str, ...]) -> CommandResult:
     return CommandResult(0, "", "")
+
 
 def _table(
     entries: Mapping[tuple[str, ...], CommandResult],
@@ -150,8 +152,10 @@ def _table(
 
     return responder
 
+
 def _mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
+
 
 def _redirect(handler: _HttpsOnlyRedirectHandler, newurl: str) -> urllib.request.Request | None:
     request = urllib.request.Request("https://example.com/start")
@@ -159,10 +163,12 @@ def _redirect(handler: _HttpsOnlyRedirectHandler, newurl: str) -> urllib.request
         request, io.BytesIO(b""), 302, "Found", http.client.HTTPMessage(), newurl
     )
 
+
 def timezone_zero() -> object:
     from datetime import timedelta
 
     return timedelta(0)
+
 
 _UfwRule = tuple[int, str, str] | tuple[int, str, str, str]
 
@@ -180,6 +186,7 @@ def _ufw_status(rules: Sequence[_UfwRule]) -> str:
         suffix = f"    # {comment}" if comment else ""
         lines.append(f"[{index}] {port}/tcp                    {action} IN    {source}{suffix}")
     return "\n".join(lines) + "\n"
+
 
 def _ufw_backend(
     rules: list[_UfwRule],
@@ -213,16 +220,19 @@ def _ufw_backend(
 
     return responder
 
+
 def _mangle_row(packets: int, byte_count: int, if_in: str, if_out: str, option: str) -> str:
     return _MANGLE_COUNTER_ROW.format(
         packets=packets, byte_count=byte_count, if_in=if_in, if_out=if_out, option=option
     )
+
 
 def _mangle_listing(*rows: str) -> str:
     header = (
         "    pkts      bytes target     prot opt in     out     source               destination"
     )
     return "\n".join(["Chain easy_x-cdn (1 references)", header, *rows]) + "\n"
+
 
 def _host_initializer(
     tmp_path: Path, runner: _RecordingRunner, virtual: Mapping[Path, str] | None = None
@@ -237,6 +247,7 @@ def _host_initializer(
         fail2ban_jail_file=tmp_path / "fail2ban" / "99-easy_x-sshd.conf",
     )
 
+
 def _tar_gz(files: Mapping[str, bytes]) -> bytes:
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as bundle:
@@ -246,12 +257,14 @@ def _tar_gz(files: Mapping[str, bytes]) -> bytes:
             bundle.addfile(info, io.BytesIO(payload))
     return buffer.getvalue()
 
+
 def _zip(files: Mapping[str, bytes]) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as bundle:
         for name, payload in files.items():
             bundle.writestr(name, payload)
     return buffer.getvalue()
+
 
 def _installer(
     tmp_path: Path, runner: _RecordingRunner, responses: Mapping[str, HttpResponse]
@@ -260,9 +273,9 @@ def _installer(
     http = _FakeHttpClient(responses)
     return CoreInstaller(runner, http, AtomicFileStore(), layout), layout, http
 
+
 def _version_runner(output: str) -> _RecordingRunner:
     return _RecordingRunner(lambda argv: CommandResult(0, output, ""))
-
 
 
 def _caddy_urls(arch: str) -> tuple[str, str]:
@@ -271,6 +284,7 @@ def _caddy_urls(arch: str) -> tuple[str, str]:
         f"{base}/caddy_{CADDY_VERSION}_checksums.txt",
         f"{base}/caddy_{CADDY_VERSION}_linux_{arch}.tar.gz",
     )
+
 
 def _caddy_responses(
     archive: bytes, *, arch: str = "amd64", checksums: str | None = None, body: bytes | None = None
@@ -284,6 +298,7 @@ def _caddy_responses(
         archive_url: HttpResponse(200, {}, archive if body is None else body),
     }
     return responses, digest
+
 
 def _pin_caddy_digest(monkeypatch: pytest.MonkeyPatch, arch: str, digest: str) -> None:
     monkeypatch.setattr(core_installer_module, "CADDY_SHA512", {arch: digest})

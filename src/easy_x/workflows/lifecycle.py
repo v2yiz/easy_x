@@ -129,9 +129,7 @@ def apply_local(
                 usage = TrafficUsage(1, current_period, 0, 0, 0, True, False)
             limit = limit_bytes_for(state)
             exhausted = (
-                usage is not None
-                and usage.period == current_period
-                and usage.used_bytes >= limit
+                usage is not None and usage.period == current_period and usage.used_bytes >= limit
             )
             if unblock and exhausted:
                 raise ConfigError("本月已达到 CDN 流量上限，不能通过 --unblock 解除配额熔断")
@@ -239,18 +237,15 @@ def restore_probe_log_rule(container: ServiceContainer) -> None:
         container.probe_log.ensure_rule()
 
 
-def resume_skyline_after_reboot(
-    container: ServiceContainer, *, arch: str = "amd64"
-) -> str:
+def resume_skyline_after_reboot(container: ServiceContainer, *, arch: str = "amd64") -> str:
     """Finish the deferred Skyline install once the host runs the upgraded kernel."""
     with container.lock.acquire(container.paths.runtime_write_lock):
         marker = StateStore(container.fs, container.paths).load_host_init_marker()
         if marker is None:
             path = container.paths.host_init_marker_file
             raise StateError(f"未完成服务器初始化：缺少 {path}；请先执行 sudo easy_x init")
-        if (
-            marker.tcp_acceleration != "skyline"
-            or not container.fs.exists(container.paths.kernel_reboot_marker)
+        if marker.tcp_acceleration != "skyline" or not container.fs.exists(
+            container.paths.kernel_reboot_marker
         ):
             remove_skyline_setup_unit(container, stop_first=False)
             return "skipped"
@@ -591,9 +586,7 @@ def get_show_info(container: ServiceContainer) -> ShowSummary:
     urls: dict[str, str] = {}
     if state.deploy_subscription:
         host = (
-            state.cf_node_domain
-            if spec.cdn_provider == "cloudflare"
-            else state.subscription_domain
+            state.cf_node_domain if spec.cdn_provider == "cloudflare" else state.subscription_domain
         )
         if host is None:
             raise ConfigError(f"{state.protocol.value} 缺少订阅域名")

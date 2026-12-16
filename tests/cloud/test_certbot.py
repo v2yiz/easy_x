@@ -191,9 +191,7 @@ def test_certbot_delete_lineage_tolerates_a_marker_past_the_truncation_point(
 
 
 def test_certbot_removes_a_stale_credentials_file_before_issuing(tmp_path: Path) -> None:
-    runner = _ScriptedRunner(
-        [CommandResult(0, "", ""), CommandResult(0, _OPENSSL_X509_OUTPUT, "")]
-    )
+    runner = _ScriptedRunner([CommandResult(0, "", ""), CommandResult(0, _OPENSSL_X509_OUTPUT, "")])
     adapter, letsencrypt = _certbot_adapter(runner, tmp_path)
     _write_lineage(letsencrypt)
     stale = letsencrypt / ".easy_x-tmp" / "cf-easy_x-cdn.ini"

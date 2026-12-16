@@ -230,9 +230,7 @@ class SkylineManager:
         interface = self._default_interface()
         return interface is not None and self._fq_active(interface)
 
-    def install_and_enable(
-        self, arch: str, *, on_step: Callable[[str], None] | None = None
-    ) -> str:
+    def install_and_enable(self, arch: str, *, on_step: Callable[[str], None] | None = None) -> str:
         """Install Skyline Speeder, or prepare the kernel upgrade and defer to a reboot."""
         notify = (lambda _message: None) if on_step is None else on_step
         if not self.running_kernel_supported():
@@ -477,5 +475,3 @@ class SkylineManager:
         env: Mapping[str, str] | None = None,
     ) -> CommandResult:
         return run_checked(self._runner, argv, timeout=timeout, env=env)
-
-

@@ -175,9 +175,7 @@ def test_layering_gate_sees_pure_relative_parent_imports() -> None:
     assert layers == {"adapters", "renderers", "workflows"}
     assert stdlib_roots == set() and foreign == set()
     source = adapter.relative_to(_SRC_ROOT)
-    assert _layer_violations(adapter, tree) == [
-        f"{source}: adapters must not import workflows"
-    ]
+    assert _layer_violations(adapter, tree) == [f"{source}: adapters must not import workflows"]
 
 
 def test_layering_gate_sees_absolute_package_root_imports() -> None:
@@ -187,16 +185,12 @@ def test_layering_gate_sees_absolute_package_root_imports() -> None:
     layers, _, _ = _collect_imports(adapter, tree)
     assert layers == {"renderers", "workflows"}
     source = adapter.relative_to(_SRC_ROOT)
-    assert _layer_violations(adapter, tree) == [
-        f"{source}: adapters must not import workflows"
-    ]
+    assert _layer_violations(adapter, tree) == [f"{source}: adapters must not import workflows"]
     # workflows 不得反向依赖 CLI：CLI 只是它的调用方。
     workflow = _PACKAGE_ROOT / "workflows" / "synthetic_workflow.py"
     cli_tree = ast.parse("from easy_x import cli\n")
     cli_source = workflow.relative_to(_SRC_ROOT)
-    assert _layer_violations(workflow, cli_tree) == [
-        f"{cli_source}: workflows must not import cli"
-    ]
+    assert _layer_violations(workflow, cli_tree) == [f"{cli_source}: workflows must not import cli"]
 
 
 def test_layering_gate_sees_bare_package_imports() -> None:
@@ -231,10 +225,14 @@ def _python_310_violations(source: Path, tree: ast.AST) -> list[str]:
                     violations.append(f"{source}: imports {alias.name} from {node.module}")
         elif isinstance(node, ast.Attribute):
             owner = node.value
-            forbidden_attribute = isinstance(owner, ast.Name) and (
-                owner.id,
-                node.attr,
-            ) in _FORBIDDEN_310_ATTRIBUTES
+            forbidden_attribute = (
+                isinstance(owner, ast.Name)
+                and (
+                    owner.id,
+                    node.attr,
+                )
+                in _FORBIDDEN_310_ATTRIBUTES
+            )
             if forbidden_attribute:
                 violations.append(f"{source}: uses {node.attr} attribute")
         elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_310_NAMES:
@@ -271,9 +269,7 @@ def test_python_310_gate_rejects_except_star() -> None:
     """`except*` 是 3.11 语法（`ast.TryStar`）：3.10 下连解析都过不去。"""
     source = Path("easy_x/workflows/synthetic_workflow.py")
     tree = ast.parse("try:\n    pass\nexcept* ValueError:\n    pass\n")
-    assert _python_310_violations(source, tree) == [
-        f"{source}: uses except* (Python 3.11+)"
-    ]
+    assert _python_310_violations(source, tree) == [f"{source}: uses except* (Python 3.11+)"]
 
 
 def test_topologies_cover_all_protocols() -> None:
@@ -297,9 +293,7 @@ def test_required_listen_ports_per_topology() -> None:
 def test_required_state_fields_match_state_model() -> None:
     state_fields = {field.name for field in fields(State)}
     conditional_fields = {field.name for field in fields(State) if field.default is None}
-    required_by_protocol = {
-        protocol: required_state_fields(protocol) for protocol in ProtocolId
-    }
+    required_by_protocol = {protocol: required_state_fields(protocol) for protocol in ProtocolId}
     covered: set[str] = set()
     for required in required_by_protocol.values():
         assert required <= state_fields
@@ -363,6 +357,7 @@ def test_required_state_fields_follow_topology_capabilities() -> None:
     } <= reality_cloudflare
     assert "origin_header_secret" in reality_cloudflare
     assert "aws_acm_certificate_arn" not in reality_cloudflare
+
 
 def test_sso_literals_only_in_constants() -> None:
     constants_path = _PACKAGE_ROOT / "domain" / "constants.py"
@@ -545,9 +540,7 @@ def _nesting_depth(node: ast.AST) -> int:
     def walk(current: ast.AST, level: int) -> None:
         nonlocal deepest
         for child in ast.iter_child_nodes(current):
-            if isinstance(
-                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-            ):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
                 continue
             if isinstance(child, _COMPOUND):
                 deepest = max(deepest, level + 1)

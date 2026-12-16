@@ -49,8 +49,7 @@ class StateStore:
             raise StateError(f"初始化标记无效：{exc}；{_MARKER_HINT.format(path=path)}") from exc
         except OSError as exc:
             raise ConfigError(
-                f"服务器初始化校验失败：无法读取 {path}：{exc}；"
-                f"{_MARKER_HINT.format(path=path)}"
+                f"服务器初始化校验失败：无法读取 {path}：{exc}；{_MARKER_HINT.format(path=path)}"
             ) from exc
         try:
             loaded: object = json.loads(text)

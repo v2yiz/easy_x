@@ -303,9 +303,7 @@ def prompt_zone_setting_retry(io: PromptIO, message: str) -> None:
 def prompt_purge_scope(io: PromptIO) -> str:
     """Ask whether purge-cloud targets one zone or every zone the token can see."""
     io.write(
-        "清理范围：\n"
-        "  1. 指定域名所在 Zone 的 easy_x 资源（默认）\n"
-        "  2. Token 可见的所有 Zone\n"
+        "清理范围：\n  1. 指定域名所在 Zone 的 easy_x 资源（默认）\n  2. Token 可见的所有 Zone\n"
     )
     while True:
         choice = io.read_line("请选择（1-2，默认 1）: ").strip() or "1"
@@ -665,9 +663,7 @@ def collect_install_answers(io: PromptIO, *, http: HttpClient | None = None) -> 
     fields: dict[str, str] = {}
     field_validators: Mapping[str, Callable[[str], str]] = {
         "cf_zone": lambda v: _validate_fqdn_choice("cf_zone", v, fields, ()),
-        "direct_domain": lambda v: _validate_fqdn_choice(
-            "direct_domain", v, fields, ("cf_zone",)
-        ),
+        "direct_domain": lambda v: _validate_fqdn_choice("direct_domain", v, fields, ("cf_zone",)),
         "cf_node_domain": lambda v: _validate_fqdn_choice(
             "cf_node_domain", v, fields, ("cf_zone", "direct_domain")
         ),

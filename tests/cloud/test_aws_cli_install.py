@@ -200,9 +200,9 @@ def test_ensure_aws_cli_follow_latest_walks_the_whole_pipeline(tmp_path: Path) -
     assert names.count("gpg") == 3
     assert {"dpkg-query", "mktemp", "bash", "find"} <= set(names)
     [download] = [
-        call.argv for call in host.calls if call.argv[0] == "curl" and call.argv[-1].endswith(
-            "install.sh"
-        )
+        call.argv
+        for call in host.calls
+        if call.argv[0] == "curl" and call.argv[-1].endswith("install.sh")
     ]
     assert download[download.index("--max-time") + 1] == "120"
     [script_call] = host.argv_of("bash")
@@ -329,9 +329,7 @@ def test_ensure_aws_cli_refuses_untrusted_installer_signatures(
         pytest.param(_show_keys(private=True), id="private-key-block"),
     ],
 )
-def test_ensure_aws_cli_refuses_an_unexpected_embedded_key(
-    tmp_path: Path, shown_keys: str
-) -> None:
+def test_ensure_aws_cli_refuses_an_unexpected_embedded_key(tmp_path: Path, shown_keys: str) -> None:
     host = _FakeHost(tmp_path, versions=[None])
     host.show_keys = shown_keys
 

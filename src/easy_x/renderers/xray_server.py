@@ -269,9 +269,7 @@ def validate_xray_server_config(
         f"Xray 第二条出站必须逐字是 protocol=blackhole 且 tag={_BLOCK_TAG}：挂上 settings/"
         "streamSettings 就不再是纯黑洞",
     )
-    direct_stream = as_mapping(
-        direct.get("streamSettings"), label="outbounds[0].streamSettings"
-    )
+    direct_stream = as_mapping(direct.get("streamSettings"), label="outbounds[0].streamSettings")
     _expect(
         set(direct_stream) == {"sockopt"},
         "Xray freedom 出站的 streamSettings 只能有 sockopt：多出的字段会改写拨号行为",
@@ -340,8 +338,7 @@ def validate_xray_server_config(
         )
         assert isinstance(tag, str)  # _expect 不收窄类型，这里让 mypy 看见 tag 是字符串
         _expect(
-            set(inbound)
-            == {"tag", "listen", "port", "protocol", "settings", "streamSettings"},
+            set(inbound) == {"tag", "listen", "port", "protocol", "settings", "streamSettings"},
             f"Xray 入站 {tag} 只能有 tag/listen/port/protocol/settings/streamSettings：`sniffing` "
             "能改写连接的目标地址与端口，直接动到私网黑洞的判定依据，必须显式评审才能加",
         )
@@ -371,9 +368,7 @@ def validate_xray_server_config(
         reality_stream = as_mapping(
             reality_in.get("streamSettings"), label="reality.streamSettings"
         )
-        reality = as_mapping(
-            reality_stream.get("realitySettings"), label="reality.realitySettings"
-        )
+        reality = as_mapping(reality_stream.get("realitySettings"), label="reality.realitySettings")
         private_key = state.reality_private_key
         if private_key is None:
             raise ConfigError("Reality 拓扑缺少 Reality 私钥")
@@ -457,9 +452,7 @@ def validate_xray_server_config(
         method = _cdn_method(spec.cdn_transport)
         key = "xhttpSettings" if method == "xhttp" else "wsSettings"
         options = as_mapping(cdn_stream.get(key), label=f"cdn.streamSettings.{key}")
-        _expect(
-            cdn_in.get("listen") == "127.0.0.1", "Xray CDN 入站必须监听 127.0.0.1"
-        )
+        _expect(cdn_in.get("listen") == "127.0.0.1", "Xray CDN 入站必须监听 127.0.0.1")
         _expect_int(
             cdn_in.get("port"),
             PORT_LOCAL_CDN_BACKEND,

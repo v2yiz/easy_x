@@ -41,9 +41,7 @@ _ACTIVE_FREE_SUBSCRIPTION_STATUSES = frozenset({"ACTIVE", "SYNC_IN_PROGRESS"})
 # SYNC_IN_PROGRESS 期间 AWS 不接受任何订阅改动，只能等它同步完；因此不列为可取消状态。
 _CANCELABLE_SUBSCRIPTION_STATUSES = frozenset({"ACTIVE", "PENDING_APPROVAL"})
 # 只有这几种状态真的把套餐挂在资源上；FAILED 等失败记录不阻塞删除。
-_PLAN_ATTACHED_SUBSCRIPTION_STATUSES = frozenset(
-    {"ACTIVE", "SYNC_IN_PROGRESS", "PENDING_APPROVAL"}
-)
+_PLAN_ATTACHED_SUBSCRIPTION_STATUSES = frozenset({"ACTIVE", "SYNC_IN_PROGRESS", "PENDING_APPROVAL"})
 _MANAGED_TOP: Mapping[str, object] = {
     "Comment": CF_MANAGED_COMMENT,
     "Enabled": True,
@@ -312,9 +310,7 @@ class AwsCloudFrontAdapter:
                 if attempt < _AWS_ATTEMPTS and _retryable_aws_failure(operation, str(exc)):
                     self._clock.sleep(_AWS_RETRY_BACKOFF * attempt)
                     continue
-                raise CloudApiError(
-                    failure_message(_aws_label(args), str(exc), secrets)
-                ) from None
+                raise CloudApiError(failure_message(_aws_label(args), str(exc), secrets)) from None
             if result.returncode == 0:
                 break
             if attempt < _AWS_ATTEMPTS and _retryable_aws_failure(operation, result.stderr):
@@ -363,9 +359,7 @@ class AwsCloudFrontAdapter:
             args = ["acm", "list-certificates", "--region", _AWS_REGION]
             if not include_all_statuses:
                 # 复用只能看活证书；purge 必须看见 FAILED 等终态残留。
-                args.extend(
-                    ["--certificate-statuses", "ISSUED", "PENDING_VALIDATION"]
-                )
+                args.extend(["--certificate-statuses", "ISSUED", "PENDING_VALIDATION"])
             if next_token is not None:
                 args.extend(["--next-token", next_token])
             listing = self._run_aws_json(access_key_id, secret_access_key, args)
@@ -445,12 +439,8 @@ class AwsCloudFrontAdapter:
                         stamp = stamp.replace(tzinfo=timezone.utc)
                     if self._clock.now_utc() - stamp >= _PENDING_VALIDATION_MAX_AGE:
                         continue
-                described = self._describe_certificate(
-                    access_key_id, secret_access_key, candidate
-                )
-                certificate = _mapping_field(
-                    described, "Certificate", "acm describe-certificate"
-                )
+                described = self._describe_certificate(access_key_id, secret_access_key, candidate)
+                certificate = _mapping_field(described, "Certificate", "acm describe-certificate")
                 validation = certificate.get("DomainValidationOptions", [])
                 statuses = {certificate.get("Status")}
                 if isinstance(validation, list):
@@ -589,9 +579,7 @@ class AwsCloudFrontAdapter:
             if marker is not None:
                 args.extend(["--marker", marker])
             payload = self._run_aws_json(access_key_id, secret_access_key, args)
-            listing = _mapping_field(
-                payload, "DistributionList", "cloudfront list-distributions"
-            )
+            listing = _mapping_field(payload, "DistributionList", "cloudfront list-distributions")
             items = listing.get("Items", [])
             if not isinstance(items, list):
                 raise CloudApiError("cloudfront list-distributions returned malformed items")
@@ -689,9 +677,7 @@ class AwsCloudFrontAdapter:
             arn = item.get("ARN")
             if is_candidate and isinstance(arn, str) and arn:
                 candidates.append((item_name, arn))
-        ordered = sorted(
-            candidates, key=lambda pair: (pair[0] != base_name, pair[0], pair[1])
-        )
+        ordered = sorted(candidates, key=lambda pair: (pair[0] != base_name, pair[0], pair[1]))
         for _, arn in ordered:
             if (
                 self._waf_tags(access_key_id, secret_access_key, arn).get(_EASY_X_TAG_KEY)
@@ -1116,9 +1102,7 @@ class AwsCloudFrontAdapter:
         if isinstance(scope, str):
             raise ValidationError("scope must be a sequence of domains, not a string")
         sanitized_scope = tuple(
-            _WAF_NAME_SANITIZE_RE.sub("-", domain).strip("-")
-            for domain in (scope or ())
-            if domain
+            _WAF_NAME_SANITIZE_RE.sub("-", domain).strip("-") for domain in (scope or ()) if domain
         )
         removed: list[str] = []
         errors: list[str] = []
@@ -1131,9 +1115,7 @@ class AwsCloudFrontAdapter:
                 suffix_match = _WAF_SUFFIX_RE.search(name)
                 prefix = name[: suffix_match.start()] if suffix_match else name
                 limit = 128 - len(suffix_match.group(0)) if suffix_match else 128
-                in_scope = any(
-                    prefix == f"easy-x-{suffix}"[:limit] for suffix in sanitized_scope
-                )
+                in_scope = any(prefix == f"easy-x-{suffix}"[:limit] for suffix in sanitized_scope)
                 if not in_scope:
                     continue
             try:
@@ -1245,8 +1227,7 @@ class AwsCloudFrontAdapter:
                 canceled.add(sub_arn)
             if self._clock.monotonic() >= deadline:
                 statuses = ", ".join(
-                    str(item.get("status", "")).strip().upper() or "UNKNOWN"
-                    for item in covering
+                    str(item.get("status", "")).strip().upper() or "UNKNOWN" for item in covering
                 )
                 raise CloudApiError(
                     f"cloudfront distribution {distribution_id} is still covered by a "
@@ -1273,15 +1254,9 @@ class AwsCloudFrontAdapter:
                     secret_access_key,
                     ["cloudfront", "get-distribution", "--id", distribution_id],
                 )
-                document = _mapping_field(
-                    payload, "Distribution", "cloudfront get-distribution"
-                )
+                document = _mapping_field(payload, "Distribution", "cloudfront get-distribution")
                 deployed = payload.get("ETag") if isinstance(payload, Mapping) else None
-                if (
-                    document.get("Status") == "Deployed"
-                    and isinstance(deployed, str)
-                    and deployed
-                ):
+                if document.get("Status") == "Deployed" and isinstance(deployed, str) and deployed:
                     etag = deployed
                     break
                 if self._clock.monotonic() >= deadline:

@@ -1,7 +1,5 @@
 """CLI contracts: exit codes, privilege gating, secret masking and workflow dispatch."""
 
-
-
 import json
 import os
 import re
@@ -77,11 +75,10 @@ _ORIGIN_SECRET = "origin-secret-qzxef-7"
 
 _VLESS_UUID = "0f0e0d0c-0b0a-4909-8807-060504030201"
 
-_XRAY_KEYPAIR_STDOUT = (
-    f"PrivateKey: {_REALITY_PRIVATE_KEY}\nPassword: {_REALITY_PUBLIC_KEY}\n"
-)
+_XRAY_KEYPAIR_STDOUT = f"PrivateKey: {_REALITY_PRIVATE_KEY}\nPassword: {_REALITY_PUBLIC_KEY}\n"
 
 """CLI contracts: exit codes, privilege gating, secret masking and workflow dispatch."""
+
 
 class _Calls:
     """Shared call log so privilege gating can assert the container was untouched."""
@@ -91,6 +88,7 @@ class _Calls:
 
     def add(self, label: str) -> None:
         self.entries.append(label)
+
 
 class _FakeIO:
     """PromptIO double: scripted answers, isolated environment, no stdin access."""
@@ -134,6 +132,7 @@ class _FakeIO:
         """Fail when a prompt was removed or reordered and answers went unused."""
         assert not self._lines, f"unused scripted answers: {self._lines}"
 
+
 class _Store:
     """FileStore over the real filesystem that virtualises kernel pseudo files."""
 
@@ -175,6 +174,7 @@ class _Store:
 
     def chmod(self, path: Path, mode: int) -> None:
         self._real.chmod(path, mode)
+
 
 class _Runner:
     """CommandRunner double answering the host commands the CLI reaches."""
@@ -242,6 +242,7 @@ class _Runner:
             return CommandResult(0, _XRAY_KEYPAIR_STDOUT, "")
         return CommandResult(0, "", "")
 
+
 class _Systemd:
     def __init__(self, calls: _Calls) -> None:
         self._calls = calls
@@ -282,6 +283,7 @@ class _Systemd:
 
     def remove_unit(self, unit: str) -> None:
         self._calls.add(f"systemd.remove:{unit}")
+
 
 class _Firewall:
     def __init__(self, calls: _Calls) -> None:
@@ -398,6 +400,7 @@ class _Firewall:
         if self.fail_delete is not None:
             raise self.fail_delete
 
+
 class _Skyline:
     """Skyline adapter double: records the applied mode instead of touching the host."""
 
@@ -405,17 +408,13 @@ class _Skyline:
         self._calls = calls
         self.status = "active"
 
-    def ensure_applied(
-        self, *, arch: str, on_step: Callable[[str], None] | None = None
-    ) -> str:
+    def ensure_applied(self, *, arch: str, on_step: Callable[[str], None] | None = None) -> str:
         self._calls.add(f"skyline:{arch}")
         return self.status
 
 
 class _HostInit:
-    def __init__(
-        self, calls: _Calls, drop_in: Path, sshd_config: Path, runner: "_Runner"
-    ) -> None:
+    def __init__(self, calls: _Calls, drop_in: Path, sshd_config: Path, runner: "_Runner") -> None:
         self._calls = calls
         self.drop_in = drop_in
         self.sshd_config = sshd_config
@@ -486,11 +485,7 @@ class _HostInit:
             )
 
     def _config_text(self) -> str:
-        return (
-            self.sshd_config.read_text(encoding="utf-8")
-            if self.sshd_config.exists()
-            else ""
-        )
+        return self.sshd_config.read_text(encoding="utf-8") if self.sshd_config.exists() else ""
 
     def _base_ports(self) -> tuple[int, ...]:
         return tuple(int(m.group(1)) for m in _PORT_LINE_RE.finditer(self._config_text()))
@@ -548,6 +543,7 @@ class _HostInit:
     def configure_fail2ban(self, *, ssh_port: int) -> None:
         self._calls.add(f"host.fail2ban:{ssh_port}")
 
+
 class _Cores:
     def __init__(self, calls: _Calls) -> None:
         self._calls = calls
@@ -568,6 +564,7 @@ class _Cores:
         self._calls.add(f"cores.caddy:{arch}")
         return self._result("caddy", "2.11.9", arch)
 
+
 class _Mangle:
     def __init__(self, calls: _Calls) -> None:
         self._calls = calls
@@ -583,6 +580,7 @@ class _Mangle:
     def remove_rules(self) -> None:
         self._calls.add("mangle.remove")
 
+
 class _ProbeLog:
     def __init__(self, calls: _Calls) -> None:
         self._calls = calls
@@ -595,6 +593,7 @@ class _ProbeLog:
 
     def remove(self) -> None:
         self._calls.add("probe_log.remove")
+
 
 class _Cloudflare:
     def __init__(self, calls: _Calls) -> None:
@@ -699,6 +698,7 @@ class _Cloudflare:
         self, token: SecretStr, zone_id: str, phase: str, ruleset_id: str, rule_id: str
     ) -> None:
         self._calls.add(f"cloudflare.delete_rule:{ruleset_id}")
+
 
 class _CloudFront:
     def __init__(self, calls: _Calls) -> None:
@@ -822,6 +822,7 @@ class _CloudFront:
         self.orphan_waf_scopes.append(None if scope is None else tuple(scope))
         return self.orphan_web_acls, self.orphan_web_acl_errors
 
+
 class _Certbot:
     def __init__(self, calls: _Calls) -> None:
         self._calls = calls
@@ -896,13 +897,12 @@ class _Http:
             if self.subscribe_closed:
                 return HttpResponse(status=404, headers={}, body=b"")
             status = 403 if resolve_ip is not None else self.public_probe_status
-            return HttpResponse(
-                status=status, headers={"X-Robots-Tag": "noindex"}, body=b""
-            )
+            return HttpResponse(status=status, headers={"X-Robots-Tag": "noindex"}, body=b"")
         if "__easy_x_404_check__" in url:
             return HttpResponse(status=404, headers={}, body=b"")
         payload = self._index.read_bytes() if self._index.exists() else b""
         return HttpResponse(status=200, headers={}, body=payload)
+
 
 class _Host:
     """One isolated CLI invocation target: tmp paths plus fake ports and managers."""
@@ -918,8 +918,8 @@ class _Host:
         self.skyline = _Skyline(self.calls)
         self.host_init = _HostInit(
             self.calls,
-            root / 'etc' / 'ssh' / 'sshd_config.d' / '99-easy_x-port.conf',
-            root / 'etc' / 'ssh' / 'sshd_config',
+            root / "etc" / "ssh" / "sshd_config.d" / "99-easy_x-port.conf",
+            root / "etc" / "ssh" / "sshd_config",
             self.runner,
         )
         self.cores = _Cores(self.calls)
@@ -965,6 +965,7 @@ class _Host:
             core_installer=self.cores,  # type: ignore[arg-type]
         )
 
+
 def _run(
     argv: Sequence[str],
     *,
@@ -985,13 +986,16 @@ def _run(
     )
     return code, out.getvalue(), err.getvalue()
 
+
 def _mihomo_template() -> str:
     return (_TEMPLATES / "mihomo.yaml").read_text(encoding="utf-8")
+
 
 def _seed_camouflage(host: _Host) -> None:
     """Materialise the camouflage leaf an already-installed node serves locally."""
     host.paths.camouflage_dir.mkdir(parents=True, exist_ok=True)
     (host.paths.camouflage_dir / "index.html").write_bytes(b"<html>installed</html>\n")
+
 
 def _subscription_config() -> SubscriptionConfig:
     return SubscriptionConfig(
@@ -1006,6 +1010,7 @@ def _subscription_config() -> SubscriptionConfig:
             ),
         ),
     )
+
 
 def _cloudfront_state() -> State:
     return State(
@@ -1038,6 +1043,7 @@ def _cloudfront_state() -> State:
         origin_header_secret=SecretStr(_ORIGIN_SECRET),
     )
 
+
 def _reality_cloudflare_state() -> State:
     return State(
         schema_version=STATE_SCHEMA_VERSION,
@@ -1064,6 +1070,7 @@ def _reality_cloudflare_state() -> State:
         cloudflare_transform_ruleset_id="rs-1",
         cloudflare_transform_rule_id="rule-1",
     )
+
 
 def _state_for_protocol(protocol: ProtocolId) -> State:
     """按拓扑给出最小的合法 state：调用方只需要 `load_state()` 通过。"""
@@ -1108,6 +1115,7 @@ def _state_for_protocol(protocol: ProtocolId) -> State:
         payload["cloudflare_transform_rule_id"] = "rule-1"
     return State.from_json_dict(payload)
 
+
 def _progress(steps: tuple[str, ...]) -> InstallProgress:
     return InstallProgress(
         schema_version=INSTALL_PROGRESS_SCHEMA_VERSION,
@@ -1128,6 +1136,7 @@ def _probe_log_text() -> str:
     sources = ("1.1.1.1", "1.1.1.1", "8.8.8.8", "8.8.8.8", "8.8.8.8", "9.9.9.9")
     return "\n".join(line(source) for source in sources) + "\n"
 
+
 def _init_host(host: _Host, *, mode: str = "bbr", ssh_port: int | None = None) -> None:
     """Run the interactive `init` flow with scripted answers."""
     answers = [{"skyline": "1", "bbr": "2", "default": "3"}[mode]]
@@ -1143,6 +1152,7 @@ def _init_host(host: _Host, *, mode: str = "bbr", ssh_port: int | None = None) -
         stderr=err,
     )
     assert code == 0, err.getvalue() or out.getvalue()
+
 
 def _subscription_document(node_name: str) -> str:
     return json.dumps(
@@ -1165,6 +1175,7 @@ def _subscription_document(node_name: str) -> str:
         }
     )
 
+
 def _subprocess_completed(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(_REPO_ROOT / "src")
@@ -1178,13 +1189,16 @@ def _subprocess_completed(argv: Sequence[str]) -> subprocess.CompletedProcess[st
         stdin=subprocess.DEVNULL,
     )
 
+
 def _checkpoint(host: _Host) -> tuple[bool, bool]:
     document = json.loads(host.paths.traffic_state_file.read_text(encoding="utf-8"))
     return bool(document["blocked"]), bool(document["enforced"])
 
+
 def _xray_tags(host: _Host) -> list[str]:
     config = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
     return [str(inbound["tag"]) for inbound in config["inbounds"]]
+
 
 def _run_capturing_prompts(
     argv: Sequence[str],

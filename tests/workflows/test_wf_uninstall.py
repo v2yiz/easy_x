@@ -39,9 +39,7 @@ def test_uninstall_cleans_cloud_then_local(tmp_path: Path) -> None:
     assert not (host.paths.systemd_dir / "easy_x-caddy.service").exists()
     assert host.certbot.lineages == {}
     # Caddy 停用等的是它的优雅关闭：1 分钟不够（见单元的 TimeoutStopSec）。
-    stop_timeout = host.runner.timeout_for(
-        "systemctl", "disable", "--now", "easy_x-caddy.service"
-    )
+    stop_timeout = host.runner.timeout_for("systemctl", "disable", "--now", "easy_x-caddy.service")
     assert stop_timeout is not None and stop_timeout > 90
 
 
@@ -173,9 +171,7 @@ def test_uninstall_keeps_removing_units_after_one_removal_fails(tmp_path: Path) 
         aws_access_key_id=_AWS_KEY,
         aws_secret_access_key=SecretStr(_AWS_SECRET),
     )
-    assert [step for step, _ in report.local_rollback.non_critical_errors] == [
-        "maintenance_timers"
-    ]
+    assert [step for step, _ in report.local_rollback.non_critical_errors] == ["maintenance_timers"]
     assert not probe_unit.exists()
     # 有步骤失败就保留状态文件：修好后重跑仍能重试剩下的清理。
     assert host.paths.state_file.exists()
@@ -218,9 +214,7 @@ def test_uninstall_cloudflare_removes_origin_allowlist_and_managed_deny_keeping_
 ) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.CLOUDFLARE, ssh_port=22222)
-    host.runner.ufw_scoped_rules.append(
-        (443, "DENY", "198.51.100.0/24", "easy_x-managed")
-    )
+    host.runner.ufw_scoped_rules.append((443, "DENY", "198.51.100.0/24", "easy_x-managed"))
 
     report = uninstall.run_uninstall(host.container)
 

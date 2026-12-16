@@ -18,9 +18,7 @@ def test_tcp_resume_finishes_the_install_and_drops_the_setup_unit(tmp_path: Path
     host = _container(tmp_path, _healthy_host())
     _save_init_marker(host, "skyline")
     host.fs.write_atomic(host.paths.kernel_reboot_marker, b"pending\n", mode=0o644)
-    host.fs.write_atomic(
-        host.paths.systemd_dir / SKYLINE_SETUP_UNIT, b"[Unit]\n", mode=0o644
-    )
+    host.fs.write_atomic(host.paths.systemd_dir / SKYLINE_SETUP_UNIT, b"[Unit]\n", mode=0o644)
 
     code, out, err = _run_cli(["tcp-resume", "--json"], container=host)
 
