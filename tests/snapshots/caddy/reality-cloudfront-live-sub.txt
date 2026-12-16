@@ -80,7 +80,7 @@ https://direct.example.com:9443, https://origin.example.com:9443 {
 				}
 			}
 
-			@easy_x_ruleset path /ruleset/9d9c0e2f32d53bd0/geosite-private.mrs /ruleset/9d9c0e2f32d53bd0/geosite-apple-cn.mrs /ruleset/9d9c0e2f32d53bd0/geosite-cn.mrs /ruleset/9d9c0e2f32d53bd0/geosite-ai.mrs /ruleset/9d9c0e2f32d53bd0/geosite-google.mrs /ruleset/9d9c0e2f32d53bd0/geoip-cn.mrs
+			@easy_x_ruleset path /ruleset/9d9c0e2f32d53bd0/geosite-private.mrs /ruleset/9d9c0e2f32d53bd0/geosite-apple-cn.mrs /ruleset/9d9c0e2f32d53bd0/geosite-cn.mrs /ruleset/9d9c0e2f32d53bd0/geosite-ai.mrs /ruleset/9d9c0e2f32d53bd0/geosite-google.mrs /ruleset/9d9c0e2f32d53bd0/geoip-cn.mrs /ruleset/9d9c0e2f32d53bd0/ads-antiad.mrs
 			handle @easy_x_ruleset {
 				route {
 					@easy_x_ruleset_bad_method not method GET HEAD

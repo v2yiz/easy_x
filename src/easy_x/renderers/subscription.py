@@ -95,7 +95,7 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
                 _xhttp_product(node, yaml_block=True),
             )
         products.append((node.optional, node.name, uri, block))
-    # 六个远端 MRS 由 easy_x 自己镜像转发，不再让手机直连公共 CDN：URL 与订阅
+    # 七个远端 MRS 由 easy_x 自己镜像转发，不再让手机直连公共 CDN：URL 与订阅
     # 同 host，客户端才走同一条可达路径（镜像在源站头守卫作用域内、无需 Token）。
     if state.deploy_subscription:
         host = (

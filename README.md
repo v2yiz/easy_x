@@ -91,7 +91,7 @@ easy_x show
 | `easy_x apply` | 在本机重建代理、Caddy 与订阅配置 |
 | `easy_x apply-cloud` | 同步收敛云端 DNS、CDN 与证书资源 |
 | `easy_x renew-cert` | 续期 TLS 证书并重载 Caddy |
-| `easy_x refresh-rulesets` | 刷新 6 个 Mihomo 远端规则集镜像（每日定时器也会调用） |
+| `easy_x refresh-rulesets` | 刷新 7 个 Mihomo 远端规则集镜像（每日定时器也会调用） |
 | `easy_x upgrade` | 更新 easy_x 代码 |
 | `easy_x update-core` | 更新 Xray-Core（最新稳定版，可用 `--xray-version` 指定）与锁定版 Caddy `2.11.9` 并重启 |
 | `easy_x uninstall` | 清理关联云端资源并回滚本机部署 |
@@ -102,3 +102,4 @@ easy_x show
 - **源站保护**：模式 2/3/4 通过 `X-Easy-X-Origin-Key` 校验回源请求（模式 2 叠加 Cloudflare 回源段 UFW 白名单），其余流量展示伪装站；全模式集成 UFW、Fail2ban 与内网 SSRF 阻断。
 - **流量熔断**：模式 3 内置 `100 GiB`（约 `107.4 GB`）月度下行保护，达阈值自动切换阻断态，次月 UTC 零点自动恢复。
 - **探测分析**：自动记录 `443` 端口主动探测日志，可通过 `easy_x hellogfw` 统计分析。
+- **内置去广告**：Mihomo 订阅在 `captive-portal` 等前置规则之后、域名分流之前用 anti-AD 规则集直接 `REJECT` 广告域；与其重叠的旧直连域名已删除。

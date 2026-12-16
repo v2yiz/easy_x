@@ -1358,12 +1358,58 @@ def test_subscription_mihomo_template_is_unified_low_memory() -> None:
     assert "RULE-SET,private-ip,DIRECT,no-resolve" in mihomo
     assert "RULE-SET,proxy-services,PROXY" in mihomo
     assert "RULE-SET,geosite-ai,PROXY" in mihomo
+    ads_rule = "    - 'RULE-SET,ads-antiad,REJECT'"
+    gvt2_rule = "    - 'DOMAIN-SUFFIX,gvt2.com,PROXY'"
+    assert mihomo.index("    - 'RULE-SET,captive-portal,DIRECT'") < mihomo.index(ads_rule)
+    assert mihomo.index(gvt2_rule) < mihomo.index(ads_rule)
+    assert mihomo.index(
+        "    - 'AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,proxy-services)),REJECT'"
+    ) < mihomo.index(gvt2_rule)
+    for downstream in (
+        "    - 'RULE-SET,proxy-services,PROXY'",
+        "    - 'RULE-SET,geosite-ai,PROXY'",
+        "    - 'RULE-SET,geosite-google,PROXY'",
+        "    - 'RULE-SET,wechat-services,DIRECT'",
+        "    - 'RULE-SET,direct-services,DIRECT'",
+        "    - 'RULE-SET,geosite-cn,DIRECT'",
+    ):
+        assert mihomo.index(ads_rule) < mihomo.index(downstream)
     assert "AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,geosite-google)),REJECT" in mihomo
     assert mihomo.index("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT") < mihomo.index(
         "RULE-SET,telegram-fallback,PROXY,no-resolve"
     )
     assert "proxies:" in mihomo
     assert "rules:" in mihomo
+
+
+def test_mihomo_template_prunes_direct_entries_shadowed_by_ads() -> None:
+    text = _template("mihomo.yaml")
+    assert (
+        "    ads-antiad:\n        type: http\n        behavior: domain\n        format: mrs\n"
+    ) in text
+    for domain in (
+        "id6.me",
+        "httpdns.pro",
+        "ctobsnssdk.com",
+        "pangolin-sdk-toutiao.com",
+        "volceapplog.com",
+        "ugdtimg.com",
+        "getui.com",
+        "getui.net",
+        "gepush.com",
+        "igetui.com",
+        "igexin.com",
+        "jpush.cn",
+        "jpush.io",
+        "jiguang.cn",
+        "mob.com",
+        "umeng.com",
+        "umengcloud.com",
+        "easytomessage.com",
+        "wxs.qq.com",
+    ):
+        assert f"          - '+.{domain}'" not in text
+    assert "      - '+.id6.me'" not in text
 
 
 def test_mihomo_template_domain_patterns_reject_partial_wildcards() -> None:
@@ -1919,12 +1965,10 @@ def test_mihomo_template_has_inline_cn_fallback_and_no_resolve_geoip() -> None:
         "123ths.com",
         "oceancloudapi.com",
         "wwstat.com",
-        "easytomessage.com",
         "touzime.com",
         "touzime.net",
         "hxkba.com",
         "bdurl.net",
-        "volceapplog.com",
         "ttwebview.com",
     ):
         assert f"          - '+.{domain}'" in block

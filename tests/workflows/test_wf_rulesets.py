@@ -29,6 +29,8 @@ def test_install_mirrors_rule_sets_and_enables_daily_refresh(tmp_path) -> None:
     segment = ruleset_mirror_segment(state.owner_token.reveal())
     assert f"https://sub.example.com/ruleset/{segment}/geosite-cn.mrs" in mihomo
     assert "meta-rules-dat" not in mihomo
+    assert "anti-ad.net" not in mihomo
+    assert f"https://sub.example.com/ruleset/{segment}/ads-antiad.mrs" in mihomo
 
     service = (host.paths.systemd_dir / "easy_x-ruleset-refresh.service").read_text(
         encoding="utf-8"
@@ -100,7 +102,7 @@ def test_refresh_rulesets_cli_reports_success_and_failure(tmp_path) -> None:
         "failed": [],
     }
 
-    host.http.override = {"meta-rules-dat": 500}
+    host.http.override = {"meta-rules-dat": 500, "anti-ad.net": 500}
     out, err = StringIO(), StringIO()
     code = main(
         ["refresh-rulesets", "--json"],
@@ -158,18 +160,33 @@ def test_refresh_rule_sets_rejects_oversize_payload(tmp_path) -> None:
 
 def test_refresh_rule_sets_enforces_per_set_size_limit(tmp_path) -> None:
     host = _Host(tmp_path)
-    # 总长 1 MiB + 1：5 个 1 MiB 规则集必须拒绝，只有 8 MiB 上限的 geosite-cn 通过。
+    # 总长 1 MiB + 1：1 MiB 上限的规则集必须拒绝，8 MiB 的 geosite-cn 与 2 MiB 的
+    # ads-antiad 通过。
     one_mib_plus_one = 1048576 + 1
     host.http.ruleset_body = _MAGIC + b"x" * (one_mib_plus_one - len(_MAGIC))
     result = rulesets.refresh_rule_sets(host.container)
-    assert result.updated == ("geosite-cn",)
+    assert result.updated == (
+        "geosite-cn",
+        "ads-antiad",
+    )
     assert {name for name, _ in result.failed} == {
-        r.name for r in REMOTE_RULESETS if r.name != "geosite-cn"
+        r.name for r in REMOTE_RULESETS if r.size_limit <= one_mib_plus_one
     }
     assert all("超过模板 size-limit" in reason for _, reason in result.failed)
 
-    # 恰好 1 MiB 是 5 个规则集的上界（边界值本身接受）。
+    # 最小上限仍是 1 MiB，恰好 1 MiB 的载荷必须全部接受（边界值本身接受）。
+    assert min(r.size_limit for r in REMOTE_RULESETS) >= 1048576
     host.http.ruleset_body = _MAGIC + b"x" * (1048576 - len(_MAGIC))
     result = rulesets.refresh_rule_sets(host.container)
     assert result.updated == tuple(r.name for r in REMOTE_RULESETS)
     assert result.failed == ()
+
+    # 2 MiB + 1：2 MiB 上限的 ads-antiad 超限被拒，只有 8 MiB 的 geosite-cn 通过。
+    two_mib_plus_one = 2 * 1048576 + 1
+    host.http.ruleset_body = _MAGIC + b"x" * (two_mib_plus_one - len(_MAGIC))
+    result = rulesets.refresh_rule_sets(host.container)
+    assert result.updated == ("geosite-cn",)
+    assert {name for name, _ in result.failed} == {
+        r.name for r in REMOTE_RULESETS if r.size_limit < two_mib_plus_one
+    }
+    assert "ads-antiad" in {name for name, _ in result.failed}

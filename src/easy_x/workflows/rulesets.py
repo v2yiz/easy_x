@@ -1,4 +1,4 @@
-"""Server-side mirror of the six remote Mihomo rule sets.
+"""Server-side mirror of the seven remote Mihomo rule sets.
 
 The subscription points its Mihomo rule-provider URLs at easy_x's own
 ``/ruleset/<segment>/<name>.mrs`` endpoint.  This module keeps the mirrored files
@@ -31,7 +31,7 @@ class RuleSetRefreshResult:
 
 
 def refresh_rule_sets(container: ServiceContainer) -> RuleSetRefreshResult:
-    """Fetch all six upstream MRS files, keeping the old file if a fetch is bad."""
+    """Fetch all seven upstream MRS files, keeping the old file if a fetch is bad."""
     directory = container.paths.subscription_dir / MIRROR_DIR_NAME
     updated: list[str] = []
     failed: list[tuple[str, str]] = []

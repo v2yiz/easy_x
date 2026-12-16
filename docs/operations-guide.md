@@ -11,7 +11,7 @@
 
 ```bash
 easy_x upgrade               # 跟随 main 分支
-easy_x upgrade --ref v0.37.5 # 锁定到指定发版 tag
+easy_x upgrade --ref v0.38.0 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `easy_x apply` 或 `easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐时，执行 `easy_x apply-cloud` 会自动安装或跟随最新官方 AWS CLI v2 并校验版本，补齐 IAM 权限后即可收敛）。
@@ -31,7 +31,7 @@ easy_x apply
 ```
 
 - **热重载 Caddy**：通过 admin socket 就地重载配置，保持在途连接持续在线。
-- **规则集镜像刷新**：确保 `easy_x-ruleset-refresh.timer` 存在并立即刷新 6 个 Mihomo 远端规则集（`/var/lib/easy_x/subscriptions/ruleset/`）；失败时保留上一份文件并提示，由定时任务重试。也可单独执行 `easy_x refresh-rulesets`。
+- **规则集镜像刷新**：确保 `easy_x-ruleset-refresh.timer` 存在并立即刷新 7 个 Mihomo 远端规则集（`/var/lib/easy_x/subscriptions/ruleset/`）；失败时保留上一份文件并提示，由定时任务重试。也可单独执行 `easy_x refresh-rulesets`。
 - **防火墙 `443` 收敛**：模式 2 自动将 `443` 收紧至 15 条官方 Cloudflare IPv4 回源段（并将 Caddy 固定为 `bind 0.0.0.0`），同时清理旧版遗留的受管 `443 Anywhere` 或受管 `DENY` 规则；稳态下 0 次写入。
 - **Skyline 自愈**：`skyline` 模式下只重放 `/etc/sysctl.d/99-easy_x.conf` 与 `fq` 队列并检查服务健康，异常时自动执行一次幂等重装；若 `/etc/sysctl.conf` 仍固定 `tcp_congestion_control = bbr`，`apply` 会在 stderr 输出终端提示要求注释该行（避免 `sysctl --system` 覆盖 `skyline_cc`）。
 - **伪装站保护**：`apply` 保留 `/var/www/easy_x/camouflage/` 现有内容；自定义 `index.html` 的保留与清单保护由 `install` 及 `uninstall` 负责。
@@ -70,7 +70,7 @@ easy_x apply-cloud
 | `easy_x renew-cert` | 通过 Certbot DNS-01 续期本机证书并重载 Caddy |
 | `easy_x hellogfw [--log-file <path>] [--my-ip <IP>] [--top <N>] [--since <时间>]` | 分析 TCP `443` 主动探测日志（传入 `--log-file` 时免 `root`） |
 | `easy_x cdn-traffic-sync` | （模式 3）采样流量计数器并同步熔断状态 |
-| `easy_x refresh-rulesets` | 立即刷新 6 个 Mihomo 远端规则集镜像（每日定时器也会调用） |
+| `easy_x refresh-rulesets` | 立即刷新 7 个 Mihomo 远端规则集镜像（每日定时器也会调用） |
 | `easy_x probe-log-apply` | 重建 `GFW_CHK:` iptables `LOG` 规则（开机单元调用入口） |
 | `easy_x upgrade [--ref <ref>]` | 更新 `easy_x` 代码与启动器 |
 | `easy_x update-core [--xray-version <tag>] [--arch {amd64,arm64}]` | 更新 Xray-Core（最新稳定版或指定版本）与锁定版 Caddy `2.11.9` 并重启 |

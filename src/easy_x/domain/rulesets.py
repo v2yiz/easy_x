@@ -1,10 +1,10 @@
 """The remote Mihomo rule sets easy_x mirrors on its own subscription host.
 
-The subscription template still carries the upstream jsDelivr URL for every remote
-rule-provider (a copy of the official MetaCubeX meta-rules-dat MRS).  At render time
-the subscription renderer replaces those URLs with the deployment's own
+The subscription template keeps the upstream URL for every remote rule-provider:
+six MetaCubeX meta-rules-dat MRS files plus the anti-AD ad-filter MRS.  At render
+time the subscription renderer replaces those URLs with the deployment's own
 ``/ruleset/<segment>/<name>.mrs`` endpoint, and the server keeps a local copy of the
-six files under the subscription directory.  The segment is derived from the
+seven files under the subscription directory.  The segment is derived from the
 deployment's owner token so the mirror path is not a fixed probe fingerprint and
 does not rotate when an ``edit-sub`` adds or removes an allowed token.
 """
@@ -13,6 +13,7 @@ import hashlib
 from dataclasses import dataclass
 
 _META_RULES_BASE = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo"
+_ANTI_AD_MRS = "https://anti-ad.net/mihomo.mrs"
 MIRROR_DIR_NAME = "ruleset"
 
 
@@ -60,5 +61,12 @@ REMOTE_RULESETS: tuple[RemoteRuleSet, ...] = (
         name="geoip-cn",
         url=f"{_META_RULES_BASE}/geoip/cn.mrs",
         size_limit=1048576,
+    ),
+    # anti-AD 官方去广告域名 MRS（约 10 万条 '+.' 后缀）。主路由把它前置 REJECT，
+    # 与广告集重叠的旧直连域名已删除；2 MiB 上限留出约一倍增长余量。
+    RemoteRuleSet(
+        name="ads-antiad",
+        url=_ANTI_AD_MRS,
+        size_limit=2097152,
     ),
 )

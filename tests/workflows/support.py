@@ -462,7 +462,7 @@ class _Http:
             return HttpResponse(status=403, headers={"X-Robots-Tag": "noindex"}, body=b"denied")
         if "/__easy_x_404_check__" in url:
             return HttpResponse(status=404, headers={}, body=b"missing")
-        if "meta-rules-dat" in url:
+        if "meta-rules-dat" in url or "anti-ad.net/mihomo.mrs" in url:
             return HttpResponse(status=200, headers={}, body=self.ruleset_body)
         return HttpResponse(status=200, headers={}, body=self._camouflage())
 

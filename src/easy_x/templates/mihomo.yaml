@@ -1,7 +1,9 @@
 # 全平台唯一精简版：面向低内存客户端，按 iPhone NetworkExtension 50 MiB 上限设计。
 # 关闭 sniffer、tcp-concurrent 与 store-fake-ip；用内联 private-ip 替代内置局域网 GeoIP，彻底避免隐式加载 Country.mmdb。
 # 开启 unified-delay：延迟测试只计预热连接上的第二次请求，不含 TCP/Reality 握手与服务端建连；关闭会让同一节点凭空多出约 3 个 RTT，数字与旧订阅不可比。
-# 不加载整库 DAT；仅按需加载 6 个轻量 MRS（private / ai / google / apple-cn / cn / geoip-cn），7 天更新一次以减少重载峰值。
+# 不加载整库 DAT；仅按需加载 7 个 MRS（private / ai / google / apple-cn / cn / geoip-cn / ads-antiad），7 天更新一次以减少重载峰值。
+# 去广告：anti-AD 域名 MRS 在 captive-portal 与 QUIC 前置拒绝之后、PROXY/DIRECT 域名分流之前 REJECT；与其重叠的旧直连域名已删除。
+# ads-antiad 约 10 万条域名；叠加原有规则集后 iPhone NetworkExtension 50 MiB 内存余量有限，仍需真机复核。
 # 境外 AI 与 Google 优先走代理且拒掉 UDP/443（QUIC 立即回退 HTTP/2 over TCP）；境内流量走直连，未收录域名默认走 PROXY。
 # 小型内联集合同时用于 DNS 与路由，冷启动或 MRS 下载失败时仍保留核心分流能力。
 # 注意：本模板要求客户端内核支持 rule-providers 的 format: mrs、size-limit 与 direct-nameserver（mihomo 1.19.0+）。
@@ -101,9 +103,8 @@ dns:
       - 'alt6-mtalk.google.com'
       - 'alt7-mtalk.google.com'
       - 'alt8-mtalk.google.com'
-      # 运营商本机号码一键登录与易盾认证（需真实 IP 核验）
+      # 运营商认证与易盾认证（需真实 IP 核验；+.id6.me 与 ads-antiad 冲突已删除）
       - '+.cmpassport.com'
-      - '+.id6.me'
       - '+.open.e.189.cn'
       - '+.10010.com'
       - '+.wo.cn'
@@ -256,7 +257,6 @@ rule-providers:
           - '+.wxqcloud.qq.com.cn'
           - '+.servicewechat.com'
           - '+.weixin.qq.com'
-          - '+.wxs.qq.com'
           - '+.res.wx.qq.com'
           - '+.wechat.com'
     # NTP 授时域名（UDP/123）：绕过 Fake-IP、使用国内 DoH 并直连；不含大陆不可直连的 time*.google.com（交给 geosite-google 走代理）。
@@ -423,41 +423,23 @@ rule-providers:
           - '+.minimaxi.com'
           - '+.bigmodel.cn'
           - '+.zhipuai.cn'
-          # 运营商认证、国内公共 DoH 与云厂商
+          # 运营商认证、国内公共 DoH 与云厂商（与 ads-antiad 重叠的条目已删除）
           - '+.cmpassport.com'
-          - '+.id6.me'
           - '+.10010.com'
-          - '+.httpdns.pro'
           - '+.bdurl.net'
           - '+.alidns.com'
           - '+.doh.pub'
           - '+.volces.com'
           - '+.volcengine.com'
           - '+.volccdn.com'
-          # 国内推送、统计与风控 SDK
-          - '+.ctobsnssdk.com'
-          - '+.pangolin-sdk-toutiao.com'
-          - '+.volceapplog.com'
+          # 其余国内 SDK / 网易服务（与 ads-antiad 重叠的条目已删除）
           - '+.ttwebview.com'
-          - '+.ugdtimg.com'
-          - '+.getui.com'
-          - '+.getui.net'
-          - '+.gepush.com'
-          - '+.igetui.com'
-          - '+.igexin.com'
-          - '+.jpush.cn'
-          - '+.jpush.io'
-          - '+.jiguang.cn'
-          - '+.mob.com'
           - '+.163yun.com'
           - '+.netease.im'
-          - '+.umeng.com'
-          - '+.umengcloud.com'
-          # 国内金融/证券类长尾域名（6 个已收录于 geosite-cn、easytomessage.com 未被收录；冷启动/规则集失效时仍要直连）
+          # 国内金融/证券类长尾域名（6 个均收录于 geosite-cn；冷启动/规则集失效时仍要直连）
           - '+.123ths.com'
           - '+.oceancloudapi.com'
           - '+.wwstat.com'
-          - '+.easytomessage.com'
           - '+.touzime.com'
           - '+.touzime.net'
           - '+.hxkba.com'
@@ -529,6 +511,17 @@ rule-providers:
         path: ./ruleset/geoip-cn.mrs
         interval: 604800
         size-limit: 1048576
+    # anti-AD 官方去广告域名 MRS：主路由在 captive-portal / QUIC 前置规则之后、
+    # PROXY/DIRECT 域名分流之前 REJECT；与其重叠的旧直连域名已删除。7 天更新一次。
+    ads-antiad:
+        type: http
+        behavior: domain
+        format: mrs
+        proxy: DIRECT
+        url: 'https://anti-ad.net/mihomo.mrs'
+        path: ./ruleset/ads-antiad.mrs
+        interval: 604800
+        size-limit: 2097152
 
 rules:
     - 'RULE-SET,private-fallback,DIRECT'
@@ -547,6 +540,11 @@ rules:
     - 'AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,geosite-google)),REJECT'
     - 'AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,geosite-ai)),REJECT'
     - 'AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,proxy-services)),REJECT'
+    # gvt2.com 是 Google Play 连通性监测/诊断域（Google 要求可达），anti-AD 会覆盖它；
+    # 在去广告之前保留原有 PROXY 分流。它仍受上面的 UDP/443（QUIC）拒绝约束。
+    - 'DOMAIN-SUFFIX,gvt2.com,PROXY'
+    # 去广告在这些前置拒绝之后、任何 PROXY/DIRECT 域名分流之前命中。
+    - 'RULE-SET,ads-antiad,REJECT'
     - 'RULE-SET,proxy-services,PROXY'
     - 'RULE-SET,geosite-ai,PROXY'
     - 'RULE-SET,geosite-google,PROXY'

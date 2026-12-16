@@ -223,7 +223,7 @@ def test_apply_reports_one_progress_line_per_step(tmp_path: Path) -> None:
     )
     assert code == 0, err.getvalue() or out.getvalue()
     assert io.written == [
-        "警告：Mihomo 规则集镜像刷新失败 6 个，已保留旧文件，将由定时任务重试\n",
+        "警告：Mihomo 规则集镜像刷新失败 7 个，已保留旧文件，将由定时任务重试\n",
         "已完成：读取流量检查点\n",
         "已完成：流量计数规则\n",
         "已完成：防火墙 443 放行\n",
