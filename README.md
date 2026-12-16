@@ -12,7 +12,7 @@
 ## 开始前准备
 
 - **主机环境**：全新 Debian 12/13 或 Ubuntu 22.04/24.04/26.04 LTS，具备公网 IPv4 与 `root` 权限；云安全组放行 SSH 与 TCP `443`。
-- **域名**：1 个托管于 Cloudflare 的根域名，部署时使用其一级子域名。
+- **域名**：1 个托管于 Cloudflare 的根域名，部署时使用其一级子域名（模式 2 需 1 个，模式 1/3/4 需 2 个；模式 1 仅输出节点时也只需 1 个）。
 - **云端凭据**：Cloudflare API Token（全模式）；AWS IAM 密钥（模式 3）。权限明细见 [前置准备手册](docs/preparation-guide.md)。
 
 ## SSH 连接保活（建议）
@@ -38,8 +38,8 @@ Host *
 | **4. Reality + CloudFlare** | `4` | Xray · VLESS Reality + XHTTP | Cloudflare Token |
 
 > [!NOTE]
-> - **模式 2 / 模式 4**：通过 Cloudflare 橙云转发 `VLESS + XHTTP`（服务端 `mode: auto`、客户端 `stream-up`），Zone 设为 `Full (strict)`，内置 6 个固定边缘节点；模式 2 仅需 1 个一级子域名，由 Caddy 监听 IPv4 `443` 并由 UFW 仅放行 15 条官方 Cloudflare IPv4 回源段。Caddy 以 `h2c://` 回源，需在 Cloudflare **Network → gRPC** 手动开启 gRPC。
-> - **模式 3**：使用 AWS CloudFront **Flat-Rate Free 套餐**（固定 `$0/月`，含 100 GB/月基准流量与 100 万次请求，需标准付费计划 AWS 账号），自动安装官方 **AWS CLI v2**（≥ `2.36.12`，跟随官方最新版并经内嵌固定指纹公钥验签），并编排 ACM 证书、受管 AWS WAF Web ACL（默认 `Allow`）与全球分发；内置 6 个固定 AWS 边缘节点，走 RFC 6455 `WebSocket`（`AllViewerExceptHostHeader`），并提供 `100 GiB`（约 `107.4 GB`）月度下行熔断保护。
+> - **模式 2 / 模式 4**：通过 Cloudflare 橙云转发 `VLESS + XHTTP`（服务端 `mode: auto`、客户端 `stream-up`），Zone 设为 `Full (strict)`，内置 6 个固定边缘接入域；模式 2 仅需 1 个一级子域名，由 Caddy 监听 IPv4 `443` 并由 UFW 仅放行 15 条官方 Cloudflare IPv4 回源段。Caddy 以 `h2c://` 回源，需在 Cloudflare **Network → gRPC** 手动开启 gRPC。
+> - **模式 3**：使用 AWS CloudFront **Flat-Rate Free 套餐**（固定 `$0/月`，含 100 GB/月基准流量与 100 万次请求，需标准付费计划 AWS 账号），自动安装官方 **AWS CLI v2**（≥ `2.36.12`，跟随官方最新版并经内嵌固定指纹公钥验签），并编排 ACM 证书、受管 AWS WAF Web ACL（默认 `Allow`）与全球分发；内置 6 个固定 AWS 边缘接入域，走 RFC 6455 `WebSocket`（`AllViewerExceptHostHeader`），并提供 `100 GiB`（约 `107.4 GB`）月度下行熔断保护。
 
 **<span style="color:red">模式推荐：</span>**
 
@@ -51,7 +51,7 @@ Host *
 ## 一键安装
 
 > [!IMPORTANT]
-> 本文与各分册中的命令均需 `root` 权限：已以 `root` 登录时直接执行；非 `root` 用户请在命令前加 `sudo`。
+> 本文与各分册中的命令均需 `root` 权限：已以 `root` 登录时直接执行；非 `root` 用户请在命令前加 `sudo`（`-h` / `--help`、`--version` 与 `hellogfw --log-file` 等只读分析除外）。
 
 在交互终端中执行：
 
@@ -64,10 +64,10 @@ bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/b
 - **TCP 加速**：`1` skyline（默认）/ `2` bbr / `3` default
 - **SSH 端口**（首次初始化）：`1` 迁至 `22222`（默认）/ `2` 保持现状 / `3` 手工输入
 - **部署模式**：`1` 纯 Reality（默认）/ `2` 纯 CloudFlare / `3` Reality + CloudFront / `4` Reality + CloudFlare
-- **订阅部署**：`1` 部署订阅（默认）/ `2` 仅输出节点 URI
+- **订阅部署**：`1` 部署订阅（默认；输出订阅链接并用 Token 鉴权）/ `2` 仅输出节点链接（不建订阅站点与证书）
 - **定时重启**：`1` 每天 04:00（默认）/ `2` 自定义小时 / `3` 关闭（支持 `--reboot-hour <0-23>`）
 
-安装完成后按提示重启一次主机以生效内核与 TCP 加速；若迁移了 SSH 端口，先在云安全组放行并用 `ssh -p <新端口>` 验证可达。后续修改端口执行 `easy_x init`。
+安装完成后按提示重启一次主机以生效内核与 TCP 加速；若迁移了 SSH 端口，先在云安全组放行并用 `ssh -p <新端口>` 验证可达。当前内核低于 6.12 时，`skyline` 会先安装 Zabbly 内核并在重启后自动续装（也可手动执行 `easy_x tcp-resume`）。后续修改端口执行 `easy_x init`。
 
 ## 客户端导入
 
@@ -77,22 +77,25 @@ bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/v2yiz/easy_x/main/b
 easy_x show
 ```
 
-全模式均支持 **FlClash / Clash Verge Rev / Clash Mi**（Mihomo ≥ 1.19.23）与 **v2rayN / v2rayNG / Shadowrocket / Happ / OneXray** 直连导入。详见 [客户端使用指南](docs/client-guide.md)。
+全模式均支持 **Mihomo 内核客户端**（FlClash / Clash Verge Rev / Clash Mi / Clash Meta for Android / Bettbox / Mihomo Core，需 Mihomo ≥ 1.19.23）与 **Xray 系客户端**（v2rayN / v2rayNG / Shadowrocket / Happ / OneXray，需支持 XHTTP 传输），直接导入订阅链接即可。详见 [客户端使用指南](docs/client-guide.md)。
 
 ## 常用命令
 
-所有运维命令均需 `root` 权限（非 `root` 用户加 `sudo`），完整说明见 [运维与排障指南](docs/operations-guide.md)：
+所有运维命令均需 `root` 权限（非 `root` 用户加 `sudo`，只读分析等例外见上），完整说明见 [运维与排障指南](docs/operations-guide.md)：
 
 | 命令 | 说明 |
 | :--- | :--- |
+| `easy_x install` | 交互式全量部署（模式、域名、凭据、订阅与定时重启） |
 | `easy_x init` | 主机初始化；交互迁移 SSH 端口，或修复端口侧漂移 |
 | `easy_x status` | 查看服务状态、本月 CDN 流量与 Skyline 状态（`--json` 含脱敏配置） |
-| `easy_x show` | 查看订阅链接与节点 URI |
-| `easy_x apply` | 在本机重建代理、Caddy 与订阅配置 |
+| `easy_x show` | 查看订阅链接与节点 URI（别名 `subscription`） |
+| `easy_x apply` | 在本机重建代理、Caddy 与订阅配置（模式 3 支持 `--blocked` / `--unblock`） |
 | `easy_x apply-cloud` | 同步收敛云端 DNS、CDN 与证书资源 |
+| `easy_x edit-sub` | 修改订阅名称、节点名、多用户 Token 与外部聚合节点 |
 | `easy_x renew-cert` | 续期 TLS 证书并重载 Caddy |
+| `easy_x hellogfw` | 分析 443 端口主动探测日志 |
 | `easy_x refresh-rulesets` | 刷新 7 个 Mihomo 远端规则集镜像（每日定时器也会调用） |
-| `easy_x upgrade` | 更新 easy_x 代码 |
+| `easy_x upgrade` | 更新 easy_x 代码与启动器（`--ref` 可锁定分支或标签） |
 | `easy_x update-core` | 更新 Xray-Core（最新稳定版，可用 `--xray-version` 指定）与锁定版 Caddy `2.11.9` 并重启 |
 | `easy_x uninstall` | 清理关联云端资源并回滚本机部署 |
 
@@ -102,4 +105,5 @@ easy_x show
 - **源站保护**：模式 2/3/4 通过 `X-Easy-X-Origin-Key` 校验回源请求（模式 2 叠加 Cloudflare 回源段 UFW 白名单），其余流量展示伪装站；全模式集成 UFW、Fail2ban 与内网 SSRF 阻断。
 - **流量熔断**：模式 3 内置 `100 GiB`（约 `107.4 GB`）月度下行保护，达阈值自动切换阻断态，次月 UTC 零点自动恢复。
 - **探测分析**：自动记录 `443` 端口主动探测日志，可通过 `easy_x hellogfw` 统计分析。
+- **规则集自托管**：Mihomo 订阅的 7 个远端规则集（`geosite-private`、`geosite-apple-cn`、`geosite-cn`、`geosite-ai`、`geosite-google`、`geoip-cn`、`ads-antiad`）镜像到本机同域名的不可预测路径段，由每日定时器自动刷新。
 - **内置去广告**：Mihomo 订阅在 `captive-portal` 等前置规则之后、域名分流之前用 anti-AD 规则集直接 `REJECT` 广告域；与其重叠的旧直连域名已删除。
