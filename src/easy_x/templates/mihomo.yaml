@@ -452,7 +452,7 @@ rule-providers:
           - '+.netease.im'
           - '+.umeng.com'
           - '+.umengcloud.com'
-          # 国内金融/证券类长尾域名（geosite-cn 未收录，冷启动/规则集失效时仍要直连）
+          # 国内金融/证券类长尾域名（6 个已收录于 geosite-cn、easytomessage.com 未被收录；冷启动/规则集失效时仍要直连）
           - '+.123ths.com'
           - '+.oceancloudapi.com'
           - '+.wwstat.com'
@@ -490,7 +490,7 @@ rule-providers:
         path: ./ruleset/geosite-apple-cn.mrs
         interval: 604800
         size-limit: 1048576
-    # 国内域名长尾（含非 .cn 顶级域名）；MRS 常驻约 6 MiB，冷启动失败时回退内联集合。
+    # 国内域名长尾（含非 .cn 顶级域名）；上游 MRS 约 0.5 MiB，size-limit 限制下载字节数，留 8 MiB 余量；冷启动失败时回退内联集合。
     geosite-cn:
         type: http
         behavior: domain
