@@ -443,6 +443,9 @@ rule-providers:
           - '+.touzime.com'
           - '+.touzime.net'
           - '+.hxkba.com'
+          # 云闪付 App 内地铁乘车码（上海通银数字「地铁快付」）的境内业务域：geosite-cn
+          # 未收录，不内联就会落到 MATCH,PROXY，把乘车码请求绕到境外节点。
+          - '+.tongyindigitalqpay.com'
     telegram-fallback:
         type: inline
         behavior: ipcidr

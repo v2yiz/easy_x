@@ -1970,6 +1970,7 @@ def test_mihomo_template_has_inline_cn_fallback_and_no_resolve_geoip() -> None:
         "hxkba.com",
         "bdurl.net",
         "ttwebview.com",
+        "tongyindigitalqpay.com",
     ):
         assert f"          - '+.{domain}'" in block
 
