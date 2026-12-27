@@ -107,3 +107,8 @@ easy_x show
 - **探测分析**：自动记录 `443` 端口主动探测日志，可通过 `easy_x hellogfw` 统计分析。
 - **规则集自托管**：Mihomo 订阅的 7 个远端规则集（`geosite-private`、`geosite-apple-cn`、`geosite-cn`、`geosite-ai`、`geosite-google`、`geoip-cn`、`ads-antiad`）镜像到本机同域名的不可预测路径段，由每日定时器自动刷新。
 - **内置去广告**：Mihomo 订阅在 `captive-portal` 等前置规则之后、域名分流之前用 anti-AD 规则集直接 `REJECT` 广告域；与其重叠的旧直连域名已删除。
+
+## 开源协议
+
+本项目采用 **MIT + No Capture License (MITNC-1.1)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`），Source-Available（非 OSI 开源），详见 [LICENSE](./LICENSE)。
+
