@@ -650,6 +650,22 @@ def test_cdn_traffic_sync_records_a_checkpoint(tmp_path: Path) -> None:
     assert pending["enforced"] is False
 
 
+def test_status_and_cdn_traffic_sync_render_gb_with_the_whole_limit(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(replace(_cloudfront_state(), cdn_traffic_protection_gb=100))
+    gib = 1024**3
+    host.mangle.downlink_bytes = gib  # 首次采样只建立基线
+    assert _run(["cdn-traffic-sync"], host=host)[0] == 0
+    host.mangle.downlink_bytes = gib + 3 * gib // 2  # 第二次采样累计 1.50 GB
+    code, out, err = _run(["cdn-traffic-sync"], host=host)
+    assert code == 0, err
+    assert "已用流量：1.50 GB / 100 GB" in out
+
+    status_code, status_out, status_err = _run(["status"], host=host)
+    assert status_code == 0, status_err
+    assert "本月 CDN 流量：1.50 GB / 100 GB" in status_out
+
+
 def test_update_core_installs_the_latest_xray_and_pinned_caddy(tmp_path: Path) -> None:
     host = _Host(tmp_path / "root")
     host.state_store.save_state(_cloudfront_state())
@@ -1488,7 +1504,7 @@ def test_users_traffic_json_lists_every_allowed_user_as_zero_without_a_ledger(
     assert "周期：尚无数据" in text_out
     assert "更新：-" in text_out
     assert "尚无用户流量记录，等待 user-traffic-sync 或 60 秒定时器采样" in text_out
-    assert "alice：上行 0 字节 / 下行 0 字节 / 合计 0 字节（在用）" in text_out
+    assert "alice：上行 0.00 GB / 下行 0.00 GB / 合计 0.00 GB（在用）" in text_out
 
 
 def test_users_traffic_reports_a_corrupt_ledger_without_touching_it(tmp_path: Path) -> None:
@@ -1562,7 +1578,29 @@ def test_user_traffic_sync_json_samples_and_persists_the_ledger(tmp_path: Path) 
     assert text_code == 0, text_err
     assert f"周期：{payload['period']}" in text_out
     assert f"更新：{payload['updated_at']}" in text_out
-    assert "alice：上行 1500 字节 / 下行 2600 字节 / 合计 4100 字节（在用）" in text_out
+    assert "alice：上行 0.00 GB / 下行 0.00 GB / 合计 0.00 GB（在用）" in text_out
+
+
+def test_users_traffic_text_renders_gb_with_two_decimals(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_reality_cloudflare_state())
+    gib = 1024**3
+    host.runner.user_counters = {
+        "alice": (3 * gib // 2, 2 * gib),  # 1.50 GB / 2.00 GB
+        "owner": (161061274, 0),  # 0.15 GB：不足 1 GB 也用两位小数
+    }
+
+    code, out, err = _run(["user-traffic-sync"], host=host)
+
+    assert code == 0, err
+    assert "alice：上行 1.50 GB / 下行 2.00 GB / 合计 3.50 GB（在用）" in out
+    assert "owner：上行 0.15 GB / 下行 0.00 GB / 合计 0.15 GB（在用）" in out
+    # --json 与账本仍是原始字节，不做浮点换算。
+    json_code, json_out, json_err = _run(["users-traffic", "--json"], host=host)
+    assert json_code == 0, json_err
+    rows = {row["username"]: row for row in json.loads(json_out)["users"]}
+    assert rows["alice"]["total_bytes"] == 3 * gib + gib // 2
+    assert rows["owner"]["uplink_bytes"] == 161061274
 
 
 def test_user_traffic_sync_json_quarantines_a_corrupt_ledger_fail_open(tmp_path: Path) -> None:

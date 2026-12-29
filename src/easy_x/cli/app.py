@@ -52,6 +52,7 @@ from easy_x.domain.errors import (
 )
 from easy_x.domain.models import SecretStr
 from easy_x.domain.topology import get_topology
+from easy_x.domain.units import format_gb, format_gb_whole
 from easy_x.domain.validators import (
     is_ssrf_private_ipv4,
     validate_fqdn,
@@ -71,7 +72,7 @@ from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.39.0"
+DEFAULT_VERSION = "0.39.1"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -235,8 +236,9 @@ def _traffic_lines(summary: user_traffic.UserTrafficSummary) -> list[str]:
     if summary.period is None or not summary.rows:
         lines.append("尚无用户流量记录，等待 user-traffic-sync 或 60 秒定时器采样")
     lines.extend(
-        f"{row.username}：上行 {row.uplink_bytes} 字节 / 下行 {row.downlink_bytes} 字节"
-        f" / 合计 {row.total_bytes} 字节（{'在用' if row.active else '已停用'}）"
+        f"{row.username}：上行 {format_gb(row.uplink_bytes)}"
+        f" / 下行 {format_gb(row.downlink_bytes)}"
+        f" / 合计 {format_gb(row.total_bytes)}（{'在用' if row.active else '已停用'}）"
         for row in summary.rows
     )
     return lines
@@ -698,11 +700,17 @@ def _cmd_status(
             },
         )
         return 0
+    traffic = summary.traffic_usage
+    limit_bytes = summary.traffic_limit_bytes
+    if traffic is None or limit_bytes is None:
+        cdn_traffic_text = "未采样"
+    else:
+        cdn_traffic_text = f"{format_gb(traffic.used_bytes)} / {format_gb_whole(limit_bytes)}"
     lines = [
         f"协议：{summary.protocol.value}",
         f"代理服务：{'运行中' if summary.proxy_service_active else '未运行'}",
         f"Caddy 服务：{'运行中' if summary.caddy_service_active else '未运行'}",
-        f"本月流量：{'未采样' if usage is None else usage['used_bytes']}",
+        f"本月 CDN 流量：{cdn_traffic_text}",
     ]
     if summary.traffic_usage_corrupt:
         lines.append("流量检查点：已损坏（请执行 apply 或等待 cdn-traffic-sync 隔离并熔断）")
@@ -989,7 +997,8 @@ def _cmd_cdn_traffic_sync(
         out,
         [
             f"计费周期：{outcome.usage.period}",
-            f"已用流量：{outcome.usage.used_bytes} / {outcome.limit_bytes} 字节",
+            f"已用流量：{format_gb(outcome.usage.used_bytes)}"
+            f" / {format_gb_whole(outcome.limit_bytes)}",
             f"状态迁移：{outcome.transition}",
         ],
     )

@@ -165,7 +165,7 @@
 
 ### 7.6 CLI 与对外 `--json` 契约
 
-- `easy_x users-traffic [--json]`：只读汇总（需 `root`）。按 `(-total_bytes, username)` 排序，列出 `allowedTokens` 全部用户（尚无账本记录按 0 展示、`active: true`）与账本中已不在白名单的历史条目（`active: false`）；绝不输出 UUID。文本模式输出周期、更新时间、损坏告警与逐用户行；尚无账本时 `period: null`、`updated_at: null`、`corrupt: false`。
+- `easy_x users-traffic [--json]`：只读汇总（需 `root`）。按 `(-total_bytes, username)` 排序，列出 `allowedTokens` 全部用户（尚无账本记录按 0 展示、`active: true`）与账本中已不在白名单的历史条目（`active: false`）；绝不输出 UUID。文本模式输出周期、更新时间、损坏告警与逐用户行，逐用户行把字节换算为 GB（`字节数 / 1024³`，保留两位小数，不足 1 GB 也用小数如 `0.15 GB`）；账本与 `--json` 仍是原始字节。尚无账本时 `period: null`、`updated_at: null`、`corrupt: false`。
 - `easy_x user-traffic-sync [--json]`：立即采样并累计（定时器调用的同一入口）。迁移前调用会因 pending 报 `ConfigError`（退出码 `4`）。
 - 两个命令的 `--json` 形状相同：
 
@@ -182,7 +182,8 @@
 
 - `easy_x show --json`：`{"protocol", "subscription_urls", "node_uris", "pending_migration"}`；`node_uris` 为 `{用户名: [uri, …]}`，`pending_migration: true` 表示尚未 `apply`（此时节点仍是旧共享 UUID，文本模式末尾追加提示行）。文本模式保留 `订阅（{username}）：{url}`，节点行改为 `节点（{username}）：{uri}`。
 - `easy_x install --json`：`node_uris` 同步改为同形 `{用户名: [uri, …]}` 映射。
-- `easy_x status --json`：新增 `user_traffic_corrupt`（账本损坏时为 `true`，只读不写盘）；`state.user_vless_uuids` 脱敏为 `{用户名: "***"}`。
+- `easy_x status --json`：新增 `user_traffic_corrupt`（账本损坏时为 `true`，只读不写盘）；`state.user_vless_uuids` 脱敏为 `{用户名: "***"}`。文本模式的本行标签为 `本月 CDN 流量：<已用> GB / <上限> GB`（如 `1.50 GB / 100 GB`），未采样或非模式 3 拓扑显示 `未采样`。
+- **统一展示口径**：所有文本流量数字按二进制 GB（1024³）显示——用量保留两位小数（不足 1 GB 也用小数，如 `0.15 GB`），上限/阈值用整数 GB（如 `100 GB`）；覆盖 `users-traffic` / `user-traffic-sync` 逐用户行、`status` 的 `本月 CDN 流量`、`cdn-traffic-sync` 的 `已用流量` 与 `install` 的熔断提示。换算集中在 `domain/units.py`（`BYTES_PER_GB` / `format_gb` / `format_gb_whole`）。账本、state、`--json` 字段（`*_bytes`）与 `Subscription-Userinfo` 响应头仍是原始字节；阈值 `cdn_traffic_protection_gb` 仍按 GiB（1024³）存整数（默认 `100`），不随显示口径改动。
 - **对外 `--json` 契约破坏性变更**：`easy_x show --json` 与 `easy_x install --json` 的 `node_uris` 由 `[uri, …]` 数组改为 `{用户名: [uri, …]}` 映射（按用户分发后每个用户的 UUID 各自不同，单一数组无法表达归属），依赖旧数组形状的脚本需按用户名取值。
 
 ## 8. TCP 加速（Skyline Speeder / Zabbly / `fq`）

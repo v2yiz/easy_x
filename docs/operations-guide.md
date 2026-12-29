@@ -11,7 +11,7 @@
 
 ```bash
 easy_x upgrade               # 跟随 main 分支
-easy_x upgrade --ref v0.39.0 # 锁定到指定发版 tag
+easy_x upgrade --ref v0.39.1 # 锁定到指定发版 tag
 ```
 
 `upgrade` 原子替换 `/usr/local/lib/easy_x` 与 `/usr/local/bin/easy_x`，保留现有状态与配置。更新后按需执行 `easy_x apply` 或 `easy_x apply-cloud`（存量模式 3 节点迁移至 Flat-Rate Free 套餐时，执行 `easy_x apply-cloud` 会自动安装或跟随最新官方 AWS CLI v2 并校验版本，补齐 IAM 权限后即可收敛）。
@@ -191,7 +191,8 @@ sudo easy_x apply
 
 ## 6. CDN 流量保护（模式 3）
 
-- **计量口径**：通过 iptables `mangle` 统计 `127.0.0.1:10086` 下行字节，按 UTC 自然月写入 `/var/lib/easy_x/cdn-traffic.json`。默认阈值 `100 GiB`（约 `107.4 GB`，与客户端二进制显示口径对齐；Flat-Rate Free 套餐固定 `$0/月`，含 100 万次月请求配额）。
+- **计量口径**：通过 iptables `mangle` 统计 `127.0.0.1:10086` 下行字节，按 UTC 自然月写入 `/var/lib/easy_x/cdn-traffic.json`。默认阈值 `100 GiB`（约 `107.4 GB`，与客户端二进制显示口径对齐；Flat-Rate Free 套餐固定 `$0/月`，含 100 万次月请求配额），阈值本身不随显示口径改动（`cdn_traffic_protection_gb = 100`）。
+- **文本显示**：统一按二进制 GB（1024³）显示——`status` 文本为 `本月 CDN 流量：<已用> / <上限>`（如 `本月 CDN 流量：1.50 GB / 100 GB`），`cdn-traffic-sync` 文本为 `已用流量：<已用> / <上限>`，用量保留两位小数、上限显示整数 GB（`100 GB`）；`--json` 与 `cdn-traffic.json` 仍是原始字节。
 - **订阅流量头**：定时同步 `/etc/easy_x/caddy/subscription-userinfo`，客户端自动展示当月已用流量与下月 1 日重置时间。
 - **熔断与恢复**：达阈值后移除 Xray-Core CDN 入站并将 CDN 路径设为 `503`（直连与伪装站保持正常服务），次月 UTC 零点自动清零恢复。存量节点升级后执行 `easy_x apply-cloud` 可自动更新 AWS CLI v2 并收敛至 `100 GiB` 与 Flat-Rate Free 套餐（若当月已超 `100 GiB` 会立即熔断）。采样失败时先就地重试（3 次×2 秒），仍失败才触发熔断；确认配额未满后可执行 `easy_x apply --unblock` 恢复。
 - **卸载与重装**：`uninstall` 保留 `/var/lib/easy_x/cdn-traffic.json` 延续同月账本，跨月自动归零；若确认未满却被旧账本阻断，删除该文件后执行 `easy_x apply`。
@@ -205,20 +206,21 @@ sudo easy_x apply
 ### 7.1 命令与输出
 
 ```bash
-easy_x users-traffic          # 只读汇总，按合计字节从大到小
-easy_x users-traffic --json   # 机器可读
+easy_x users-traffic          # 只读汇总，按合计流量从大到小
+easy_x users-traffic --json   # 机器可读（字节）
 easy_x user-traffic-sync      # 立即采样并累计（定时器调用同一入口）
 ```
 
-文本输出示例：
+文本输出示例（GB 按二进制 1024³ 换算、保留两位小数，不足 1 GB 也用小数）：
 
 ```text
 周期：2026-12
 更新：2026-12-29T08:30:00Z
-alice：上行 123456 字节 / 下行 789012 字节 / 合计 912468 字节（在用）
-bob：上行 0 字节 / 下行 0 字节 / 合计 0 字节（已停用）
+alice：上行 1.50 GB / 下行 2.00 GB / 合计 3.50 GB（在用）
+bob：上行 0.00 GB / 下行 0.00 GB / 合计 0.00 GB（已停用）
 ```
 
+- 文本模式把账本里的原始字节换算成 GB（`字节数 / 1024³`，`%.2f`）显示，例如 161061274 字节显示为 `0.15 GB`；账本与 `--json` 仍是原始字节，不做浮点存储或换算。同一换算口径也用于 `status` 的「本月 CDN 流量」、`cdn-traffic-sync` 的「已用流量」与 `install` 的熔断提示（上限/阈值显示为整数 GB，如 `100 GB`）。
 - 尚无账本时输出 `周期：尚无数据`、`更新：-` 与 `尚无用户流量记录，等待 user-traffic-sync 或 60 秒定时器采样`；账本损坏时多一行 `用户流量账本：已损坏（下次 user-traffic-sync 或 apply 会隔离重建）`。
 - `--json` 形状（`users-traffic` 与 `user-traffic-sync` 同形）：
 
@@ -319,7 +321,7 @@ easy_x hellogfw --log-file /path/to/kernel.log --my-ip 203.0.113.10 --json
 | **`command not found`** | 重新运行一次 `bootstrap.sh` 重建 `/usr/local/bin/easy_x`。 |
 | **`systemctl` 超时** | 执行 `systemctl status <unit>` 与 `journalctl -u <unit> -n 50` 定位卡点，服务恢复后重跑 `easy_x apply`。 |
 | **CloudFront 返回 502** | 检查安全组 TCP `443` 放行，执行 `easy_x renew-cert` 核对源站证书。 |
-| **CDN 回源返回 503** | 触发本机月度流量熔断，执行 `easy_x status --json` 查看 `traffic_usage`（`used_bytes`、`blocked`、`enforced`；`null` 表示尚未采样或检查点损坏，后者由 `traffic_usage_corrupt: true` 标出并在文本模式提示）与 `state.cdn_traffic_protection_gb` 配额（文本模式仅输出已用字节，完整字段通过 `--json` 查看）。`enforced: false` 或 `traffic_usage_corrupt: true` 时执行 `easy_x cdn-traffic-sync` 或 `easy_x apply` 收敛，日常先切换至直连节点。 |
+| **CDN 回源返回 503** | 触发本机月度流量熔断，执行 `easy_x status --json` 查看 `traffic_usage`（`used_bytes`、`blocked`、`enforced`；`null` 表示尚未采样或检查点损坏，后者由 `traffic_usage_corrupt: true` 标出并在文本模式提示）与 `state.cdn_traffic_protection_gb` 配额（文本模式以 `本月 CDN 流量：<已用> GB / <上限> GB` 显示，上限为整数 GB 如 `100 GB`；完整字段通过 `--json` 查看）。`enforced: false` 或 `traffic_usage_corrupt: true` 时执行 `easy_x cdn-traffic-sync` 或 `easy_x apply` 收敛，日常先切换至直连节点。 |
 | **模式 2 / 模式 4 CDN 连不上** | 核对 Cloudflare SSL/TLS 为 `Full (strict)` 与 Network → gRPC 开关已开启，执行 `easy_x apply-cloud` 重建 Transform Rule 并用 `journalctl -u easy_x-xray -n 50` 检查 `10086` 监听；服务端配置语法可用 `/etc/easy_x/xray/xray run -test -c /etc/easy_x/xray/config.json` 自检。模式 2 若出现 Cloudflare `522`，可执行 `curl -fsSL https://www.cloudflare.com/ips-v4` 与 `ufw status numbered` 对照核查回源段是否完整（回源段常量内置于包内，随 `easy_x upgrade` 刷新，升级后执行 `easy_x apply` 即可自动收敛）；若两侧清单一致仍 `522`，执行 `journalctl -k --since -15min | grep -o 'GFW_CHK:.*SRC=[0-9.]*'` 核对实测回源 IP（规则按源限速、每源 `10/min`，各来源独立计数），若 `SRC` 落在官方 `ips-v4` 清单之外（如 Cloudflare 中国网络合作方线路），需改用直连拓扑（模式 1 / 4）或自建直连节点（模式 2 订阅仅含 CDN 节点）；日志为空时再用 `tcpdump -ni any 'tcp[tcpflags] & tcp-syn != 0 and dst port 443'` 或 `dmesg | grep 'UFW BLOCK'` 交叉确认。若 `apply` 报未受管 `443` 冲突（含目标地址限定或网卡限定的放行、覆盖整段回源段的超网 `DENY`）、`UFW 未启用`、`白名单回读校验失败` 或 `无法识别 ufw status numbered 状态头`，请清理手工规则、核对 `ufw status numbered`（端口判定针对显式端口规则，app profile 如 `Nginx Full` 需人工核对；白名单仅认全局放行规则，对 `on eth1` 或 `to <ip>` 限定规则，来源属于回源段时补写全局规则并保留原规则，来源在白名单外时按冲突报错）或先执行 `easy_x init --force`（或 `ufw --force enable`）后重跑 `easy_x apply`；应急全网放行可执行 `ufw allow 443/tcp comment easy_x-managed`（下次 `easy_x apply` 自动收敛回白名单）。 |
 | **Reality 直连回落伪装站** | 核对服务端与客户端时间同步（`timedatectl status`），保持两端时钟偏差在 2 分钟内。 |
 | **订阅返回 403 / 404** | 403 核对 Token，404 核对路径（`/subscribe` 或 `/sub`），执行 `easy_x show` 获取正确链接。 |

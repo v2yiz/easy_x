@@ -86,6 +86,7 @@ class StatusSummary:
     skyline_status: str | None = None
     traffic_usage_corrupt: bool = False
     user_traffic_corrupt: bool = False
+    traffic_limit_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -613,7 +614,9 @@ def get_status(container: ServiceContainer) -> StatusSummary:
     spec = get_topology(state.protocol)
     traffic_usage: TrafficUsage | None = None
     traffic_corrupt = False
+    traffic_limit_bytes: int | None = None
     if spec.traffic_guard:
+        traffic_limit_bytes = limit_bytes_for(state)
         try:
             traffic_usage = read_traffic_usage(container)
         except StateError:
@@ -636,6 +639,7 @@ def get_status(container: ServiceContainer) -> StatusSummary:
         ),
         traffic_usage_corrupt=traffic_corrupt,
         user_traffic_corrupt=user_traffic_corrupt,
+        traffic_limit_bytes=traffic_limit_bytes,
     )
 
 

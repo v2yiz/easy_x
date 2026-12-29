@@ -145,6 +145,7 @@ def test_install_inherits_the_current_period_traffic_checkpoint(tmp_path: Path) 
     # 卸载保留计量，同月重装必须直接落在熔断态，不能运行放行、订阅头却写满额。
     assert _caddy_is_blocked(host)
     assert any("熔断态发布" in warning for warning in result.warnings)
+    assert any("已用 977.89 GB，上限 100 GB" in warning for warning in result.warnings)
     fields = dict(
         part.split("=", 1)
         for part in host.container.userinfo_file().read_text(encoding="utf-8").strip().split("; ")

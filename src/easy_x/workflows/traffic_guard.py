@@ -14,6 +14,7 @@ from easy_x.domain.constants import (
 from easy_x.domain.errors import ConfigError, ExternalCommandError, StateError
 from easy_x.domain.models import State
 from easy_x.domain.topology import get_topology
+from easy_x.domain.units import BYTES_PER_GB
 from easy_x.domain.validators import parse_bool, parse_int
 from easy_x.workflows._common import rollback_proxy_config_on_error
 from easy_x.workflows.container import TRAFFIC_GUARD_SERVICE, TRAFFIC_GUARD_TIMER, ServiceContainer
@@ -28,7 +29,6 @@ from easy_x.workflows.user_traffic import (
 )
 
 TRAFFIC_USAGE_SCHEMA_VERSION = 1
-_GIB = 1024**3
 _LABEL = "cdn-traffic.json"
 # 采样频率：开机 15 秒后首次、此后每 15 秒一次。
 _TRAFFIC_POLL_SECONDS = "15s"
@@ -63,10 +63,10 @@ class TrafficGuardOutcome:
 
 
 def limit_bytes_for(state: State) -> int:
-    """The CDN traffic ceiling of this deployment, in bytes."""
+    """The CDN traffic ceiling of this deployment, in bytes (GiB = 1024³)."""
     if state.cdn_traffic_protection_gb is not None:
-        return state.cdn_traffic_protection_gb * _GIB
-    return DEFAULT_CDN_TRAFFIC_PROTECTION_GB * _GIB
+        return state.cdn_traffic_protection_gb * BYTES_PER_GB
+    return DEFAULT_CDN_TRAFFIC_PROTECTION_GB * BYTES_PER_GB
 
 
 def seed_userinfo(container: ServiceContainer, state: State) -> None:

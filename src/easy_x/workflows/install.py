@@ -28,6 +28,7 @@ from easy_x.domain.models import (
     TcpAcceleration,
 )
 from easy_x.domain.topology import ProtocolId, get_topology
+from easy_x.domain.units import format_gb, format_gb_whole
 from easy_x.domain.validators import (
     validate_fqdn,
     validate_ipv4,
@@ -767,8 +768,8 @@ def run_install(
             )
             if traffic_usage is not None and blocked and not traffic_corrupt:
                 local_warnings.append(
-                    f"本机保留了本月流量计量（已用 {traffic_usage.used_bytes / 1024**3:.1f} GiB，"
-                    f"上限 {limit_bytes / 1024**3:.0f} GiB）："
+                    f"本机保留了本月流量计量（已用 {format_gb(traffic_usage.used_bytes)}，"
+                    f"上限 {format_gb_whole(limit_bytes)}）："
                     "本次安装按熔断态发布，次月 1 日 UTC 自动恢复"
                 )
             container.write_proxy_config(state, blocked=blocked)
