@@ -49,3 +49,8 @@ class AtomicFileStore:
 
     def chmod(self, path: Path, mode: int) -> None:
         os.chmod(path, mode)
+
+    def list_dir(self, path: Path) -> tuple[str, ...]:
+        if not path.is_dir():
+            return ()
+        return tuple(sorted(entry.name for entry in path.iterdir()))

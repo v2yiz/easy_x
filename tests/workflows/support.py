@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from easy_x.adapters._common import TCP_TUNING_SETTINGS
 from easy_x.adapters.core_installer import ArchName, CoreInstallResult, CoreName
@@ -15,6 +16,7 @@ from easy_x.domain.constants import (
     INSTALL_PROGRESS_SCHEMA_VERSION,
     PORT_LOCAL_CDN_BACKEND,
     PORT_LOCAL_REALITY_CAMOUFLAGE,
+    PORT_LOCAL_XRAY_API,
 )
 from easy_x.domain.errors import (
     CloudApiError,
@@ -25,6 +27,7 @@ from easy_x.domain.models import (
     SecretStr,
     SubscriptionConfig,
 )
+from easy_x.domain.rulesets import MIRROR_DIR_NAME
 from easy_x.domain.topology import ProtocolId, get_topology, required_listen_ports
 from easy_x.paths import PathLayout
 from easy_x.ports.cloud import (
@@ -110,6 +113,12 @@ class _Store:
     def chmod(self, path: Path, mode: int) -> None:
         self.chmod_calls.append((path, mode))
 
+    def list_dir(self, path: Path) -> tuple[str, ...]:
+        # 虚拟路径表里的伪文件不在真实磁盘上，枚举时按直接子项一并计入。
+        names = set(self._real.list_dir(path))
+        names.update(entry.name for entry in self.virtual if entry.parent == path)
+        return tuple(sorted(names))
+
 
 class _Runner:
     """CommandRunner double that answers the host commands the workflows issue."""
@@ -133,6 +142,10 @@ class _Runner:
         # 只让命中的下一次调用失败，用来注入瞬时故障（重试后自愈）。
         self.fail_once_matches: list[str] = []
         self.listen_ports: set[int] = set()
+        # Xray 单元的 InvocationID：同一进程内不变，重启后换成新值。
+        self.invocation_id = "inv-1"
+        # `xray api statsquery` 的每用户累计计数器：email → (uplink, downlink)。
+        self.user_counters: dict[str, tuple[int, int]] = {}
         # 服务重启后监听是异步的：模拟 Caddy 还要被抽样 N 次才真正监听它的端口。
         self.caddy_bind_lag_samples = 0
         self.uplink_bytes = 1000
@@ -200,6 +213,8 @@ class _Runner:
         if args[:4] == ("systemctl", "show", "-p", "LoadState"):
             installed = (self._unit_dir / args[-1]).exists()
             return CommandResult(0, "loaded\n" if installed else "not-found\n", "")
+        if args[:4] == ("systemctl", "show", "-p", "InvocationID"):
+            return CommandResult(0, f"{self.invocation_id}\n", "")
         if args[:3] == ("systemctl", "is-enabled", "--quiet"):
             return CommandResult(0 if args[3] in self.enabled else 1, "", "")
         if args[:2] == ("systemctl", "enable"):
@@ -376,6 +391,8 @@ class _Runner:
         binary = Path(args[0]).name
         if binary == "xray" and args[1:] == ("x25519",):
             return CommandResult(0, _XRAY_KEYPAIR_STDOUT, "")
+        if binary == "xray" and args[1:3] == ("api", "statsquery"):
+            return CommandResult(0, self._statsquery_document(), "")
         return CommandResult(0, "", "")
 
     def count(self, *prefix: str) -> int:
@@ -404,6 +421,15 @@ class _Runner:
         ports = self._dropin_ports()
         return ports[0] if ports else _SSHD_DEFAULT_PORT
 
+    def _statsquery_document(self) -> str:
+        """``xray api statsquery`` 的 JSON：每个用户上下行各一条累计计数器。"""
+        stat = [
+            {"name": f"user>>>{email}>>>traffic>>>{direction}", "value": str(value)}
+            for email, counters in sorted(self.user_counters.items())
+            for direction, value in zip(("uplink", "downlink"), counters, strict=True)
+        ]
+        return json.dumps({"stat": stat})
+
     def _sync_proxy_ports(self, unit: str) -> None:
         """Mirror a successful proxy activation onto the loopback CDN listener."""
         config_path = {"easy_x-xray.service": self._xray_config}.get(unit)
@@ -415,6 +441,11 @@ class _Runner:
             self.listen_ports.add(PORT_LOCAL_CDN_BACKEND)
         else:
             self.listen_ports.discard(PORT_LOCAL_CDN_BACKEND)
+        # 简易 api 块启用时 Xray 会立刻绑上本地 StatsService 口。
+        if "api" in config:
+            self.listen_ports.add(PORT_LOCAL_XRAY_API)
+        else:
+            self.listen_ports.discard(PORT_LOCAL_XRAY_API)
 
     def _mangle_listing(self) -> str:
         return (
@@ -441,6 +472,8 @@ class _Http:
 
     _RULE_SET_BODY = b"\x28\xb5\x2f\xfd" + b"easy-x-test-ruleset"
 
+    _SUB_MAP_HEADER = "map {query.token} {easy_x_sub_user} {"
+
     def request(
         self,
         method: str,
@@ -464,7 +497,46 @@ class _Http:
             return HttpResponse(status=404, headers={}, body=b"missing")
         if "meta-rules-dat" in url or "anti-ad.net/mihomo.mrs" in url:
             return HttpResponse(status=200, headers={}, body=self.ruleset_body)
+        if "/subscribe?token=" in url:
+            bundle = self._published_bundle(url)
+            if bundle is not None:
+                return HttpResponse(
+                    status=200,
+                    headers={"Content-Type": "application/octet-stream"},
+                    body=bundle,
+                    final_url=url,
+                )
+            return HttpResponse(status=403, headers={"X-Robots-Tag": "noindex"}, body=b"denied")
         return HttpResponse(status=200, headers={}, body=self._camouflage())
+
+    def _published_bundle(self, url: str) -> bytes | None:
+        """The per-user bundle the published Caddy `map` routes this query token to."""
+        token = parse_qs(urlparse(url).query).get("token", [""])[0]
+        username = self._token_usernames().get(token)
+        if username is None:
+            return None
+        bundle = PathLayout.for_root(self._root).user_subscriptions_dir / username / "base64.txt"
+        return self._store.read_bytes(bundle) if self._store.exists(bundle) else None
+
+    def _token_usernames(self) -> dict[str, str]:
+        """``map {query.token} {easy_x_sub_user}`` of the Caddyfile Caddy is serving."""
+        caddyfile = PathLayout.for_root(self._root).caddy_config
+        if not self._store.exists(caddyfile):
+            return {}
+        lines = self._store.read_text(caddyfile).splitlines()
+        opened = next(
+            (index for index, line in enumerate(lines) if self._SUB_MAP_HEADER in line), None
+        )
+        if opened is None:
+            return {}
+        entries: dict[str, str] = {}
+        for line in lines[opened + 1 :]:
+            fields = line.split()
+            if fields == ["}"]:
+                break
+            if len(fields) == 2 and fields[0] != "default":
+                entries[fields[0]] = fields[1]
+        return entries
 
     def _camouflage(self) -> bytes:
         if self.camouflage_body is not None:
@@ -974,10 +1046,21 @@ def _install(host: _Host, protocol: ProtocolId, **overrides: object) -> install.
 
 
 def _subscription_products(host: _Host) -> list[str]:
+    """Every published subscription product, relative to the subscription directory.
+
+    订阅产物按户落在 ``users/<username_lower>/`` 下，规则集镜像 ``ruleset/`` 不算订阅产物。
+    """
     directory = host.paths.subscription_dir
     if not directory.exists():
         return []
-    return sorted(path.name for path in directory.iterdir() if path.is_file())
+    products: list[str] = []
+    for path in directory.rglob("*"):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(directory)
+        if relative.parts[0] != MIRROR_DIR_NAME:
+            products.append(relative.as_posix())
+    return sorted(products)
 
 
 def _caddy_is_blocked(host: _Host) -> bool:

@@ -124,14 +124,15 @@ def test_install_cloudflare_hides_secrets(tmp_path: Path) -> None:
     assert payload["subscription_urls"] == {
         "owner": f"https://node.example.com/subscribe?token={_OWNER_TOKEN}"
     }
-    # 1 直连 + 1 默认 CDN 节点 + 6 个固化大厂边缘节点。
-    assert len(payload["node_uris"]) == 2 + len(CLOUDFLARE_FIXED_EDGE_ENDPOINTS)
+    # `node_uris` 是按用户映射：owner 拿到 1 直连 + 1 默认 CDN 节点 + 6 个固化大厂边缘节点。
+    assert set(payload["node_uris"]) == {"owner"}
+    assert len(payload["node_uris"]["owner"]) == 2 + len(CLOUDFLARE_FIXED_EDGE_ENDPOINTS)
     assert out.count(_OWNER_TOKEN) == 1
     assert "sudo easy_x show" in payload["next"]
     assert host.paths.state_file.exists()
     assert "cloudflare.transform_rule" in host.calls.entries
     assert "firewall.allow:443" in host.calls.entries
-    assert (host.paths.subscription_dir / "mihomo.yaml").exists()
+    assert (host.paths.user_subscriptions_dir / "owner" / "mihomo.yaml").exists()
     # 单 Token 路径保持逐字节兼容：allowedTokens 仍是 {"owner": <token>}
     assert host.state_store.load_state().subscription_config.allowed_tokens == {
         "owner": SecretStr(_OWNER_TOKEN)
@@ -314,7 +315,8 @@ def test_install_cloudfront_reboot_hour_and_secrecy(tmp_path: Path) -> None:
     assert payload["subscription_urls"] == {
         "owner": f"https://sub.example.com/subscribe?token={_OWNER_TOKEN}"
     }
-    assert len(payload["node_uris"]) == 2 + len(CLOUDFRONT_FIXED_EDGE_ENDPOINTS)
+    assert set(payload["node_uris"]) == {"owner"}
+    assert len(payload["node_uris"]["owner"]) == 2 + len(CLOUDFRONT_FIXED_EDGE_ENDPOINTS)
     assert out.count(_OWNER_TOKEN) == 1
     state = host.state_store.load_state()
     assert state.scheduled_reboot_enabled is True
@@ -346,7 +348,8 @@ def test_install_reality_skips_cdn_and_aws_questions(tmp_path: Path) -> None:
     assert payload["subscription_urls"] == {
         "owner": f"https://sub.example.com/subscribe?token={_OWNER_TOKEN}"
     }
-    assert len(payload["node_uris"]) == 1
+    assert set(payload["node_uris"]) == {"owner"}
+    assert len(payload["node_uris"]["owner"]) == 1
     state = host.state_store.load_state()
     assert state.cf_node_domain is None
     assert state.cf_node_prefix is None
@@ -380,7 +383,8 @@ def test_install_pure_cloudflare_skips_reality_and_aws_questions(tmp_path: Path)
     assert payload["subscription_urls"] == {
         "owner": f"https://node.example.com/subscribe?token={_OWNER_TOKEN}"
     }
-    assert len(payload["node_uris"]) == 1 + len(CLOUDFLARE_FIXED_EDGE_ENDPOINTS)
+    assert set(payload["node_uris"]) == {"owner"}
+    assert len(payload["node_uris"]["owner"]) == 1 + len(CLOUDFLARE_FIXED_EDGE_ENDPOINTS)
     state = host.state_store.load_state()
     assert state.direct_domain is None
     assert state.direct_node_name is None
@@ -407,7 +411,7 @@ def test_install_text_output_discloses_the_subscription_links(tmp_path: Path) ->
     text = out.getvalue()
     assert code == 0, err.getvalue() or text
     assert f"订阅（owner）：https://node.example.com/subscribe?token={_OWNER_TOKEN}" in text
-    assert "节点：vless://" in text
+    assert "节点（owner）：vless://" in text
     assert "后续可随时手动执行 sudo easy_x show" in text
     assert _AWS_SECRET not in text
 

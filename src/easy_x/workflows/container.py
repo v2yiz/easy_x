@@ -20,6 +20,7 @@ from easy_x.adapters.probe_log import ProbeLogManager
 from easy_x.adapters.process import SubprocessCommandRunner
 from easy_x.adapters.skyline import SkylineManager
 from easy_x.adapters.systemd import SystemdManager
+from easy_x.adapters.xray_stats import XrayStatsReader
 from easy_x.domain.constants import CERTBOT_LINEAGE_CDN, CERTBOT_LINEAGE_DIRECT
 from easy_x.domain.errors import ConfigError
 from easy_x.domain.models import State
@@ -49,6 +50,9 @@ CORE_UNITS: tuple[str, ...] = (CADDY_UNIT, XRAY_UNIT)
 TRAFFIC_GUARD_SERVICE = "easy_x-cdn-traffic-guard.service"
 TRAFFIC_GUARD_TIMER = "easy_x-cdn-traffic-guard.timer"
 TRAFFIC_GUARD_UNITS: tuple[str, ...] = (TRAFFIC_GUARD_TIMER, TRAFFIC_GUARD_SERVICE)
+USER_TRAFFIC_SERVICE = "easy_x-user-traffic-sync.service"
+USER_TRAFFIC_TIMER = "easy_x-user-traffic-sync.timer"
+USER_TRAFFIC_UNITS: tuple[str, ...] = (USER_TRAFFIC_TIMER, USER_TRAFFIC_SERVICE)
 REBOOT_UNITS: tuple[str, ...] = ("easy_x-reboot.timer", "easy_x-reboot.service")
 CERT_RENEW_UNITS: tuple[str, ...] = (
     "easy_x-certbot-renew.timer",
@@ -85,6 +89,7 @@ class ServiceContainer:
     host_init: HostInitializer
     core_installer: CoreInstaller
     skyline: SkylineManager
+    xray_stats: XrayStatsReader
 
     @classmethod
     def from_ports(
@@ -146,6 +151,7 @@ class ServiceContainer:
             host_init=host_init,
             core_installer=CoreInstaller(runner, http, fs, paths),
             skyline=SkylineManager(runner, http, fs, paths, host_root=host_prefix),
+            xray_stats=XrayStatsReader(runner, paths.xray_bin),
         )
 
     @classmethod

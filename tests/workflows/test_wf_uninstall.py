@@ -23,6 +23,8 @@ from tests.workflows.support import (
 def test_uninstall_cleans_cloud_then_local(tmp_path: Path) -> None:
     host = _Host(tmp_path)
     _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    assert (host.paths.systemd_dir / "easy_x-user-traffic-sync.timer").exists()
+    assert (host.paths.systemd_dir / "easy_x-user-traffic-sync.service").exists()
     host.cloudfront.calls.clear()
     report = uninstall.run_uninstall(
         host.container,
@@ -37,6 +39,8 @@ def test_uninstall_cleans_cloud_then_local(tmp_path: Path) -> None:
     assert not host.paths.state_file.exists()
     assert not (host.paths.etc_dir / "cloudflare.token").exists()
     assert not (host.paths.systemd_dir / "easy_x-caddy.service").exists()
+    assert not (host.paths.systemd_dir / "easy_x-user-traffic-sync.timer").exists()
+    assert not (host.paths.systemd_dir / "easy_x-user-traffic-sync.service").exists()
     assert host.certbot.lineages == {}
     # Caddy 停用等的是它的优雅关闭：1 分钟不够（见单元的 TimeoutStopSec）。
     stop_timeout = host.runner.timeout_for("systemctl", "disable", "--now", "easy_x-caddy.service")
@@ -193,6 +197,22 @@ def test_uninstall_keeps_the_cdn_traffic_checkpoint(tmp_path: Path) -> None:
     )
 
     assert host.paths.traffic_state_file.exists()
+
+
+def test_uninstall_keeps_the_user_traffic_ledger(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    ledger = (
+        '{"period":"2026-05","schema_version":1,"updated_at":"2026-05-01T00:00:00Z",'
+        '"users":{},"xray_invocation_id":"invocation-1"}\n'
+    )
+    host.paths.user_traffic_file.write_text(ledger, encoding="utf-8")
+
+    report = uninstall.run_uninstall(host.container)
+
+    assert report.cloud_errors == ()
+    assert not host.paths.state_file.exists()
+    assert host.paths.user_traffic_file.read_text(encoding="utf-8") == ledger
 
 
 def test_uninstall_pure_reality_scopes_dns_and_lineages(tmp_path: Path) -> None:

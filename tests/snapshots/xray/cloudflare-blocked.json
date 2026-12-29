@@ -8,6 +8,22 @@
     ],
     "queryStrategy": "UseIPv4"
   },
+  "stats": {},
+  "policy": {
+    "levels": {
+      "0": {
+        "statsUserUplink": true,
+        "statsUserDownlink": true
+      }
+    }
+  },
+  "api": {
+    "tag": "api",
+    "listen": "127.0.0.1:10085",
+    "services": [
+      "StatsService"
+    ]
+  },
   "inbounds": [],
   "outbounds": [
     {

@@ -32,6 +32,7 @@ from easy_x.ports.cloud import DnsRecord
 from easy_x.renderers import (
     build_xray_cdn_uri,
     build_xray_reality_uri,
+    resolved_xray_clients,
 )
 from easy_x.workflows._common import (
     converge_cloudfront_distribution,
@@ -39,6 +40,7 @@ from easy_x.workflows._common import (
     ensure_probe_log_ready,
     reload_caddy,
     require_ssl_strict,
+    rollback_proxy_config_on_error,
 )
 from easy_x.workflows.container import (
     CADDY_UNIT,
@@ -63,6 +65,12 @@ from easy_x.workflows.traffic_guard import (
     read_traffic_usage,
     seed_userinfo,
 )
+from easy_x.workflows.user_traffic import (
+    ensure_user_traffic_units,
+    flush_user_traffic_best_effort,
+    read_user_traffic,
+    reconcile_user_vless_uuids,
+)
 from easy_x.workflows.verification import verify_public_deployment
 
 
@@ -77,15 +85,17 @@ class StatusSummary:
     masked_state: Mapping[str, object]
     skyline_status: str | None = None
     traffic_usage_corrupt: bool = False
+    user_traffic_corrupt: bool = False
 
 
 @dataclass(frozen=True)
 class ShowSummary:
-    """Subscription endpoints and local node URIs for sharing."""
+    """Subscription endpoints and per-user local node URIs for sharing."""
 
     protocol: ProtocolId
     subscription_urls: Mapping[str, str]
-    node_uris: tuple[str, ...]
+    node_uris: Mapping[str, tuple[str, ...]]
+    pending_migration: bool = False
 
 
 def apply_local(
@@ -104,7 +114,10 @@ def apply_local(
     if blocked and unblock:
         raise UserInputError("--blocked 与 --unblock 不能同时指定")
     with container.lock.acquire(container.paths.runtime_write_lock):
-        state = StateStore(container.fs, container.paths).load_state()
+        store = StateStore(container.fs, container.paths)
+        state = store.load_state()
+        # 硬切迁移：后续渲染/发布/检查一律用 reconcile 后的 state，成功验收后才落盘。
+        reconciled = reconcile_user_vless_uuids(state)
         spec = get_topology(state.protocol)
         if (blocked or unblock) and not spec.traffic_guard:
             raise ConfigError(f"{state.protocol.value} 不使用 CDN 流量保护")
@@ -198,6 +211,8 @@ def apply_local(
             if not counters_ready:
                 container.mangle.ensure_rules()
             notify("已完成：流量计数规则")
+        # 按用户计量与拓扑无关：全拓扑都幂等补齐 60s 同步单元，漏装等于账本静默停摆。
+        ensure_user_traffic_units(container)
         converge_public_https_firewall(
             container, state.protocol, public_ipv4=state.vps_public_ipv4, on_step=on_step
         )
@@ -207,6 +222,10 @@ def apply_local(
             notify("已完成：GFW 探针日志规则")
         if checkpoint is not None:
             # Every checkpoint direction refreshes userinfo and re-publishes once.
+            # 传原始 state（不是 reconcile 后的）：apply_cdn_traffic_state 内部自己
+            # reconcile，并在 `reconciled is not state` 时把迁移结果落盘；传已 reconcile
+            # 的 state 会命中幂等快速路径返回同一对象，导致 Xray/订阅已换新 UUID 而
+            # state.json 仍停在 pending v2。预刷盘同理要拿到未迁移的原始 state。
             _, published = apply_cdn_traffic_state(
                 container,
                 state,
@@ -220,13 +239,19 @@ def apply_local(
                 else "已完成：按检查点重建并发布订阅"
             )
             return published
-        container.write_proxy_config(state, blocked=effective_blocked)
-        notify("已完成：重建代理配置")
-        container.systemd.reload_or_restart(container.proxy_unit(state))
-        notify(f"已完成：重启 {container.proxy_unit(state)}")
-        published = publish_subscription_transaction(
-            container, state, blocked=effective_blocked, verify=True
-        )
+        flush_user_traffic_best_effort(container, state)
+        # Xray 配置、重启与订阅发布是一笔事务：任一步失败都还原 config.json 并重启，
+        # 且不落盘 state.json，保持 pending 供下一轮 apply 重试。
+        with rollback_proxy_config_on_error(container, reconciled):
+            container.write_proxy_config(reconciled, blocked=effective_blocked)
+            notify("已完成：重建代理配置")
+            container.systemd.reload_or_restart(container.proxy_unit(reconciled))
+            notify(f"已完成：重启 {container.proxy_unit(reconciled)}")
+            published = publish_subscription_transaction(
+                container, reconciled, blocked=effective_blocked, verify=True
+            )
+        if reconciled is not state:
+            store.save_state(reconciled)
         notify(
             "已完成：本地配置发布并验收（未部署订阅）"
             if not state.deploy_subscription
@@ -471,16 +496,18 @@ def edit_subscription(
             cdn_group_forbidden_names=forbidden_group_names,
             cdn_node_prefix=effective_cf_node_prefix,
         )
-        updated = replace(
-            state,
-            subscription_config=config,
-            sub_download_name=(
-                state.sub_download_name
-                if sub_download_name is None
-                else validate_sub_download_name(sub_download_name)
-            ),
-            direct_node_name=effective_direct_node_name,
-            cf_node_prefix=effective_cf_node_prefix,
+        updated = reconcile_user_vless_uuids(
+            replace(
+                state,
+                subscription_config=config,
+                sub_download_name=(
+                    state.sub_download_name
+                    if sub_download_name is None
+                    else validate_sub_download_name(sub_download_name)
+                ),
+                direct_node_name=effective_direct_node_name,
+                cf_node_prefix=effective_cf_node_prefix,
+            )
         )
         try:
             usage = read_traffic_usage(container) if spec.traffic_guard else None
@@ -495,12 +522,15 @@ def edit_subscription(
                 container, updated, usage, blocked=usage.blocked, verify=True
             )
         else:
-            result = publish_subscription_transaction(
-                container,
-                updated,
-                blocked=bool(usage is not None and usage.blocked),
-                verify=True,
-            )
+            effective_blocked = bool(usage is not None and usage.blocked)
+            # 传入旧 state：被删除的用户要在 Xray 重启前把最后的流量入账。
+            flush_user_traffic_best_effort(container, state)
+            with rollback_proxy_config_on_error(container, updated):
+                container.write_proxy_config(updated, blocked=effective_blocked)
+                container.systemd.reload_or_restart(container.proxy_unit(updated))
+                result = publish_subscription_transaction(
+                    container, updated, blocked=effective_blocked, verify=True
+                )
         store.save_state(updated)
         return result
 
@@ -568,6 +598,9 @@ def update_cores(
             container.core_installer.install_caddy(arch=arch).version,
             container.core_installer.install_xray(arch=arch, version=requested_tag).version,
         ]
+        # 非受管重启会换掉 InvocationID：重启前先 best-effort 预刷盘，避免重启后
+        # 计数器归零时丢掉重启前那一段还没入账的流量。
+        flush_user_traffic_best_effort(container, state)
         # 两个单元都没有 ExecReload，所以这里真的是重启：新二进制的字节才会被进程加载。
         container.systemd.reload_or_restart(container.proxy_unit(state))
         container.systemd.reload_or_restart(CADDY_UNIT)
@@ -586,6 +619,12 @@ def get_status(container: ServiceContainer) -> StatusSummary:
         except StateError:
             # 只读路径不写盘：只标记损坏，隔离与熔断留给 apply / cdn-traffic-sync。
             traffic_corrupt = True
+    user_traffic_corrupt = False
+    try:
+        read_user_traffic(container)
+    except StateError:
+        # 同口径：只读路径不隔离，重建留给 user-traffic-sync 或 apply。
+        user_traffic_corrupt = True
     return StatusSummary(
         protocol=state.protocol,
         proxy_service_active=container.systemd.is_active(container.proxy_unit(state)),
@@ -596,11 +635,12 @@ def get_status(container: ServiceContainer) -> StatusSummary:
             container.skyline.status() if state.tcp_acceleration == "skyline" else None
         ),
         traffic_usage_corrupt=traffic_corrupt,
+        user_traffic_corrupt=user_traffic_corrupt,
     )
 
 
 def get_show_info(container: ServiceContainer) -> ShowSummary:
-    """Return the subscription endpoints and local node URIs for this deployment."""
+    """Return the subscription endpoints and per-user local node URIs for this deployment."""
     state = StateStore(container.fs, container.paths).load_state()
     spec = get_topology(state.protocol)
     urls: dict[str, str] = {}
@@ -614,14 +654,32 @@ def get_show_info(container: ServiceContainer) -> ShowSummary:
             username: f"https://{host}/subscribe?token={secret.reveal()}"
             for username, secret in sorted(state.subscription_config.allowed_tokens.items())
         }
-    uris: list[str] = []
-    if spec.direct_reality:
-        uris.append(build_xray_reality_uri(state))
-    if spec.cdn_provider != "none":
-        uris.append(build_xray_cdn_uri(state))
-        if state.deploy_subscription and state.cf_node_prefix is not None:
-            uris.extend(
-                build_xray_cdn_uri(state, server_override=domain, name_override=name)
-                for name, domain in fixed_cdn_endpoints(state.cf_node_prefix, spec.cdn_provider)
-            )
-    return ShowSummary(protocol=state.protocol, subscription_urls=urls, node_uris=tuple(uris))
+    if state.user_vless_uuids:
+        clients = resolved_xray_clients(state)
+    else:
+        # pending 迁移态：本机 Xray 仍在用旧的共享 UUID，show 必须与它自洽而不是谎报。
+        legacy_uuid = state.vless_uuid
+        clients = tuple(
+            (username, legacy_uuid) for username in sorted(state.subscription_config.allowed_tokens)
+        )
+    node_uris: dict[str, tuple[str, ...]] = {}
+    for username, node_uuid in clients:
+        uris: list[str] = []
+        if spec.direct_reality:
+            uris.append(build_xray_reality_uri(state, uuid=node_uuid))
+        if spec.cdn_provider != "none":
+            uris.append(build_xray_cdn_uri(state, uuid=node_uuid))
+            if state.deploy_subscription and state.cf_node_prefix is not None:
+                uris.extend(
+                    build_xray_cdn_uri(
+                        state, uuid=node_uuid, server_override=domain, name_override=name
+                    )
+                    for name, domain in fixed_cdn_endpoints(state.cf_node_prefix, spec.cdn_provider)
+                )
+        node_uris[username] = tuple(uris)
+    return ShowSummary(
+        protocol=state.protocol,
+        subscription_urls=urls,
+        node_uris=node_uris,
+        pending_migration=not state.user_vless_uuids,
+    )

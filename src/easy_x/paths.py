@@ -72,6 +72,10 @@ class PathLayout:
         return self.var_lib_dir / "cdn-traffic.json"
 
     @property
+    def user_traffic_file(self) -> Path:
+        return self.var_lib_dir / "user-traffic.json"
+
+    @property
     def xray_bin(self) -> Path:
         return self.etc_dir / "xray" / "xray"
 
@@ -90,6 +94,10 @@ class PathLayout:
     @property
     def subscription_dir(self) -> Path:
         return self.var_lib_dir / "subscriptions"
+
+    @property
+    def user_subscriptions_dir(self) -> Path:
+        return self.subscription_dir / "users"
 
     @property
     def kernel_reboot_marker(self) -> Path:

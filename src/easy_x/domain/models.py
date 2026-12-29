@@ -210,6 +210,7 @@ class State:
     origin_header_secret: SecretStr | None = None
     cloudflare_transform_ruleset_id: str | None = None
     cloudflare_transform_rule_id: str | None = None
+    user_vless_uuids: Mapping[str, str] = MappingProxyType({})
 
     def __post_init__(self) -> None:
         # Local import keeps this module free of a models <-> validators import cycle.
@@ -239,6 +240,14 @@ class State:
         for name in _TOPOLOGY_CONDITIONAL_FIELDS:
             if name not in required and getattr(self, name) is not None:
                 raise StateError(f"state field is not part of {self.protocol.value}: {name}")
+        # 每用户 UUID 映射只做格式与互异兜底（空映射归一化为空 MappingProxyType，合法 pending 态）；
+        # 键集必须等于 allowedTokens 由 `from_json_dict` 在加载边界断言，这里不重复，否则
+        # `edit_subscription` 先 replace 再 reconcile 的中间态会被误杀。
+        object.__setattr__(
+            self,
+            "user_vless_uuids",
+            MappingProxyType(validators.validate_user_vless_uuids(self.user_vless_uuids)),
+        )
         # 与 `from_json_dict` 对齐：本机节点名先 strip 再校验，否则 `dataclasses.replace`
         # 传进 `" edge "` 会得到一个校验通过、但渲染与相等比较都和 `"edge"` 不同的 State。
         # 归一化放在必填/条件字段判定之后，纯空白值仍然由校验器报 `ValidationError`。
@@ -311,6 +320,13 @@ class State:
             if not include_secrets and field.name in _MASKED_NON_SECRET_CREDENTIALS:
                 payload[field.name] = _MASK
                 continue
+            if field.name == "user_vless_uuids":
+                # MappingProxyType 不能直接进 json.dumps；脱敏视图同样不得泄露个人 UUID。
+                payload[field.name] = {
+                    username: (uuid if include_secrets else _MASK)
+                    for username, uuid in self.user_vless_uuids.items()
+                }
+                continue
             value = _document_value(getattr(self, field.name), include_secrets=include_secrets)
             if value is not _OMIT:
                 payload[field.name] = value
@@ -327,8 +343,19 @@ class State:
             v.reject_unknown_keys(
                 raw, {field.name for field in fields(cls)}, "state document", error=StateError
             )
+            # 兼容 v2 存量文档（缺 user_vless_uuids 按 pending 空映射加载），
+            # 但构造出的 State 恒为 v3。
+            raw_version = _as_schema_version(raw, STATE_SCHEMA_VERSION, compatible=(2,))
             if not isinstance(config_raw := _require(raw, "subscription_config"), Mapping):
                 raise TypeError("state key must be an object: subscription_config")
+            uuids_raw = (
+                _require(raw, "user_vless_uuids")
+                if raw_version == STATE_SCHEMA_VERSION
+                else raw.get("user_vless_uuids", {})
+            )
+            if not isinstance(uuids_raw, Mapping):
+                raise TypeError("state key must be an object: user_vless_uuids")
+            user_vless_uuids = v.validate_user_vless_uuids(uuids_raw)
             cf_node_prefix = _as_optional_str(raw, "cf_node_prefix")
             direct_node_name = _as_optional_str(raw, "direct_node_name")
             # 重名校验必须按写进 State 的归一化名字判定（validate_local_node_name 会 strip）：
@@ -350,8 +377,19 @@ class State:
                 ]
                 local_names.extend(fixed)
                 cdn_group_forbidden.extend(fixed)
+            subscription_config = v.validate_subscription_config(
+                config_raw,
+                local_node_names=local_names,
+                cdn_group_forbidden_names=cdn_group_forbidden,
+                cdn_node_prefix=cf_node_prefix,
+            )
+            # 文档级 fail-closed：已迁移映射的键集必须逐字等于 allowedTokens 用户名集合。
+            if user_vless_uuids and set(user_vless_uuids) != set(
+                subscription_config.allowed_tokens
+            ):
+                raise StateError("user_vless_uuids must match every allowedTokens username")
             return cls(
-                schema_version=_as_schema_version(raw, STATE_SCHEMA_VERSION),
+                schema_version=STATE_SCHEMA_VERSION,
                 protocol=get_topology(_as_str(raw, "protocol")).protocol,
                 tcp_acceleration=v.validate_tcp_acceleration(_as_str(raw, "tcp_acceleration")),
                 vps_public_ipv4=v.validate_ipv4(_as_str(raw, "vps_public_ipv4")),
@@ -361,12 +399,7 @@ class State:
                 owner_token=v.validate_token_value(
                     _as_str(raw, "owner_token"), field_name="owner_token"
                 ),
-                subscription_config=v.validate_subscription_config(
-                    config_raw,
-                    local_node_names=local_names,
-                    cdn_group_forbidden_names=cdn_group_forbidden,
-                    cdn_node_prefix=cf_node_prefix,
-                ),
+                subscription_config=subscription_config,
                 mihomo_template_snapshot=_as_str(raw, "mihomo_template_snapshot"),
                 scheduled_reboot_enabled=v.parse_bool(
                     raw, "scheduled_reboot_enabled", label="state document"
@@ -407,6 +440,7 @@ class State:
                     raw, "cloudflare_transform_ruleset_id"
                 ),
                 cloudflare_transform_rule_id=_as_optional_str(raw, "cloudflare_transform_rule_id"),
+                user_vless_uuids=user_vless_uuids,
             )
         except StateError:
             raise
@@ -617,11 +651,13 @@ def _require(raw: Mapping[str, object], key: str) -> object:
     return raw[key]
 
 
-def _as_schema_version(raw: Mapping[str, object], expected: int) -> int:
+def _as_schema_version(
+    raw: Mapping[str, object], expected: int, *, compatible: tuple[int, ...] = ()
+) -> int:
     value = _require(raw, "schema_version")
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError("schema_version must be an integer")
-    if value != expected:
+    if value != expected and value not in compatible:
         raise StateError(f"document schema version must be {expected}")
     return value
 

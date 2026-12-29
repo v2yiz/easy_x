@@ -21,6 +21,7 @@ from easy_x.renderers.xray_server import (
     build_mihomo_xray_reality_yaml,
     build_xray_cdn_uri,
     build_xray_reality_uri,
+    resolved_xray_clients,
 )
 
 _NODE_MARKER = "# EASY_X_PROXY_NODE"
@@ -35,13 +36,31 @@ class SubscriptionBundle:
     files: Mapping[str, bytes]
 
 
-def render_subscription_bundle(state: State, *, mihomo_template: str) -> SubscriptionBundle:
+def _subscription_surfaces(name: str, content: bytes) -> tuple[bytes, ...]:
+    """Every byte view of one product that a leaked secret or UUID could show through.
+
+    ``base64*.txt`` 是整份链接列表的 Base64 文本：明文里的 UUID/密钥得解出来才看得见，
+    而原文本身也要扫——编码串里直接出现明文就说明这份产物已经串了内容。
+    """
+    if name.startswith("base64") and name.endswith(".txt"):
+        try:
+            return (content, base64.b64decode(content.strip(), validate=True))
+        except (binascii.Error, ValueError):
+            return (content,)
+    return (content,)
+
+
+def render_subscription_bundle(
+    state: State, *, mihomo_template: str, uuid: str
+) -> SubscriptionBundle:
     """Render every subscription product once per node for both default and -all variants.
 
     全模式统一使用 Xray 核心，均产出 ``base64{,-all}.txt`` 与 ``mihomo{,-all}.yaml``
     四份产物。每个 CDN 模式的 Mihomo ``PROXY`` 保留一个隐藏的 6 域优选组：
     ``<CDN 名称>-自动选优``（``hidden: true`` / ``lazy: true``，30ms 容差的 url-test）；
     Base64 是纯链接列表，平铺单 CDN 节点与固定节点（模式 3/4 另含直连）。
+
+    ``uuid`` 是本机 4 个节点的用户专属 VLESS UUID（外部聚合节点仍用各自的 ``node.uuid``）。
     """
     spec = get_topology(state.protocol)
 
@@ -53,7 +72,10 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
         direct_node_name = state.direct_node_name
         if direct_node_name is None:
             raise ConfigError(f"{state.protocol.value} 缺少直连节点名")
-        direct = (build_xray_reality_uri(state), build_mihomo_xray_reality_yaml(state))
+        direct = (
+            build_xray_reality_uri(state, uuid=uuid),
+            build_mihomo_xray_reality_yaml(state, uuid=uuid),
+        )
         products.append((False, direct_node_name, *direct))
     # 模式 2/3/4 的固定边缘域节点进 Mihomo 隐藏自动选优组（`hidden: true`），
     # 单 CDN 节点只服务 Base64。
@@ -68,8 +90,8 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
             (
                 False,
                 cdn_prefix,
-                build_xray_cdn_uri(state),
-                build_mihomo_xray_cdn_yaml(state),
+                build_xray_cdn_uri(state, uuid=uuid),
+                build_mihomo_xray_cdn_yaml(state, uuid=uuid),
             )
         )
         cdn_auto_group = cdn_auto_group_name(cdn_prefix, state.subscription_config.cdn_group_name)
@@ -79,8 +101,12 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
                 (
                     False,
                     name,
-                    build_xray_cdn_uri(state, server_override=domain, name_override=name),
-                    build_mihomo_xray_cdn_yaml(state, server_override=domain, name_override=name),
+                    build_xray_cdn_uri(
+                        state, uuid=uuid, server_override=domain, name_override=name
+                    ),
+                    build_mihomo_xray_cdn_yaml(
+                        state, uuid=uuid, server_override=domain, name_override=name
+                    ),
                 )
             )
     for node in state.subscription_config.nodes:
@@ -173,15 +199,35 @@ def render_subscription_bundle(state: State, *, mihomo_template: str) -> Subscri
             continue
         plaintext = secret.reveal().encode("utf-8")
         for name, content in files.items():
-            scanned = content
-            if name.startswith("base64") and name.endswith(".txt"):
-                try:
-                    scanned = base64.b64decode(content.strip(), validate=True)
-                except (binascii.Error, ValueError):
-                    scanned = content
-            if plaintext in scanned or plaintext in content:
+            surfaces = _subscription_surfaces(name, content)
+            if any(plaintext in surface for surface in surfaces):
                 raise ConfigError(f"订阅产物 {name} 泄露{label}")
     return SubscriptionBundle(files=files)
+
+
+def render_user_subscription_bundles(
+    state: State, *, mihomo_template: str
+) -> dict[str, SubscriptionBundle]:
+    """Every user's own four subscription products, keyed by ``username.lower()``.
+
+    Caddy 用 Token→用户目录把同一份订阅 URL 分发到各人的目录，所以每份产物必须只带
+    本用户的 VLESS UUID：串进别人的 UUID，等于把别人的节点凭据发给这个 Token 的主人；
+    自己的 UUID 一个都没有，则是发了一份用不了的订阅。两边都 fail-closed。
+    """
+    clients = resolved_xray_clients(state)
+    bundles: dict[str, SubscriptionBundle] = {}
+    for username, uid in clients:
+        own = uid.encode("utf-8")
+        others = [other.encode("utf-8") for _, other in clients if other != uid]
+        bundle = render_subscription_bundle(state, mihomo_template=mihomo_template, uuid=uid)
+        for name, content in bundle.files.items():
+            surfaces = _subscription_surfaces(name, content)
+            if not any(own in surface for surface in surfaces):
+                raise ConfigError(f"订阅产物 {name} 缺少本用户的 VLESS UUID")
+            if any(leaked in surface for leaked in others for surface in surfaces):
+                raise ConfigError(f"订阅产物 {name} 泄露了其他用户的 VLESS UUID")
+        bundles[username.lower()] = bundle
+    return bundles
 
 
 def _reality_product(node: VlessRealityNode, *, yaml_block: bool) -> str:

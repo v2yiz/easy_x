@@ -1,8 +1,13 @@
 """Contract tests for the Phase 1 domain models, validators, topology helpers and paths."""
 
+from easy_x.domain.constants import STATE_SCHEMA_VERSION
+
 _UUID_REALITY = "0f0e0d0c-0b0a-4909-8807-060504030201"
 
 _UUID_XHTTP = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+
+# alice 的专属 UUID：与旧共享 `_UUID_REALITY` 逐字不同，便于断言按户映射没串到共享 UUID。
+_UUID_ALICE = "3f6c3b82-be4d-4c9c-8a5f-7d8e9f0a1b23"
 
 _PBK = "Uu2h2Xy0p8rZ1sK9z4mQ3nB7vC6xL5kA4jH3gF2dS1q"
 
@@ -104,7 +109,7 @@ def _cloudfront_fields() -> dict[str, object]:
 
 def _base_payload() -> dict[str, object]:
     return {
-        "schema_version": 2,
+        "schema_version": STATE_SCHEMA_VERSION,
         "protocol": "reality-cloudflare",
         "tcp_acceleration": "bbr",
         "vps_public_ipv4": "203.0.113.10",
@@ -119,6 +124,7 @@ def _base_payload() -> dict[str, object]:
         "cf_node_domain": "node.example.com",
         "cf_node_prefix": "edge",
         "vless_uuid": _UUID_REALITY,
+        "user_vless_uuids": {"alice": _UUID_ALICE},
         "vless_path": "/edge",
         "deploy_subscription": True,
     }
@@ -147,6 +153,14 @@ def _topology_payload(protocol: str) -> dict[str, object]:
         payload["cloudflare_transform_rule_id"] = "rule-transform-1"
     else:
         raise AssertionError(f"unexpected protocol in test data: {protocol}")
+    return payload
+
+
+def _v2_payload(protocol: str = "reality-cloudflare") -> dict[str, object]:
+    """升级前的 v2 文档：缺 `user_vless_uuids`，按 pending 迁移态加载。"""
+    payload = _topology_payload(protocol)
+    payload["schema_version"] = 2
+    payload.pop("user_vless_uuids")
     return payload
 
 

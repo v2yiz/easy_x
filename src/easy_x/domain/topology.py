@@ -8,6 +8,7 @@ from typing import Literal
 from easy_x.domain.constants import (
     PORT_LOCAL_CDN_BACKEND,
     PORT_LOCAL_REALITY_CAMOUFLAGE,
+    PORT_LOCAL_XRAY_API,
     PORT_PUBLIC_HTTPS,
 )
 from easy_x.domain.errors import ValidationError
@@ -117,6 +118,7 @@ _COMMON_STATE_FIELDS: frozenset[str] = frozenset(
         "scheduled_reboot_enabled",
         "vless_uuid",
         "vless_path",
+        "user_vless_uuids",
     }
 )
 
@@ -189,7 +191,8 @@ def required_state_fields(
 def required_listen_ports(protocol: ProtocolId) -> tuple[int, ...]:
     """Local ports that must be free before installing this topology."""
     spec = TOPOLOGIES[protocol]
-    ports = {PORT_PUBLIC_HTTPS}
+    # 全部 4 种拓扑都由同一份 Xray 配置承载（流量计量 API 在 blocked 态也保留）。
+    ports = {PORT_PUBLIC_HTTPS, PORT_LOCAL_XRAY_API}
     if spec.cdn_provider != "none":
         ports.add(PORT_LOCAL_CDN_BACKEND)
     if spec.direct_reality:

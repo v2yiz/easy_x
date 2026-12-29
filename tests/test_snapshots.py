@@ -1,18 +1,28 @@
 """Golden snapshots of the rendered Caddyfile and Xray server config.
 
 这些快照锁的是**布局**：行序、缩进、指令怎么拼。矩阵刻意收窄到「协议 × 阻断 × 是否
-部署订阅」三根轴，其它维度（流量守卫、下载名、节点名）由 `tests/test_renderers.py`
-的语义用例覆盖。
+部署订阅」三根轴（24 份 = 4 拓扑 × 2 阻断 × 2 订阅形态的 16 份 Caddyfile + 4 拓扑 ×
+2 阻断的 8 份 Xray 配置），其它维度（流量守卫、下载名、节点名）由
+`tests/test_renderers.py` 的语义用例覆盖。
 
 更新快照前必须逐行审阅 `git diff tests/snapshots/`，特别是下面这几行——它们是安全
-不变量，`validate_caddyfile` 会再挡一次，快照被「看一眼就更新」等于把这一层也扔掉：
+不变量，`validate_caddyfile` / `validate_xray_server_config` 会再挡一次，快照被「看
+一眼就更新」等于把这一层也扔掉：
 
 - `@easy_x_valid_origin …`：源站头守卫，少了或改成恒真就是公网可绕
 - `@easy_x_sub_denied …`：订阅 Token 白名单，多一个 Token 就是后门
+- `map {query.token} {easy_x_sub_user} …` 与 `default @invalid`：Token→用户目录映射，
+  多一行就是某个 Token 能读到别人的订阅，少 default 会把未知 Token 落到订阅根目录
+- `root * …/subscriptions/users/{easy_x_sub_user}`：per-user 根目录，退回平铺的
+  `root * …/subscriptions` 就是把整个订阅根交给任何持 Token 的请求
 - `reverse_proxy …`：回源目标，写错就是把流量转给别处
 - `bind 127.0.0.1`：直连 Reality 模式的回环监听，少了就是公网直连代理端口
 - `bind 0.0.0.0`：模式 2 的纯 IPv4 监听，少了会监听 IPv6 绕过 UFW 白名单
 - `respond 503`：阻断态兜底，改成别的状态码就是阻断失效
+- Xray 快照里的 `api`（只 `StatsService`，听 127.0.0.1:10085）、`stats: {}` 与
+  `policy.levels.0` 双计数开关：多一个服务就是多一份本机写权限，少一个开关就少记一半流量
+- Xray 快照里的 `clients[].email`/`id`：每用户一行，email 就是 `user>>><email>` 统计器
+  的键，重复或缺失都让流量记不到人头上
 
 平时只比对；`EASY_X_UPDATE_SNAPSHOTS=1` 时才写盘。
 """

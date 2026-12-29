@@ -7,7 +7,7 @@ import pytest
 from easy_x.domain.errors import VerificationError
 from easy_x.domain.topology import ProtocolId
 from easy_x.workflows import verification
-from tests.workflows.support import _Host, _install
+from tests.workflows.support import _ALICE_TOKEN, _Host, _install
 
 
 def test_verify_local_rejects_bad_status_and_camouflage_bytes(tmp_path: Path) -> None:
@@ -20,6 +20,36 @@ def test_verify_local_rejects_bad_status_and_camouflage_bytes(tmp_path: Path) ->
     host.http.camouflage_body = b"tampered"
     with pytest.raises(VerificationError):
         verification.verify_local_deployment(host.container, result.state)
+
+
+def test_verify_local_probes_the_per_user_subscription_uuid(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    result = _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    local = verification.verify_local_deployment(host.container, result.state)
+    checks = {name: (ok, detail) for name, ok, detail in local.checks}
+    assert checks["subscribe_user_uuid"][0] is True
+    assert any(f"token={_ALICE_TOKEN}" in url for _method, url, _headers in host.http.requests)
+
+    # 200 但产物里没有该用户的专属 UUID：验收必须红，且明细不回显 Token 或 UUID。
+    host.http.override = {f"token={_ALICE_TOKEN}": 200}
+    with pytest.raises(VerificationError, match="subscribe_user_uuid") as excinfo:
+        verification.verify_local_deployment(host.container, result.state)
+    message = str(excinfo.value)
+    assert _ALICE_TOKEN not in message
+    assert result.state.user_vless_uuids["alice"] not in message
+
+
+def test_verify_local_keeps_the_api_port_in_the_blocked_state(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    result = _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    local = verification.verify_local_deployment(host.container, result.state, blocked=True)
+    names = {name for name, _ok, _detail in local.checks}
+    assert "listen_10085" in names
+    assert "listen_10086" not in names
+
+    host.runner.listen_ports.discard(10085)
+    with pytest.raises(VerificationError, match="listen_10085"):
+        verification.verify_local_deployment(host.container, result.state, blocked=True)
 
 
 def test_verify_public_rejects_unexpected_fingerprint(tmp_path: Path) -> None:

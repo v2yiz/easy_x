@@ -24,7 +24,10 @@ def test_install_mirrors_rule_sets_and_enables_daily_refresh(tmp_path) -> None:
     assert not any("规则集镜像" in warning for warning in result.warnings)
     assert (directory, 0o755) in host.store.chmod_calls
 
-    mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
+    # 订阅产物按户落在 users/<username_lower>/ 下，规则集镜像目录与它正交。
+    mihomo = (host.paths.user_subscriptions_dir / "alice" / "mihomo.yaml").read_text(
+        encoding="utf-8"
+    )
     state = host.state_store.load_state()
     segment = ruleset_mirror_segment(state.owner_token.reveal())
     assert f"https://sub.example.com/ruleset/{segment}/geosite-cn.mrs" in mihomo

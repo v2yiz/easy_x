@@ -121,7 +121,7 @@ def test_install_interactive_cloudfront_skips_cf_node_domain_auto_detects_ip_and
                 ca_file=ca_file,
             )
 
-    host.container = replace(host.container, http=_IpDetectHttp(host.paths.camouflage_dir))
+    host.container = replace(host.container, http=_IpDetectHttp(host.paths))
     io = _FakeIO(
         tty=True,
         lines=[
@@ -211,7 +211,7 @@ def test_install_interactive_ignores_private_detected_ipv4(tmp_path: Path) -> No
                 ca_file=ca_file,
             )
 
-    host.container = replace(host.container, http=_PrivateIpHttp(host.paths.camouflage_dir))
+    host.container = replace(host.container, http=_PrivateIpHttp(host.paths))
     io = _FakeIO(
         tty=True,
         lines=[
@@ -280,7 +280,7 @@ def test_install_interactive_cloudfront_accepts_all_defaults_and_autogenerates_o
                 ca_file=ca_file,
             )
 
-    host.container = replace(host.container, http=_IpDetectHttp(host.paths.camouflage_dir))
+    host.container = replace(host.container, http=_IpDetectHttp(host.paths))
     io = _FakeIO(
         tty=True,
         lines=[
@@ -1540,7 +1540,9 @@ def test_edit_sub_prompts_for_the_name_and_a_pasted_document(tmp_path: Path) -> 
     assert set(state.subscription_config.allowed_tokens) == {"alice"}
     assert [node.name for node in state.subscription_config.nodes] == ["extra"]
     assert json.loads(out.getvalue())["external_nodes"] == ["extra"]
-    mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
+    mihomo = (host.paths.user_subscriptions_dir / "alice" / "mihomo.yaml").read_text(
+        encoding="utf-8"
+    )
     assert "direct-new" in mihomo
     assert "cdn-new" in mihomo
     io.assert_all_lines_consumed()
@@ -1734,7 +1736,9 @@ def test_edit_sub_allows_a_direct_node_named_after_the_default_group_of_a_custom
     assert code == 0, err.getvalue() or out.getvalue()
     config = host.state_store.load_state().subscription_config
     assert config.cdn_group_name == "MyCDN"
-    mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
+    mihomo = (host.paths.user_subscriptions_dir / "alice" / "mihomo.yaml").read_text(
+        encoding="utf-8"
+    )
     assert '    - name: "MyCDN-自动选优"' in mihomo
     assert "负载均衡" not in mihomo
     io.assert_all_lines_consumed()
@@ -2142,7 +2146,9 @@ def test_install_without_subscription_prints_only_node_links(
     assert "/subscribe" not in caddyfile
     payload = json.loads(out.getvalue())
     assert payload["subscription_urls"] == {}
-    assert len(payload["node_uris"]) == (
+    # `node_uris` 是按用户映射：每个用户一到两条本机节点链接。
+    assert set(payload["node_uris"]) == {"owner"}
+    assert len(payload["node_uris"]["owner"]) == (
         1 if protocol in {ProtocolId.REALITY, ProtocolId.CLOUDFLARE} else 2
     )
     io.assert_all_lines_consumed()
@@ -2177,11 +2183,11 @@ def test_without_subscription_skips_the_subscription_site_and_certificate(
     assert show_code == 0, show_err
     assert "订阅（" not in show_out
     assert "订阅：未部署" in show_out
-    assert show_out.count("节点：") == 1
+    assert show_out.count("节点（owner）：") == 1
     apply_code, apply_out, apply_err = _run(["apply"], host=host)
     assert apply_code == 0, apply_err
     assert "本地配置已更新（未部署订阅）" in apply_out
-    assert not (host.paths.subscription_dir / "mihomo.yaml").exists()
+    assert not host.paths.user_subscriptions_dir.exists()
 
     cloud_code, cloud_out, cloud_err = _run(
         ["apply-cloud"], host=host, env={"EASY_X_CF_TOKEN": _CF_TOKEN}

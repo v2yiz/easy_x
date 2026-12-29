@@ -6,7 +6,7 @@ import os
 import platform
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 from importlib import metadata
 from pathlib import Path
@@ -65,12 +65,13 @@ from easy_x.workflows import (
     rulesets,
     traffic_guard,
     uninstall,
+    user_traffic,
 )
 from easy_x.workflows._common import listening_tcp_ports, sshd_listening_ports
 from easy_x.workflows.container import ServiceContainer
 from easy_x.workflows.state_store import StateStore
 
-DEFAULT_VERSION = "0.38.3"
+DEFAULT_VERSION = "0.39.0"
 _SKYLINE_LABELS: Mapping[str, str] = {
     "active": "已激活",
     "pending_reboot": "待重启生效",
@@ -190,11 +191,55 @@ def _show_lines(info: lifecycle.ShowSummary) -> list[str]:
     subscriptions = [
         f"订阅（{username}）：{url}" for username, url in info.subscription_urls.items()
     ] or ["订阅：未部署（本机只输出节点链接）"]
-    return [
+    lines = [
         f"协议：{info.protocol.value}",
         *subscriptions,
-        *(f"节点：{uri}" for uri in info.node_uris),
+        *(
+            f"节点（{username}）：{uri}"
+            for username, uris in info.node_uris.items()
+            for uri in uris
+        ),
     ]
+    if info.pending_migration:
+        lines.append("提示：尚未执行 sudo easy_x apply，以下节点仍是旧的共享 UUID")
+    return lines
+
+
+def _traffic_payload(summary: user_traffic.UserTrafficSummary) -> dict[str, object]:
+    """The one document ``user-traffic-sync --json`` and ``users-traffic --json`` print."""
+    return {
+        "period": summary.period,
+        "updated_at": summary.updated_at,
+        "corrupt": summary.corrupt,
+        "users": [
+            {
+                "username": row.username,
+                "uplink_bytes": row.uplink_bytes,
+                "downlink_bytes": row.downlink_bytes,
+                "total_bytes": row.total_bytes,
+                "active": row.active,
+            }
+            for row in summary.rows
+        ],
+    }
+
+
+def _traffic_lines(summary: user_traffic.UserTrafficSummary) -> list[str]:
+    """The human view both traffic commands print: period, ledger health, per-user rows."""
+    lines = [
+        f"周期：{summary.period or '尚无数据'}",
+        f"更新：{summary.updated_at or '-'}",
+    ]
+    if summary.corrupt:
+        lines.append("用户流量账本：已损坏（下次 user-traffic-sync 或 apply 会隔离重建）")
+    if summary.period is None or not summary.rows:
+        lines.append("尚无用户流量记录，等待 user-traffic-sync 或 60 秒定时器采样")
+    lines.extend(
+        f"{row.username}：上行 {row.uplink_bytes} 字节 / 下行 {row.downlink_bytes} 字节"
+        f" / 合计 {row.total_bytes} 字节（{'在用' if row.active else '已停用'}）"
+        for row in summary.rows
+    )
+    return lines
 
 
 def _read_bytes(container: ServiceContainer | None, path: Path) -> bytes:
@@ -597,7 +642,7 @@ def _cmd_install(
                 "domains": domains,
                 "ssh_port": ssh_port,
                 "subscription_urls": dict(info.subscription_urls),
-                "node_uris": list(info.node_uris),
+                "node_uris": {username: list(uris) for username, uris in info.node_uris.items()},
                 "warnings": list(result.warnings),
                 "cloud_inventory": list(result.retained_cloud_inventory),
                 "next": _SHOW_HINT,
@@ -647,6 +692,7 @@ def _cmd_status(
                 "caddy_service_active": summary.caddy_service_active,
                 "traffic_usage": usage,
                 "traffic_usage_corrupt": summary.traffic_usage_corrupt,
+                "user_traffic_corrupt": summary.user_traffic_corrupt,
                 "state": dict(summary.masked_state),
                 "skyline_status": summary.skyline_status,
             },
@@ -660,6 +706,8 @@ def _cmd_status(
     ]
     if summary.traffic_usage_corrupt:
         lines.append("流量检查点：已损坏（请执行 apply 或等待 cdn-traffic-sync 隔离并熔断）")
+    if summary.user_traffic_corrupt:
+        lines.append("用户流量账本：已损坏（下次 user-traffic-sync 或 apply 会隔离重建）")
     if summary.skyline_status is not None:
         lines.append(f"Skyline：{_SKYLINE_LABELS[summary.skyline_status]}")
     _write_lines(out, lines)
@@ -688,7 +736,8 @@ def _cmd_show(
             {
                 "protocol": info.protocol.value,
                 "subscription_urls": urls,
-                "node_uris": list(info.node_uris),
+                "node_uris": {username: list(uris) for username, uris in info.node_uris.items()},
+                "pending_migration": info.pending_migration,
             },
         )
         return 0
@@ -944,6 +993,34 @@ def _cmd_cdn_traffic_sync(
             f"状态迁移：{outcome.transition}",
         ],
     )
+    return 0
+
+
+def _cmd_user_traffic_sync(
+    args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
+) -> int:
+    with container.lock.acquire(container.paths.runtime_write_lock):
+        state = StateStore(container.fs, container.paths).load_state()
+        outcome = user_traffic.sync_user_traffic(container, state)
+    summary = user_traffic.user_traffic_summary(container)
+    # 本次刚隔离过损坏账本时，只读汇总看不到那段历史：把本次结论叠上去再输出。
+    if outcome.corrupt:
+        summary = replace(summary, corrupt=True)
+    if args.json:
+        _write_json(out, _traffic_payload(summary))
+        return 0
+    _write_lines(out, _traffic_lines(summary))
+    return 0
+
+
+def _cmd_users_traffic(
+    args: argparse.Namespace, container: ServiceContainer, io: PromptIO, out: TextIO
+) -> int:
+    summary = user_traffic.user_traffic_summary(container)
+    if args.json:
+        _write_json(out, _traffic_payload(summary))
+        return 0
+    _write_lines(out, _traffic_lines(summary))
     return 0
 
 
@@ -1297,6 +1374,8 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_json(sub.add_parser("renew-cert", help="续期证书"))
     _add_json(sub.add_parser("tcp-resume", help="内核重启后续装 Skyline Speeder"))
     _add_json(sub.add_parser("cdn-traffic-sync", help="采样并执行 CDN 流量保护"))
+    _add_json(sub.add_parser("user-traffic-sync", help="采样并按用户累计流量"))
+    _add_json(sub.add_parser("users-traffic", help="查看按用户流量汇总"))
     _add_json(sub.add_parser("refresh-rulesets", help="刷新 Mihomo 规则集镜像"))
     _add_json(sub.add_parser("probe-log-apply", help="恢复 GFW 探针日志规则（开机单元调用）"))
     update_parser = _add_json(
@@ -1345,6 +1424,8 @@ _HANDLERS: dict[str, _Handler] = {
     "renew-cert": _cmd_renew_cert,
     "tcp-resume": _cmd_tcp_resume,
     "cdn-traffic-sync": _cmd_cdn_traffic_sync,
+    "user-traffic-sync": _cmd_user_traffic_sync,
+    "users-traffic": _cmd_users_traffic,
     "refresh-rulesets": _cmd_refresh_rulesets,
     "probe-log-apply": _cmd_probe_log_apply,
     "update-core": _cmd_update_core,

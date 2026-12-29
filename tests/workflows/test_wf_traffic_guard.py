@@ -10,6 +10,7 @@ import pytest
 from easy_x.domain.constants import (
     DEFAULT_CDN_TRAFFIC_PROTECTION_GB,
     PORT_LOCAL_CDN_BACKEND,
+    PORT_LOCAL_XRAY_API,
 )
 from easy_x.domain.errors import (
     ConfigError,
@@ -22,6 +23,8 @@ from easy_x.workflows import (
     traffic_guard,
 )
 from tests.workflows.support import (
+    _ALICE_TOKEN,
+    _BOB_TOKEN,
     _GIB,
     _caddy_is_blocked,
     _Host,
@@ -249,8 +252,12 @@ def test_traffic_guard_read_failure_marks_blocked_before_enforcing_and_short_cir
     assert usage is not None
     assert usage.blocked
     assert not usage.enforced
+    # 切换失败已回滚：Xray 配置回到阻断前的字节，检查点停在 blocked+未生效等重试。
     xray = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
-    assert [inbound["tag"] for inbound in xray["inbounds"]] == ["vless-reality-in"]
+    assert [inbound["tag"] for inbound in xray["inbounds"]] == [
+        "vless-reality-in",
+        "vless-cdn-in",
+    ]
 
     host.runner.fail_matches.clear()
     outcome = traffic_guard.sync_cdn_traffic(host.container, state)
@@ -334,8 +341,9 @@ def test_sync_retries_a_failed_cross_month_unblock(tmp_path: Path) -> None:
     split = traffic_guard.read_traffic_usage(host.container)
     assert split is not None and split.period == "2026-06"
     assert not split.blocked and not split.enforced
-    assert _xray_tags(host) == ["vless-reality-in", "vless-cdn-in"]
-    assert PORT_LOCAL_CDN_BACKEND in host.runner.listen_ports
+    # 解封的订阅发布失败即回滚：Xray 配置与回源口仍停在阻断态，下一拍按检查点重试。
+    assert _xray_tags(host) == ["vless-reality-in"]
+    assert PORT_LOCAL_CDN_BACKEND not in host.runner.listen_ports
     assert _caddy_is_blocked(host)
 
     host.runner.fail_matches.clear()
@@ -409,6 +417,50 @@ def test_sync_keeps_a_steady_unblock_across_the_month_boundary(tmp_path: Path) -
         host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service"),
         host.runner.count("systemctl", "reload-or-restart", "easy_x-caddy.service"),
     )
+
+
+def test_sync_migrates_a_pending_v2_state_only_on_a_real_switch(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    state = host.state_store.load_state()
+    legacy = state.to_json_dict()
+    legacy["schema_version"] = 2
+    legacy.pop("user_vless_uuids", None)
+    subscription = state.subscription_config.to_json_dict()
+    subscription["allowedTokens"] = {"alice": _ALICE_TOKEN, "bob": _BOB_TOKEN}
+    legacy["subscription_config"] = subscription
+    host.paths.state_file.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+    pending = host.paths.state_file.read_bytes()
+
+    # 常规 15s 采样没有任何切换：不许抢跑把 pending 的 v2 覆写成 v3（运行中的 Xray 还是旧
+    # 共享 UUID，提前落盘会让 show 谎报已经迁移的新随机 UUID）。
+    steady = traffic_guard.sync_cdn_traffic(host.container, host.state_store.load_state())
+    assert steady.transition == "none" and steady.usage.enforced
+    assert host.paths.state_file.read_bytes() == pending
+
+    # 触发真正的切换（超额熔断）：Xray+Caddy+订阅重建成功后才把迁移后的状态落盘。
+    host.paths.traffic_state_file.write_text(
+        '{"schema_version":1,"period":"2026-05","used_bytes":1060000000000,'
+        '"last_uplink":0,"last_downlink":0,"blocked":false,"enforced":true}\n',
+        encoding="utf-8",
+    )
+    blocked = traffic_guard.sync_cdn_traffic(host.container, host.state_store.load_state())
+
+    assert blocked.transition == "blocked"
+    assert blocked.usage.blocked and blocked.usage.enforced
+    migrated = host.state_store.load_state()
+    assert set(migrated.user_vless_uuids) == {"alice", "bob"}
+    assert migrated.user_vless_uuids["alice"] != state.vless_uuid
+    assert migrated.user_vless_uuids["bob"] != state.vless_uuid
+    assert _xray_tags(host) == ["vless-reality-in"]
+    assert _caddy_is_blocked(host)
+    assert PORT_LOCAL_XRAY_API in host.runner.listen_ports
+    xray = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
+    reality = next(item for item in xray["inbounds"] if item["tag"] == "vless-reality-in")
+    assert [(client["email"], client["id"]) for client in reality["settings"]["clients"]] == [
+        ("alice", migrated.user_vless_uuids["alice"]),
+        ("bob", migrated.user_vless_uuids["bob"]),
+    ]
 
 
 def test_cdn_traffic_usage_reports_download_only(tmp_path: Path) -> None:

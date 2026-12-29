@@ -19,6 +19,8 @@ def test_path_layout_default() -> None:
     assert layout.runtime_write_lock == Path("/var/lib/easy_x/runtime-write.lock")
     assert layout.ufw_snapshot_file == Path("/var/lib/easy_x/ufw-preinstall.snapshot.json")
     assert layout.traffic_state_file == Path("/var/lib/easy_x/cdn-traffic.json")
+    assert layout.user_traffic_file == Path("/var/lib/easy_x/user-traffic.json")
+    assert layout.user_subscriptions_dir == Path("/var/lib/easy_x/subscriptions/users")
     assert layout.xray_bin == Path("/etc/easy_x/xray/xray")
     assert layout.xray_config == Path("/etc/easy_x/xray/config.json")
     assert layout.caddy_bin == Path("/etc/easy_x/caddy/caddy")
@@ -46,4 +48,8 @@ def test_path_layout_for_root_is_fully_anchored(tmp_path: Path) -> None:
     assert layout.state_file == tmp_path / "etc" / "easy_x" / "state.json"
     assert layout.camouflage_manifest == tmp_path / "var" / "lib" / "easy_x" / (
         "camouflage-managed.json"
+    )
+    assert layout.user_traffic_file == tmp_path / "var" / "lib" / "easy_x" / "user-traffic.json"
+    assert layout.user_subscriptions_dir == (
+        tmp_path / "var" / "lib" / "easy_x" / "subscriptions" / "users"
     )

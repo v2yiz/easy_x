@@ -281,11 +281,13 @@ def test_topologies_cover_all_protocols() -> None:
 
 
 def test_required_listen_ports_per_topology() -> None:
+    # 10085 是 Xray 简易模式 API（只读 StatsService）的回环端口：四拓扑都由同一份 Xray
+    # 配置承载，阻断态也不关，所以每个拓扑都必须把它算进待检查的监听端口。
     expected = {
-        ProtocolId.REALITY: (443, 9443),
-        ProtocolId.CLOUDFLARE: (443, 10086),
-        ProtocolId.REALITY_CLOUDFRONT: (443, 9443, 10086),
-        ProtocolId.REALITY_CLOUDFLARE: (443, 9443, 10086),
+        ProtocolId.REALITY: (443, 9443, 10085),
+        ProtocolId.CLOUDFLARE: (443, 10085, 10086),
+        ProtocolId.REALITY_CLOUDFRONT: (443, 9443, 10085, 10086),
+        ProtocolId.REALITY_CLOUDFLARE: (443, 9443, 10085, 10086),
     }
     assert {protocol: required_listen_ports(protocol) for protocol in ProtocolId} == expected
 

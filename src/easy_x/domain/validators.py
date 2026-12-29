@@ -318,9 +318,7 @@ def validate_allowed_tokens(raw: Mapping[str, object]) -> dict[str, SecretStr]:
     for username, value in raw.items():
         if not isinstance(username, str) or not isinstance(value, str):
             raise ValidationError("allowedTokens keys and values must be strings")
-        candidate = username.strip()
-        if candidate in {"", ".", ".."} or not TOKEN_USERNAME_RE.match(candidate):
-            raise ValidationError("allowedTokens contains an invalid username")
+        candidate = _canonical_username(username, label="allowedTokens")
         secret = validate_token_value(value, field_name=f"allowedTokens token for {candidate}")
         lowered_username = candidate.lower()
         lowered_value = secret.reveal().lower()
@@ -332,6 +330,33 @@ def validate_allowed_tokens(raw: Mapping[str, object]) -> dict[str, SecretStr]:
         seen_values.add(lowered_value)
         tokens[candidate] = secret
     return tokens
+
+
+def validate_user_vless_uuids(raw: Mapping[str, object]) -> dict[str, str]:
+    """Validate the per-user VLESS UUID table, rejecting duplicates on both axes.
+
+    Keys are usernames from the same charset as ``allowedTokens`` (trimmed and
+    case-insensitively unique); values are canonical lowercase UUIDs that must
+    all differ from each other. Errors never echo the offending UUID.
+    """
+    if not isinstance(raw, Mapping):
+        raise ValidationError("user_vless_uuids must be an object")
+    uuids: dict[str, str] = {}
+    seen_usernames: set[str] = set()
+    seen_values: set[str] = set()
+    for username, value in raw.items():
+        candidate = _canonical_username(username, label="user_vless_uuids")
+        if not isinstance(value, str):
+            raise ValidationError("user_vless_uuids values must be strings")
+        uuid = validate_uuid(value)
+        if candidate.lower() in seen_usernames:
+            raise ValidationError("user_vless_uuids contains duplicate usernames")
+        if uuid in seen_values:
+            raise ValidationError("user_vless_uuids contains duplicate uuid values")
+        seen_usernames.add(candidate.lower())
+        seen_values.add(uuid)
+        uuids[candidate] = uuid
+    return uuids
 
 
 def validate_subscription_config(
@@ -511,6 +536,16 @@ def is_ssrf_private_ipv4(ip: str) -> bool:
     """Return True when the address falls into any private or reserved SSRF range."""
     address = ipaddress.IPv4Address(validate_ipv4(ip))
     return any(address in network for network in _PRIVATE_NETWORKS)
+
+
+def _canonical_username(username: object, *, label: str) -> str:
+    """Trim one username key and reject anything outside ``TOKEN_USERNAME_RE``."""
+    if not isinstance(username, str):
+        raise ValidationError(f"{label} username must be a string")
+    candidate = username.strip()
+    if candidate in {"", ".", ".."} or not TOKEN_USERNAME_RE.match(candidate):
+        raise ValidationError(f"{label} contains an invalid username")
+    return candidate
 
 
 def _node_str(raw: Mapping[str, object], key: str) -> str:

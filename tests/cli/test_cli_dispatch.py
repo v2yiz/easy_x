@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -36,6 +37,8 @@ from tests.cli.support import (
     _OWNER_TOKEN,
     _REALITY_PRIVATE_KEY,
     _TEMPLATES,
+    _UUID_ALICE,
+    _UUID_OWNER,
     _VLESS_UUID,
     _checkpoint,
     _cloudfront_state,
@@ -91,6 +94,10 @@ def test_status_json_masks_every_persisted_secret(tmp_path: Path) -> None:
     }
     assert masked["subscription_config"]["nodes"][0]["name"] == "extra"
     assert {node["uuid"] for node in masked["subscription_config"]["nodes"]} == {"***"}
+    # 每用户 UUID 映射同样整体脱敏：个人 UUID 绝不进 `status --json`。
+    assert masked["user_vless_uuids"] == {"alice": "***", "owner": "***"}
+    assert _UUID_ALICE not in out
+    assert _UUID_OWNER not in out
 
 
 def test_show_outputs_usable_subscription_urls_directly(tmp_path: Path) -> None:
@@ -186,7 +193,11 @@ def test_apply_publishes_local_products(tmp_path: Path) -> None:
     _seed_camouflage(host)
     code, out, err = _run(["apply", "--json"], host=host)
     assert code == 0, err
-    assert "base64.txt" in json.loads(out)["written_files"]
+    assert json.loads(out)["written_files"] == sorted(
+        f"users/{username}/{name}"
+        for username in ("alice", "owner")
+        for name in ("base64-all.txt", "base64.txt", "mihomo-all.yaml", "mihomo.yaml")
+    )
 
 
 def test_apply_reloads_caddy_in_place_instead_of_restarting_the_unit(tmp_path: Path) -> None:
@@ -1117,6 +1128,9 @@ def test_install_json_keeps_the_result_when_the_reboot_fails(tmp_path: Path) -> 
     assert out.getvalue()[end:].strip() == ""
     # 安装已经成功：结果不能因为重启失败而消失在 {"error": ...} 后面。
     assert payload["subscription_urls"], payload
+    # `install --json` 的 node_uris 与 `show --json` 同形：按用户名映射到节点链接列表。
+    assert set(payload["node_uris"]) == {"owner"}
+    assert all(uri.startswith("vless://") for uri in payload["node_uris"]["owner"])
     assert [line for line in io.written if line.startswith("错误：") and "重启" in line]
 
 
@@ -1364,3 +1378,209 @@ def test_json_document_is_marked_before_a_failing_flush(
     cli_app._report_error(argparse.Namespace(json=True), out, err, "boom")
     assert err.getvalue() == "错误：boom\n"
     assert out.getvalue().count("{") == 1
+
+
+def _pending_state_host(tmp_path: Path) -> _Host:
+    """一台装着 v2 `state.json`（缺 `user_vless_uuids`）的存量主机：pending 迁移态。"""
+    host = _Host(tmp_path / "root")
+    document = _reality_cloudflare_state().to_json_dict()
+    document["schema_version"] = 2
+    document.pop("user_vless_uuids")
+    host.paths.state_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.state_file.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+    return host
+
+
+def test_show_json_maps_node_uris_per_user_with_their_own_uuid(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_reality_cloudflare_state())
+
+    code, out, err = _run(["show", "--json"], host=host)
+
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["pending_migration"] is False
+    uris = payload["node_uris"]
+    assert set(uris) == {"alice", "owner"}
+    assert any(_UUID_ALICE in uri for uri in uris["alice"])
+    assert all(_UUID_ALICE not in uri for uri in uris["owner"])
+    assert any(_UUID_OWNER in uri for uri in uris["owner"])
+    assert all(_UUID_OWNER not in uri for uri in uris["alice"])
+    assert all(_VLESS_UUID not in uri for uri in [*uris["alice"], *uris["owner"]])
+
+    text_code, text_out, text_err = _run(["show"], host=host)
+    assert text_code == 0, text_err
+    assert text_out.count("节点（alice）：vless://") == len(uris["alice"])
+    assert "尚未执行 sudo easy_x apply" not in text_out
+
+
+def test_show_flags_a_pending_v2_state_and_keeps_the_shared_legacy_uuid(tmp_path: Path) -> None:
+    host = _pending_state_host(tmp_path)
+
+    code, out, err = _run(["show", "--json"], host=host)
+
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["pending_migration"] is True
+    uris = payload["node_uris"]
+    assert set(uris) == {"alice", "owner"}
+    # pending 态本机 Xray 仍用旧的共享 UUID：show 必须与它自洽，不能谎报新 UUID。
+    assert len(uris["alice"]) == len(uris["owner"]) > 0
+    assert all(_VLESS_UUID in uri for uri in [*uris["alice"], *uris["owner"]])
+    assert _UUID_ALICE not in out
+    assert _UUID_OWNER not in out
+
+    text_code, text_out, text_err = _run(["show"], host=host)
+    assert text_code == 0, text_err
+    assert text_out.count("节点（alice）：vless://") == len(uris["alice"])
+    assert text_out.count("节点（owner）：vless://") == len(uris["owner"])
+    assert "提示：尚未执行 sudo easy_x apply，以下节点仍是旧的共享 UUID" in text_out
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_status_json_reports_the_user_traffic_ledger_health(tmp_path: Path, corrupt: bool) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_reality_cloudflare_state())
+    if corrupt:
+        host.paths.user_traffic_file.parent.mkdir(parents=True, exist_ok=True)
+        host.paths.user_traffic_file.write_text("{not json", encoding="utf-8")
+
+    code, out, err = _run(["status", "--json"], host=host)
+
+    assert code == 0, err
+    assert json.loads(out)["user_traffic_corrupt"] is corrupt
+    text_code, text_out, text_err = _run(["status"], host=host)
+    assert text_code == 0, text_err
+    ledger_line = "用户流量账本：已损坏（下次 user-traffic-sync 或 apply 会隔离重建）"
+    assert (ledger_line in text_out) is corrupt
+    if corrupt:
+        # 只读路径不隔离不写盘：损坏的原件留给 user-traffic-sync 或 apply 处理。
+        assert host.paths.user_traffic_file.read_text(encoding="utf-8") == "{not json"
+
+
+def test_users_traffic_json_lists_every_allowed_user_as_zero_without_a_ledger(
+    tmp_path: Path,
+) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_reality_cloudflare_state())
+
+    code, out, err = _run(["users-traffic", "--json"], host=host)
+
+    assert code == 0, err
+    assert json.loads(out) == {
+        "period": None,
+        "updated_at": None,
+        "corrupt": False,
+        "users": [
+            {
+                "username": username,
+                "uplink_bytes": 0,
+                "downlink_bytes": 0,
+                "total_bytes": 0,
+                "active": True,
+            }
+            for username in ("alice", "owner")
+        ],
+    }
+    assert not host.paths.user_traffic_file.exists()
+    text_code, text_out, text_err = _run(["users-traffic"], host=host)
+    assert text_code == 0, text_err
+    assert "周期：尚无数据" in text_out
+    assert "更新：-" in text_out
+    assert "尚无用户流量记录，等待 user-traffic-sync 或 60 秒定时器采样" in text_out
+    assert "alice：上行 0 字节 / 下行 0 字节 / 合计 0 字节（在用）" in text_out
+
+
+def test_users_traffic_reports_a_corrupt_ledger_without_touching_it(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_reality_cloudflare_state())
+    host.paths.user_traffic_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.user_traffic_file.write_text("{not json", encoding="utf-8")
+
+    code, out, err = _run(["users-traffic", "--json"], host=host)
+
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["corrupt"] is True
+    assert payload["period"] is None
+    assert [row["username"] for row in payload["users"]] == ["alice", "owner"]
+    assert host.paths.user_traffic_file.read_text(encoding="utf-8") == "{not json"
+    assert not host.paths.user_traffic_file.with_name("user-traffic.json.invalid").exists()
+    text_code, text_out, text_err = _run(["users-traffic"], host=host)
+    assert text_code == 0, text_err
+    assert "周期：尚无数据" in text_out
+    assert "用户流量账本：已损坏（下次 user-traffic-sync 或 apply 会隔离重建）" in text_out
+
+
+def test_user_traffic_sync_json_samples_and_persists_the_ledger(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_reality_cloudflare_state())
+    host.runner.user_counters = {"alice": (1000, 2000)}
+
+    code, out, err = _run(["user-traffic-sync", "--json"], host=host)
+
+    assert code == 0, err
+    payload = json.loads(out)
+    assert re.fullmatch(r"\d{4}-\d{2}", str(payload["period"]))
+    assert payload["updated_at"] is not None
+    assert payload["corrupt"] is False
+    assert payload["users"] == [
+        {
+            "username": "alice",
+            "uplink_bytes": 1000,
+            "downlink_bytes": 2000,
+            "total_bytes": 3000,
+            "active": True,
+        },
+        {
+            "username": "owner",
+            "uplink_bytes": 0,
+            "downlink_bytes": 0,
+            "total_bytes": 0,
+            "active": True,
+        },
+    ]
+    # JSON 输出绝不暴露任何个人 UUID；UUID 只落在 0600 的账本里。
+    assert _UUID_ALICE not in out
+    assert _UUID_OWNER not in out
+    ledger = json.loads(host.paths.user_traffic_file.read_text(encoding="utf-8"))
+    assert ledger["schema_version"] == 1
+    assert ledger["period"] == payload["period"]
+    assert ledger["xray_invocation_id"] == host.runner.invocation_id
+    assert ledger["users"]["alice"]["uuid"] == _UUID_ALICE
+    assert ledger["users"]["alice"]["last_uplink"] == 1000
+    assert ledger["users"]["owner"]["uuid"] == _UUID_OWNER
+
+    host.runner.user_counters = {"alice": (1500, 2600)}
+    second_code, second_out, second_err = _run(["user-traffic-sync", "--json"], host=host)
+    assert second_code == 0, second_err
+    rows = {row["username"]: row for row in json.loads(second_out)["users"]}
+    assert rows["alice"]["uplink_bytes"] == 1500
+    assert rows["alice"]["downlink_bytes"] == 2600
+    assert rows["alice"]["total_bytes"] == 4100
+    text_code, text_out, text_err = _run(["users-traffic"], host=host)
+    assert text_code == 0, text_err
+    assert f"周期：{payload['period']}" in text_out
+    assert f"更新：{payload['updated_at']}" in text_out
+    assert "alice：上行 1500 字节 / 下行 2600 字节 / 合计 4100 字节（在用）" in text_out
+
+
+def test_user_traffic_sync_json_quarantines_a_corrupt_ledger_fail_open(tmp_path: Path) -> None:
+    host = _Host(tmp_path / "root")
+    host.state_store.save_state(_reality_cloudflare_state())
+    host.paths.user_traffic_file.parent.mkdir(parents=True, exist_ok=True)
+    host.paths.user_traffic_file.write_text("{not json", encoding="utf-8")
+    host.runner.user_counters = {"alice": (7, 9)}
+
+    code, out, err = _run(["user-traffic-sync", "--json"], host=host)
+
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["corrupt"] is True
+    # fail-open：损坏账本被隔离，按当前读数重新锚定，已丢字节不追认。
+    assert [row["total_bytes"] for row in payload["users"]] == [0, 0]
+    invalid = host.paths.user_traffic_file.with_name("user-traffic.json.invalid")
+    assert invalid.read_text(encoding="utf-8") == "{not json"
+    rebuilt = json.loads(host.paths.user_traffic_file.read_text(encoding="utf-8"))
+    assert rebuilt["users"]["alice"]["last_uplink"] == 7
+    assert rebuilt["users"]["alice"]["uplink_bytes"] == 0

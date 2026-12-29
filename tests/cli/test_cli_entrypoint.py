@@ -76,6 +76,8 @@ def test_bootstrap_script_syntax_and_help_are_rootless() -> None:
         ["status"],
         ["install"],
         ["apply"],
+        ["users-traffic"],
+        ["user-traffic-sync"],
         ["uninstall", "--yes"],
         ["hellogfw"],
         ["subscription"],

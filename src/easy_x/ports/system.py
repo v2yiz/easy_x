@@ -77,6 +77,8 @@ class FileStore(Protocol):
 
     def chmod(self, path: Path, mode: int) -> None: ...
 
+    def list_dir(self, path: Path) -> tuple[str, ...]: ...
+
 
 class LockProvider(Protocol):
     """Exclusive file lock guarding mutating runtime operations."""

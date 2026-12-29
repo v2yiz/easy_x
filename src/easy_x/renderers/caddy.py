@@ -51,12 +51,15 @@ _GLOBAL_OPTIONS = (
     "",
 )
 
+# 订阅目录占位符：Caddy 的 `map` 把它设成 `<username_lower>`，唯一那行 `root` 再拼到
+# `subscriptions/users/` 下。两处必须逐字一致，所以共用一个常量。
+_SUB_USER_VAR = "{easy_x_sub_user}"
+
 _SUB_ROUTE_HEAD = (
     "%(indent)s%(sub_path_matcher)s",
     "",
     "%(indent)shandle @easy_x_sub {",
     "%(indent)s\troute {",
-    "%(indent)s\t\troot * %(subscription_dir)s",
     *("%(indent)s\t\theader " + header for header in _SUB_HEADERS),
     "",
     "%(indent)s\t\t%(sub_bad_method_matcher)s",
@@ -228,7 +231,6 @@ def _guarded_site(
     indent = "\t\t\t" if guarded else "\t\t"
     values = {
         "indent": indent,
-        "subscription_dir": paths.subscription_dir,
         "userinfo": paths.userinfo_file,
         "sub_path_matcher": _sub_path_matcher_line(),
         "sub_bad_method_matcher": _sub_bad_method_matcher_line(),
@@ -260,6 +262,18 @@ def _guarded_site(
         ]
     if state.deploy_subscription:
         lines += _render_template(_SUB_ROUTE_HEAD, values)
+        if subscription_ok:
+            # 同一个订阅 URL 按 Token 分到各自的用户目录：map 只认逐字白名单，
+            # 未命中的 Token 走 default 落到 `@invalid`（不可用的占位路径），
+            # 403 已经在上面把它们拦掉，这里再兜一层避免落到订阅根目录。
+            body = f"{indent}\t\t"
+            lines.append(f"{body}map {{query.token}} {_SUB_USER_VAR} {{")
+            lines += [
+                f"{body}\t{token} {username}" for token, username in _sub_user_map_entries(state)
+            ]
+            lines.append(f"{body}\tdefault @invalid")
+            lines.append(f"{body}}}")
+            lines.append(f"{body}root * {paths.subscription_dir}/users/{_SUB_USER_VAR}")
         if spec.traffic_guard:
             lines += _render_template(_SUB_ROUTE_USERINFO, values)
         if not subscription_ok:
@@ -418,16 +432,27 @@ def _sub_bad_method_matcher_line() -> str:
     return "@easy_x_sub_bad_method not method GET HEAD"
 
 
+def _sub_user_map_entries(state: State) -> tuple[tuple[str, str], ...]:
+    """Every accepted Token with the user directory it maps to, as ``(token, username_lower)``.
+
+    403 白名单与 `map {query.token} {easy_x_sub_user}` 的映射行必须出自这一个序列：
+    各处各算一遍就可能出现「放行了某个 Token，但 map 里指向的不是它自己的目录」。
+    """
+    return tuple(
+        sorted(
+            (secret.reveal(), username.lower())
+            for username, secret in state.subscription_config.allowed_tokens.items()
+        )
+    )
+
+
 def _sub_denied_matcher_line(state: State) -> str:
     """The token guard definition, character for character as rendered.
 
     白名单逐字来自 state：`&& false`（置空鉴权）、多一个后门 Token、换成通配都在
     `validate_caddyfile` 里被整行相等拦下。
     """
-    tokens = ",".join(
-        f"'{secret.reveal()}'"
-        for _, secret in sorted(state.subscription_config.allowed_tokens.items())
-    )
+    tokens = ",".join(f"'{token}'" for token, _ in _sub_user_map_entries(state))
     return f"@easy_x_sub_denied expression !({{query.token}} in [{tokens}])"
 
 
@@ -609,6 +634,7 @@ def validate_caddyfile(
     state: State,
     blocked: bool = False,
     subscription_ok: bool = True,
+    paths: CaddyPaths | None = None,
 ) -> None:
     """Assert the safety semantics the rendered Caddyfile must never lose.
 
@@ -617,6 +643,11 @@ def validate_caddyfile(
     指令（`handle`/`bind`/`reverse_proxy`）与三个小闭集（`handle` 多重集合、顶层站点集合、
     `bind` 地址集合）按 token 相等——多一个空格不等于多一条指令，多一条指令却是真的多一条
     路由。
+
+    ``paths`` 显式传入时，per-user ``root`` 的绝对路径逐字比对到 ``paths.subscription_dir``；
+    不传时只校验它以 ``/users/{easy_x_sub_user}`` 结尾，这样既有的无参调用不必改签。
+    订阅产物一定要落到 ``subscriptions/users/<username_lower>/``：两个目录层级混了，订阅就
+    要么取不到、要么把别人的目录交出去。
 
     边界（写给以后改它的人，审计再提同类构造以本条为准）：
 
@@ -714,6 +745,11 @@ def validate_caddyfile(
             wanted,
             f"守卫作用域内必须恰好一行 `{line}`：缺这条则{gap}",
         )
+    if not deployed:
+        _expect(
+            not [node for node in _walk(nodes) if node.tokens[:1] == ("map",)],
+            "未部署订阅的拓扑不得出现任何 map：多出的 map 能把 query 变量改写成任意值",
+        )
     if deployed:
         sub = _unique(
             scope,
@@ -748,6 +784,15 @@ def validate_caddyfile(
             1 if subscription_ok else 0,
             "订阅块的可服务态必须恰有一行 file_server，不可用态一行都不能有（含更深层）",
         )
+        if not subscription_ok:
+            _expect(
+                not [node for node in _walk(nodes) if node.tokens[:1] == ("map",)]
+                and not [
+                    node for node in _walk(sub_route.children) if node.tokens[:1] == ("root",)
+                ],
+                "订阅不可用态必须整块 503：map 与 root 一行都不能有，否则 503 之外还能从磁盘"
+                "读到订阅产物",
+            )
         if subscription_ok:
             # route 保序：file_server 排到两条 respond 之后，两条限制永远轮不到执行。
             serving = [
@@ -757,6 +802,54 @@ def validate_caddyfile(
                 len(serving) == 1 and denied[0] < serving[0] and method[0] < serving[0],
                 "订阅 route 的 file_server 必须是直接子节点且排在两条 respond 之后：route "
                 "保序，排到它之后的响应永远不会执行",
+            )
+            # Token→用户目录的 map 全文件唯一且是 route 直接子节点：挂在别处的第二份 map
+            # 能把 query.token 改写成任何用户目录，403 白名单再也管不住它。
+            map_at = [i for i, child in enumerate(children) if child.tokens[:1] == ("map",)]
+            _expect(
+                len(map_at) == 1
+                and len([node for node in _walk(nodes) if node.tokens[:1] == ("map",)]) == 1
+                and children[map_at[0]].tokens == ("map", "{query.token}", _SUB_USER_VAR)
+                and bool(children[map_at[0]].children),
+                "订阅可服务态必须恰有一个 `map {query.token} {easy_x_sub_user}` 块且是 "
+                "`handle @easy_x_sub` 的 route 直接子节点：挂到别处的第二份 map 能把 "
+                "query.token 改写成任何值",
+            )
+            # 映射行逐字等于渲染期那组 (Token, 用户名小写) + default：多一条就是给某个
+            # Token 开的后门目录，少一条则合法用户落到 @invalid 上取不到订阅。
+            _expect(
+                [child.tokens for child in children[map_at[0]].children]
+                == [*_sub_user_map_entries(state), ("default", "@invalid")],
+                "订阅 map 的映射行必须逐字等于渲染期的 (Token, 用户名小写) 清单加一行 "
+                "`default @invalid`：多一条映射就是某个 Token 能读到别人订阅目录的后门",
+            )
+            root_at = [i for i, child in enumerate(children) if child.tokens[:1] == ("root",)]
+            _expect(
+                len(root_at) == 1
+                and len(
+                    [node for node in _walk(sub_route.children) if node.tokens[:1] == ("root",)]
+                )
+                == 1,
+                "订阅 route 子树必须恰有一行 root 且是 route 直接子节点：多一份 root 会把"
+                "订阅根目录或另一个用户目录再暴露一次",
+            )
+            _expect(
+                denied[0] < map_at[0] < root_at[0] < serving[0],
+                "订阅 route 的 map 与 per-user root 必须排在 403 与 file_server 之前：route "
+                "保序，排在它们之后的映射与根目录永远轮不到生效",
+            )
+            root_tokens = children[root_at[0]].tokens
+            _expect(
+                root_tokens == ("root", "*", f"{paths.subscription_dir}/users/{_SUB_USER_VAR}")
+                if paths is not None
+                else (
+                    len(root_tokens) == 3
+                    and root_tokens[:2] == ("root", "*")
+                    and root_tokens[2].startswith("/")
+                    and root_tokens[2].endswith(f"/users/{_SUB_USER_VAR}")
+                ),
+                "订阅 per-user root 必须逐字指向 subscriptions/users/{easy_x_sub_user}："
+                "指向别处就是把别的用户目录或订阅根目录交出去",
             )
             ruleset = _unique(
                 scope,

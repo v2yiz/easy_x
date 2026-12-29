@@ -5,7 +5,7 @@ import base64
 import copy
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import unquote
@@ -41,17 +41,24 @@ from easy_x.renderers import (
     render_caddyfile,
     render_camouflage_site,
     render_subscription_bundle,
+    render_user_subscription_bundles,
     render_xray_server_config,
+    resolved_xray_clients,
     validate_caddyfile,
     validate_xray_server_config,
 )
-from easy_x.renderers.caddy import _parse_caddyfile
+from easy_x.renderers.caddy import _CaddyNode, _parse_caddyfile
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _TEMPLATE_DIR = _REPO_ROOT / "src" / "easy_x" / "templates"
 _RENDERERS_DIR = _REPO_ROOT / "src" / "easy_x" / "renderers"
 
+# 旧的共享 VLESS UUID：只留给外部聚合节点与 `vless_uuid` 字段，本机节点已改为每用户 UUID。
 _UUID = "0f0e0d0c-0b0a-4909-8807-060504030201"
+# 每用户 VLESS UUID 表：alice/bob 各一份固定字面量，既不等于 `_UUID` 也互不相同，
+# 任何「两个用户渲染成同一个 UUID」的回归都会被断言看见。
+_UUID_ALICE = "3f6c3b82-be4d-4c9c-8a5f-7d8e9f0a1b23"
+_UUID_BOB = "4a7d4c93-cf5e-4d0d-9b60-8e9fa0b1c234"
 _PBK = "Uu2h2Xy0p8rZ1sK9z4mQ3nB7vC6xL5kA4jH3gF2dS1q"
 _OWNER_TOKEN = "owner-token-1234"
 _TOKEN_ALICE = "token-alice-1"
@@ -124,6 +131,11 @@ def _subscription() -> SubscriptionConfig:
     )
 
 
+def _user_vless_uuids() -> dict[str, str]:
+    """每用户 UUID 表：键集与 `_subscription()` 的 allowedTokens 逐字一致。"""
+    return {"alice": _UUID_ALICE, "bob": _UUID_BOB}
+
+
 def _state(protocol: str) -> State:
     spec = get_topology(protocol)
     payload: dict[str, object] = {
@@ -141,6 +153,8 @@ def _state(protocol: str) -> State:
         "scheduled_reboot_enabled": False,
         "vless_uuid": _UUID,
         "vless_path": "/edge",
+        # 键集必须逐字等于 allowedTokens 的用户名（alice/bob），否则加载边界直接拒收。
+        "user_vless_uuids": _user_vless_uuids(),
     }
     if spec.cdn_provider != "none":
         payload["cf_node_domain"] = "node.example.com"
@@ -196,8 +210,16 @@ def _no_sub_state(protocol: str) -> State:
     return replace(state, deploy_subscription=False)
 
 
+def _pending_state(protocol: str) -> State:
+    """还没跑过 `apply` 迁移的状态：`user_vless_uuids` 是空映射（fail-closed 输入）。"""
+    return replace(_state(protocol), user_vless_uuids={})
+
+
 def _bundle(protocol: str) -> SubscriptionBundle:
-    return render_subscription_bundle(_state(protocol), mihomo_template=_template("mihomo.yaml"))
+    """alice 那一份订阅产物（本机节点带她的专属 UUID）。"""
+    return render_subscription_bundle(
+        _state(protocol), mihomo_template=_template("mihomo.yaml"), uuid=_UUID_ALICE
+    )
 
 
 def _uri_query(uri: str) -> dict[str, str]:
@@ -248,9 +270,31 @@ def test_xray_server_config_modes(protocol: str, blocked: bool) -> None:
     state = _state(protocol)
     config = render_xray_server_config(state, blocked=blocked)
     validate_xray_server_config(config, state=state, spec=spec, blocked=blocked)
+    # 顶层键序固定：stats/policy/api 三块在阻断态也照常渲染，用户流量计量不随阻断失效。
+    assert list(config) == [
+        "log",
+        "dns",
+        "stats",
+        "policy",
+        "api",
+        "inbounds",
+        "outbounds",
+        "routing",
+    ]
     assert config["log"] == {"loglevel": "warning"}
     # 单源海外上游 + 只发 A 查询：ECS 就近调度，IPv6 已整条禁用。
     assert config["dns"] == {"servers": ["8.8.8.8"], "queryStrategy": "UseIPv4"}
+    # 统计开关写在 policy 里，stats 本身必须保持空对象。
+    assert config["stats"] == {}
+    assert config["policy"] == {
+        "levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True}}
+    }
+    # 简易模式 API 只挂只读的 StatsService，且只听回环：多一个服务就多一份本机写权限。
+    assert config["api"] == {
+        "tag": "api",
+        "listen": "127.0.0.1:10085",
+        "services": ["StatsService"],
+    }
     outbounds = config["outbounds"]
     assert isinstance(outbounds, list)
     assert outbounds[0] == {
@@ -280,8 +324,12 @@ def test_xray_server_config_modes(protocol: str, blocked: bool) -> None:
         assert reality["listen"] == "0.0.0.0"
         assert reality["port"] == 443
         assert reality["protocol"] == "vless"
+        # 每用户一个客户端，email 逐字等于 allowedTokens 用户名（`user>>><email>` 统计器的键）。
         assert reality["settings"] == {
-            "clients": [{"id": _UUID, "flow": "xtls-rprx-vision"}],
+            "clients": [
+                {"id": _UUID_ALICE, "flow": "xtls-rprx-vision", "email": "alice"},
+                {"id": _UUID_BOB, "flow": "xtls-rprx-vision", "email": "bob"},
+            ],
             "decryption": "none",
         }
         stream = reality["streamSettings"]
@@ -299,8 +347,14 @@ def test_xray_server_config_modes(protocol: str, blocked: bool) -> None:
         assert cdn["listen"] == "127.0.0.1"
         assert cdn["port"] == 10086
         assert cdn["protocol"] == "vless"
-        # XHTTP/WS 没有 Vision 流控：CDN 入站不得带 flow。
-        assert cdn["settings"] == {"clients": [{"id": _UUID}], "decryption": "none"}
+        # XHTTP/WS 没有 Vision 流控：CDN 入站不得带 flow，也不得自设 level。
+        assert cdn["settings"] == {
+            "clients": [
+                {"id": _UUID_ALICE, "email": "alice"},
+                {"id": _UUID_BOB, "email": "bob"},
+            ],
+            "decryption": "none",
+        }
         stream = cdn["streamSettings"]
         assert stream["security"] == "none"
         if spec.cdn_transport == "xhttp":
@@ -311,6 +365,32 @@ def test_xray_server_config_modes(protocol: str, blocked: bool) -> None:
             assert stream["method"] == "websocket"
             assert stream["wsSettings"] == {"path": "/edge"}
             assert "xhttpSettings" not in stream
+
+
+def test_resolved_xray_clients_lists_every_allowed_user() -> None:
+    """服务端 clients[] 与订阅渲染共用的唯一身份清单：按用户名排序、每户一个 UUID。"""
+    assert resolved_xray_clients(_state("reality-cloudflare")) == (
+        ("alice", _UUID_ALICE),
+        ("bob", _UUID_BOB),
+    )
+
+
+@pytest.mark.parametrize("protocol", _TOPOLOGIES)
+def test_pending_state_fails_closed_across_render_entry_points(protocol: str) -> None:
+    """`user_vless_uuids` 为空 = 还没跑 `apply`：三个渲染入口都必须在那一处 fail-closed。
+
+    按旧共享 UUID 渲染会让所有用户共用一个统计器，所以宁可整份配置渲染不出来。
+    """
+    state = _pending_state(protocol)
+    for render in (
+        resolved_xray_clients,
+        render_xray_server_config,
+        lambda candidate: render_user_subscription_bundles(
+            candidate, mihomo_template=_template("mihomo.yaml")
+        ),
+    ):
+        with pytest.raises(ConfigError, match="sudo easy_x apply"):
+            render(state)
 
 
 def test_validate_xray_server_config_rejects_tampered_identity() -> None:
@@ -403,7 +483,10 @@ def test_validate_xray_server_config_rejects_tampered_identity() -> None:
 
 def test_xray_cdn_uris_and_mihomo_follow_transport() -> None:
     cloudfront = _state("reality-cloudfront")
-    ws_uri = build_xray_cdn_uri(cloudfront)
+    ws_uri = build_xray_cdn_uri(cloudfront, uuid=_UUID_ALICE)
+    # 本机节点的 UUID 由调用方按用户传入，不再读 state.vless_uuid。
+    assert ws_uri.startswith(f"vless://{_UUID_ALICE}@")
+    assert _UUID not in ws_uri
     assert "type=ws" in ws_uri
     assert "type=xhttp" not in ws_uri
     assert "alpn=http%2F1.1" in ws_uri
@@ -419,10 +502,11 @@ def test_xray_cdn_uris_and_mihomo_follow_transport() -> None:
             allowed_tokens=cloudfront.subscription_config.allowed_tokens, nodes=()
         ),
     )
-    assert "@sub.example.com:443" in build_xray_cdn_uri(cloudfront_default)
+    assert "@sub.example.com:443" in build_xray_cdn_uri(cloudfront_default, uuid=_UUID_ALICE)
 
     cloudflare = _state("reality-cloudflare")
-    xhttp_uri = build_xray_cdn_uri(cloudflare)
+    xhttp_uri = build_xray_cdn_uri(cloudflare, uuid=_UUID_BOB)
+    assert xhttp_uri.startswith(f"vless://{_UUID_BOB}@")
     assert list(_uri_query(xhttp_uri)) == [
         "encryption",
         "security",
@@ -452,15 +536,19 @@ def test_xray_cdn_uris_and_mihomo_follow_transport() -> None:
     assert extra["xmux"]["hMaxRequestTimes"] == "400-800"
     assert extra["xmux"]["hMaxReusableSecs"] == "900-1800"
 
-    assert "#direct-node" in build_xray_reality_uri(cloudfront)
+    reality_uri = build_xray_reality_uri(cloudfront, uuid=_UUID_ALICE)
+    assert "#direct-node" in reality_uri
+    assert reality_uri.startswith(f"vless://{_UUID_ALICE}@direct.example.com:443")
 
-    ws_yaml = build_mihomo_xray_cdn_yaml(cloudfront)
+    ws_yaml = build_mihomo_xray_cdn_yaml(cloudfront, uuid=_UUID_ALICE)
+    assert f'    uuid: "{_UUID_ALICE}"' in ws_yaml
     assert "    network: ws" in ws_yaml
     assert "    ws-opts:" in ws_yaml
     assert "      - http/1.1" in ws_yaml
     assert "v2ray-http-upgrade" not in ws_yaml
     assert '    server: "edge.example.com"' in ws_yaml
-    xhttp_yaml = build_mihomo_xray_cdn_yaml(cloudflare)
+    xhttp_yaml = build_mihomo_xray_cdn_yaml(cloudflare, uuid=_UUID_BOB)
+    assert f'    uuid: "{_UUID_BOB}"' in xhttp_yaml
     assert "    network: xhttp" in xhttp_yaml
     assert "    alpn:" in xhttp_yaml
     assert "      - h2" in xhttp_yaml
@@ -476,7 +564,8 @@ def test_xray_cdn_uris_and_mihomo_follow_transport() -> None:
         assert setting in xhttp_yaml
     assert "v2ray-http-upgrade" not in xhttp_yaml
     # 直连节点必须显式声明 X25519MLKEM768：Xray 25+ 的 x25519 密钥族默认走混合握手。
-    reality_yaml = build_mihomo_xray_reality_yaml(cloudflare)
+    reality_yaml = build_mihomo_xray_reality_yaml(cloudflare, uuid=_UUID_BOB)
+    assert f'    uuid: "{_UUID_BOB}"' in reality_yaml
     assert "      support-x25519mlkem768: true" in reality_yaml
 
 
@@ -530,6 +619,21 @@ def test_caddyfile_full_matrix(protocol: str, blocked: bool, subscription_ok: bo
     assert "handle @easy_x_camo_favicon {" in content
     assert "handle @easy_x_camo_bad_method {" in content
     assert "!({query.token} in [" in content
+    # 订阅按户分发的全部边界：Token→用户目录的 map + 唯一 per-user root。旧的平铺
+    # `root * <subscription_dir>` 已经从产物里彻底删除（它会把订阅根目录交给任何 Token）。
+    assert f"root * {_caddy_paths().subscription_dir}\n" not in content
+    per_user_root = f"root * {_caddy_paths().subscription_dir}/users/{{easy_x_sub_user}}\n"
+    if subscription_ok:
+        assert "map {query.token} {easy_x_sub_user} {" in content
+        assert "default @invalid" in content
+        assert content.count(per_user_root) == 1
+        assert f"\t{_TOKEN_ALICE} alice\n" in content
+        assert f"\t{_TOKEN_BOB} bob\n" in content
+    else:
+        # 不可用态整块 503：map 与 per-user root 一行都不能有，否则 503 之外还能读到产物。
+        assert "map {query.token}" not in content
+        assert "default @invalid" not in content
+        assert per_user_root not in content
     if subscription_ok:
         # 客户端显示的订阅名取自下载名，不带 .yaml 后缀；产物文件名不受影响
         assert f'attachment; filename={state.sub_download_name}"' in content
@@ -694,6 +798,112 @@ def test_validate_caddyfile_rejects_a_disabled_token_guard() -> None:
     backdoor = content.replace(f"'{_TOKEN_BOB}']", f"'{_TOKEN_BOB}','backdoor-token']")
     with pytest.raises(ConfigError, match="订阅鉴权守卫"):
         validate_caddyfile(backdoor, state=state)
+
+
+@pytest.mark.parametrize("explicit_paths", [True, False], ids=["with-paths", "without-paths"])
+def test_validate_caddyfile_rejects_a_tampered_user_map_and_root(explicit_paths: bool) -> None:
+    """Token→用户目录的 map 与唯一 per-user root 是订阅按户分发的全部边界。
+
+    `paths=` 传入时 per-user root 逐字比对到 `subscription_dir`，不传时只校验它收在
+    `/users/{easy_x_sub_user}`：两种调用形态都必须拒收同一份篡改。
+    """
+    state = _state("reality-cloudflare")
+    paths = _caddy_paths()
+    per_user_root = f"root * {paths.subscription_dir}/users/{{easy_x_sub_user}}"
+    content = render_caddyfile(state, paths)
+
+    if explicit_paths:
+
+        def validate(text: str) -> None:
+            validate_caddyfile(text, state=state, paths=paths)
+    else:
+
+        def validate(text: str) -> None:
+            validate_caddyfile(text, state=state)
+
+    validate(content)
+    body = "\t\t\t\t\t"
+    map_row = f"{body}\t{_TOKEN_ALICE} alice"
+    assert content.count(map_row) == 1
+    assert content.count(f"{body}\tdefault @invalid") == 1
+    assert content.count(f"{body}{per_user_root}") == 1
+
+    def swapped_user(text: str) -> str:
+        return text.replace(map_row, f"{body}\t{_TOKEN_ALICE} bob")
+
+    def extra_map_row(text: str) -> str:
+        return text.replace(map_row, f"{map_row}\n{body}\tbackdoor-token bob")
+
+    def dropped_default(text: str) -> str:
+        return text.replace(f"{body}\tdefault @invalid\n", "")
+
+    def flattened_root(text: str) -> str:
+        return text.replace(f"{body}{per_user_root}\n", f"{body}root * {paths.subscription_dir}\n")
+
+    def root_after_file_server(text: str) -> str:
+        lines = text.splitlines(keepends=True)
+        root_at = next(index for index, line in enumerate(lines) if line.strip() == per_user_root)
+        root_line = lines[root_at]
+        rest = lines[:root_at] + lines[root_at + 1 :]
+        file_at = next(
+            index
+            for index, line in enumerate(rest)
+            if index >= root_at and line.strip() == "file_server"
+        )
+        return "".join([*rest[: file_at + 1], root_line, *rest[file_at + 1 :]])
+
+    def map_after_root(text: str) -> str:
+        lines = text.splitlines(keepends=True)
+        start = next(
+            index
+            for index, line in enumerate(lines)
+            if line.strip() == "map {query.token} {easy_x_sub_user} {"
+        )
+        end = next(index for index in range(start + 1, len(lines)) if lines[index].strip() == "}")
+        map_block = lines[start : end + 1]
+        rest = lines[:start] + lines[end + 1 :]
+        root_at = next(index for index, line in enumerate(rest) if line.strip() == per_user_root)
+        return "".join([*rest[: root_at + 1], *map_block, *rest[root_at + 1 :]])
+
+    cases: list[tuple[str, Callable[[str], str], str]] = [
+        ("map 把 Token 映射到别人目录", swapped_user, "订阅 map 的映射行必须逐字等于"),
+        ("map 多一个后门 Token", extra_map_row, "订阅 map 的映射行必须逐字等于"),
+        ("map 少了 default @invalid", dropped_default, "订阅 map 的映射行必须逐字等于"),
+        ("root 换回平铺订阅目录", flattened_root, "订阅 per-user root 必须逐字指向"),
+        ("root 挪到 file_server 之后", root_after_file_server, "必须排在 403 与 file_server 之前"),
+        ("map 挪到 root 之后", map_after_root, "必须排在 403 与 file_server 之前"),
+    ]
+    for label, mutate, expected in cases:
+        mutated = mutate(content)
+        assert mutated != content, f"篡改 {label} 未生效"
+        with pytest.raises(ConfigError, match=re.escape(expected)):
+            validate(mutated)
+    # 循环改的都是副本，基准产物仍逐字等于重新渲染的结果。
+    assert content == render_caddyfile(state, paths)
+
+
+def test_validate_caddyfile_rejects_a_map_and_root_in_the_unavailable_state() -> None:
+    """`subscription_ok=False` 必须整块 503：带上 map/root 就能在 503 之外读到订阅产物。"""
+    state = _state("reality-cloudflare")
+    paths = _caddy_paths()
+    content = render_caddyfile(state, paths, subscription_ok=False)
+    validate_caddyfile(content, state=state, subscription_ok=False, paths=paths)
+    assert "map {query.token}" not in content
+    assert "/users/{easy_x_sub_user}" not in content
+    lines = content.splitlines(keepends=True)
+    insert_at = next(index for index, line in enumerate(lines) if line.strip() == "respond 503")
+    body = "\t\t\t\t\t"
+    rogue = [
+        f"{body}map {{query.token}} {{easy_x_sub_user}} {{\n",
+        f"{body}\t{_TOKEN_ALICE} alice\n",
+        f"{body}\tdefault @invalid\n",
+        f"{body}}}\n",
+        f"{body}root * {paths.subscription_dir}/users/{{easy_x_sub_user}}\n",
+    ]
+    mutated = "".join([*lines[:insert_at], *rogue, *lines[insert_at:]])
+    assert "respond 503" in mutated
+    with pytest.raises(ConfigError, match="订阅不可用态"):
+        validate_caddyfile(mutated, state=state, subscription_ok=False, paths=paths)
 
 
 def test_validate_caddyfile_rejects_a_duplicate_origin_guard_handle() -> None:
@@ -929,6 +1139,35 @@ def test_caddyfile_parse_matrix(
     assert nodes[0].label == "" and nodes[0].lineno == 1
     assert all(node.children for node in nodes)
     assert all(node.label.startswith("https://") for node in nodes[1:])
+    if deploy_subscription and subscription_ok:
+        _expect_user_map_parse_tree(nodes)
+
+
+def _expect_user_map_parse_tree(nodes: tuple[_CaddyNode, ...]) -> None:
+    """矩阵对 `map` 多参开块、`default @invalid` 子行与占位符 `root` 的解析能力断言。
+
+    `{query.token}`、`{easy_x_sub_user}` 这类占位符留在 token 里，不是块分隔符：开块只由
+    行尾那个独立的 `{` 认定，`map` 的两个参数因此落在同一条 `tokens` 上。
+    """
+
+    def walk(items: tuple[_CaddyNode, ...]) -> Iterator[_CaddyNode]:
+        for node in items:
+            yield node
+            yield from walk(node.children)
+
+    sub = next(node for node in walk(nodes) if node.tokens == ("handle", "@easy_x_sub"))
+    sub_route = next(child for child in sub.children if child.tokens == ("route",))
+    map_node = next(child for child in sub_route.children if child.tokens[:1] == ("map",))
+    assert map_node.tokens == ("map", "{query.token}", "{easy_x_sub_user}")
+    rows = [child.tokens for child in map_node.children]
+    assert rows[-1] == ("default", "@invalid")
+    assert sorted(rows[:-1]) == sorted([(_TOKEN_ALICE, "alice"), (_TOKEN_BOB, "bob")])
+    root_node = next(child for child in sub_route.children if child.tokens[:1] == ("root",))
+    assert root_node.tokens == (
+        "root",
+        "*",
+        f"{_caddy_paths().subscription_dir}/users/{{easy_x_sub_user}}",
+    )
 
 
 def test_parse_caddyfile_reports_unbalanced_braces_with_line_numbers() -> None:
@@ -1126,6 +1365,41 @@ def test_subscription_bundle_has_four_products(protocol: str) -> None:
     assert "proxy-groups:" in mihomo
 
 
+@pytest.mark.parametrize("protocol", _TOPOLOGIES)
+def test_user_subscription_bundles_isolate_each_users_uuid(protocol: str) -> None:
+    """按户渲染：每份产物只带自己的 UUID，串进别人的 UUID 就是把别人的凭据发出去。
+
+    `base64*.txt` 的明文藏在编码串里，所以原文与解码后两面都要扫。
+    """
+    state = _state(protocol)
+    bundles = render_user_subscription_bundles(state, mihomo_template=_template("mihomo.yaml"))
+    uuids = _user_vless_uuids()
+    assert set(bundles) == set(uuids)
+    for username, bundle in bundles.items():
+        assert set(bundle.files) == {
+            "base64.txt",
+            "base64-all.txt",
+            "mihomo.yaml",
+            "mihomo-all.yaml",
+        }
+        own = uuids[username].encode()
+        others = [other.encode() for name, other in uuids.items() if name != username]
+        for name, content in bundle.files.items():
+            surfaces = [content]
+            if name.startswith("base64"):
+                surfaces.append(base64.b64decode(content.strip()))
+            assert any(own in surface for surface in surfaces), f"{name} 缺少本用户的 UUID"
+            assert not any(other in surface for other in others for surface in surfaces), (
+                f"{name} 泄露了其他用户的 UUID"
+            )
+    # 每个用户的产物等于「用他自己的 uuid= 单独渲染一次」那一份。
+    for username, uid in uuids.items():
+        single = render_subscription_bundle(
+            state, mihomo_template=_template("mihomo.yaml"), uuid=uid
+        )
+        assert dict(bundles[username].files) == dict(single.files)
+
+
 def test_subscription_base64_order_and_external_contract() -> None:
     bundle = _bundle("reality-cloudfront")
     raw = bundle.files["base64.txt"]
@@ -1166,7 +1440,9 @@ def test_subscription_base64_order_and_external_contract() -> None:
 def test_fixed_edge_node_names_do_not_repeat_a_provider_token() -> None:
     # 前缀常被写成「🇺🇸AWS」这类带厂商标记的名字：标签不应再叠一次 AWS/CF。
     state = replace(_state("reality-cloudfront"), cf_node_prefix="🇺🇸AWS")
-    bundle = render_subscription_bundle(state, mihomo_template=_template("mihomo.yaml"))
+    bundle = render_subscription_bundle(
+        state, mihomo_template=_template("mihomo.yaml"), uuid=_UUID_ALICE
+    )
     mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
     groups = mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
     auto_group = groups.split('- name: "🇺🇸AWS-自动选优"', 1)[1]
@@ -1323,7 +1599,7 @@ def test_subscription_cdn_modes_render_the_fixed_edge_pool(
         subscription_config=replace(base_state.subscription_config, cdn_group_name=custom_base),
     )
     custom_bundle = render_subscription_bundle(
-        custom_state, mihomo_template=_template("mihomo.yaml")
+        custom_state, mihomo_template=_template("mihomo.yaml"), uuid=_UUID_ALICE
     )
     custom_mihomo = custom_bundle.files["mihomo.yaml"].decode("utf-8")
     custom_groups = custom_mihomo.split("proxy-groups:", 1)[1].split("\nrule-providers:", 1)[0]
@@ -1341,7 +1617,9 @@ def test_subscription_normalizes_a_type_suffixed_cdn_group_name() -> None:
         base_state,
         subscription_config=replace(base_state.subscription_config, cdn_group_name="🇺🇸AWS-Auto"),
     )
-    bundle = render_subscription_bundle(state, mihomo_template=_template("mihomo.yaml"))
+    bundle = render_subscription_bundle(
+        state, mihomo_template=_template("mihomo.yaml"), uuid=_UUID_ALICE
+    )
     mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
     assert '    - name: "🇺🇸AWS-自动选优"' in mihomo
     assert "🇺🇸AWS-Auto" not in mihomo
@@ -1496,22 +1774,29 @@ def test_subscription_rejects_broken_templates() -> None:
         render_subscription_bundle(
             _state("reality-cloudfront"),
             mihomo_template=template.replace("# EASY_X_PROXY_GROUP", ""),
+            uuid=_UUID_ALICE,
         )
     duplicated = template.replace(
         "# EASY_X_PROXY_GROUP", "# EASY_X_PROXY_GROUP\n# EASY_X_PROXY_GROUP"
     )
     with pytest.raises(ConfigError):
-        render_subscription_bundle(_state("reality-cloudfront"), mihomo_template=duplicated)
+        render_subscription_bundle(
+            _state("reality-cloudfront"), mihomo_template=duplicated, uuid=_UUID_ALICE
+        )
 
 
 def test_subscription_rejects_secret_leaks() -> None:
     polluted = _template("mihomo.yaml") + f"\n# {_ORIGIN_SECRET}\n"
     with pytest.raises(ConfigError) as error:
-        render_subscription_bundle(_state("reality-cloudfront"), mihomo_template=polluted)
+        render_subscription_bundle(
+            _state("reality-cloudfront"), mihomo_template=polluted, uuid=_UUID_ALICE
+        )
     assert _ORIGIN_SECRET not in str(error.value)
     leaked_reality = _template("mihomo.yaml") + f"\n# {_REALITY_PRIVATE_KEY}\n"
     with pytest.raises(ConfigError):
-        render_subscription_bundle(_state("reality-cloudflare"), mihomo_template=leaked_reality)
+        render_subscription_bundle(
+            _state("reality-cloudflare"), mihomo_template=leaked_reality, uuid=_UUID_ALICE
+        )
 
 
 @pytest.mark.parametrize(
@@ -1619,11 +1904,12 @@ def test_local_mihomo_nodes_carry_the_full_shared_schema(protocol: str) -> None:
     spec = get_topology(protocol)
     blocks: list[str] = []
     if spec.direct_reality:
-        blocks.append(build_mihomo_xray_reality_yaml(state))
+        blocks.append(build_mihomo_xray_reality_yaml(state, uuid=_UUID_ALICE))
     if spec.cdn_provider != "none":
-        blocks.append(build_mihomo_xray_cdn_yaml(state))
+        blocks.append(build_mihomo_xray_cdn_yaml(state, uuid=_UUID_ALICE))
     assert blocks
     for block in blocks:
+        assert f'    uuid: "{_UUID_ALICE}"' in block
         assert "    network: " in block
         assert "    skip-cert-verify: false" in block
         assert "    ip-version: ipv4" in block
@@ -1632,12 +1918,15 @@ def test_local_mihomo_nodes_carry_the_full_shared_schema(protocol: str) -> None:
 def test_no_cdn_topology_has_no_cdn_products() -> None:
     state = _state("reality")
     with pytest.raises(ConfigError):
-        build_xray_cdn_uri(state)
+        build_xray_cdn_uri(state, uuid=_UUID_ALICE)
     with pytest.raises(ConfigError):
-        build_mihomo_xray_cdn_yaml(state)
+        build_mihomo_xray_cdn_yaml(state, uuid=_UUID_ALICE)
     bundle = _bundle("reality")
     decoded = base64.b64decode(bundle.files["base64.txt"]).decode("utf-8").splitlines()
     assert [uri.split("#", 1)[1] for uri in decoded][:2] == ["direct-node", "reality-ext"]
+    # 本机直连节点带 alice 的专属 UUID，外部聚合节点仍用各自的 node.uuid。
+    assert decoded[0].startswith(f"vless://{_UUID_ALICE}@direct.example.com:443?")
+    assert decoded[1].startswith(f"vless://{_UUID}@r.example.com:443?")
     mihomo = bundle.files["mihomo.yaml"].decode("utf-8")
     assert '  - name: "edge"' not in mihomo
     config = render_xray_server_config(state)
@@ -1668,7 +1957,9 @@ def test_subscription_rejects_a_secret_hidden_in_the_base64_product() -> None:
         ),
     )
     with pytest.raises(ConfigError):
-        render_subscription_bundle(polluted, mihomo_template=_template("mihomo.yaml"))
+        render_subscription_bundle(
+            polluted, mihomo_template=_template("mihomo.yaml"), uuid=_UUID_ALICE
+        )
 
 
 def test_reality_cloudflare_xray_server_uris_subscription_and_caddy() -> None:
@@ -1686,13 +1977,17 @@ def test_reality_cloudflare_xray_server_uris_subscription_and_caddy() -> None:
     validate_xray_server_config(
         render_xray_server_config(state, blocked=True), state=state, spec=spec, blocked=True
     )
-    assert "security=reality" in build_xray_reality_uri(state)
-    cdn_uri = build_xray_cdn_uri(state)
+    assert "security=reality" in build_xray_reality_uri(state, uuid=_UUID_ALICE)
+    cdn_uri = build_xray_cdn_uri(state, uuid=_UUID_ALICE)
     assert "type=xhttp" in cdn_uri and "alpn=h2" in cdn_uri
-    assert "      support-x25519mlkem768: true" in build_mihomo_xray_reality_yaml(state)
-    cdn_yaml = build_mihomo_xray_cdn_yaml(state)
+    assert "      support-x25519mlkem768: true" in build_mihomo_xray_reality_yaml(
+        state, uuid=_UUID_ALICE
+    )
+    cdn_yaml = build_mihomo_xray_cdn_yaml(state, uuid=_UUID_ALICE)
     assert "    network: xhttp" in cdn_yaml and "      - h2" in cdn_yaml
-    bundle = render_subscription_bundle(state, mihomo_template=_template("mihomo.yaml"))
+    bundle = render_subscription_bundle(
+        state, mihomo_template=_template("mihomo.yaml"), uuid=_UUID_ALICE
+    )
     assert set(bundle.files) == {
         "base64.txt",
         "base64-all.txt",
@@ -1914,7 +2209,8 @@ def test_validate_xray_server_config_rejects_top_level_and_inbound_extras() -> N
             "destOverride": ["http", "tls"],
         }
 
-    def client_extra_key(config: dict[str, object]) -> None:
+    def foreign_client_email(config: dict[str, object]) -> None:
+        # clients[].email 就是 `user>>><email>` 统计器的键：换成外部邮箱，计数器不再记到用户上。
         clients = _mapping(_inbound(config, "vless-reality-in")["settings"])["clients"]
         assert isinstance(clients, list)
         clients[0]["email"] = "ops@example.com"
@@ -1922,7 +2218,95 @@ def test_validate_xray_server_config_rejects_top_level_and_inbound_extras() -> N
     cases: list[tuple[str, Callable[[dict[str, object]], None], str]] = [
         ("顶层 reverse", top_level_reverse, "reverse"),
         ("入站 sniffing", inbound_sniffing, "sniffing"),
-        ("clients[0] 多一个键", client_extra_key, "clients[0]"),
+        ("clients[0].email 换成外部邮箱", foreign_client_email, "每用户客户端清单"),
+    ]
+    for label, mutate, expected in cases:
+        config = copy.deepcopy(pristine)
+        mutate(config)
+        assert json.dumps(config, sort_keys=True) != json.dumps(pristine, sort_keys=True), (
+            f"篡改 {label} 未生效"
+        )
+        with pytest.raises(ConfigError, match=re.escape(expected)):
+            validate_xray_server_config(config, state=state, spec=spec)
+    assert pristine == render_xray_server_config(state)
+
+
+def test_validate_xray_server_config_rejects_stats_policy_api_and_client_tampering() -> None:
+    """统计面三块与每用户 clients[] 都是闭集：错一个开关就少记一半流量或换来本机写权限。"""
+    state = _state("reality-cloudflare")
+    spec = get_topology(state.protocol)
+    pristine = render_xray_server_config(state)
+    validate_xray_server_config(pristine, state=state, spec=spec)
+
+    def stats_not_empty(config: dict[str, object]) -> None:
+        config["stats"] = {"enabled": True}
+
+    def uplink_switch_off(config: dict[str, object]) -> None:
+        levels = _mapping(_mapping(config["policy"])["levels"])
+        _mapping(levels["0"])["statsUserUplink"] = False
+
+    def policy_extra_block(config: dict[str, object]) -> None:
+        _mapping(config["policy"])["system"] = {"statsInboundUplink": True}
+
+    def policy_extra_level(config: dict[str, object]) -> None:
+        levels = _mapping(_mapping(config["policy"])["levels"])
+        levels["1"] = {"statsUserUplink": True, "statsUserDownlink": True}
+
+    def api_listen_outside_loopback(config: dict[str, object]) -> None:
+        _mapping(config["api"])["listen"] = "0.0.0.0:10085"
+
+    def api_adds_handler_service(config: dict[str, object]) -> None:
+        _mapping(config["api"])["services"] = ["StatsService", "HandlerService"]
+
+    def reality_client_level(config: dict[str, object]) -> None:
+        settings = _mapping(_inbound(config, "vless-reality-in")["settings"])
+        clients = settings["clients"]
+        assert isinstance(clients, list)
+        clients[0]["level"] = 0
+
+    def reality_duplicate_email(config: dict[str, object]) -> None:
+        settings = _mapping(_inbound(config, "vless-reality-in")["settings"])
+        clients = settings["clients"]
+        assert isinstance(clients, list)
+        clients[1]["email"] = "alice"
+
+    def reality_duplicate_uuid(config: dict[str, object]) -> None:
+        settings = _mapping(_inbound(config, "vless-reality-in")["settings"])
+        clients = settings["clients"]
+        assert isinstance(clients, list)
+        clients[1]["id"] = _UUID_ALICE
+
+    def reality_missing_user(config: dict[str, object]) -> None:
+        settings = _mapping(_inbound(config, "vless-reality-in")["settings"])
+        clients = settings["clients"]
+        assert isinstance(clients, list)
+        clients.pop()
+
+    def cdn_missing_user(config: dict[str, object]) -> None:
+        settings = _mapping(_inbound(config, "vless-cdn-in")["settings"])
+        clients = settings["clients"]
+        assert isinstance(clients, list)
+        clients.pop()
+
+    def cdn_client_level(config: dict[str, object]) -> None:
+        settings = _mapping(_inbound(config, "vless-cdn-in")["settings"])
+        clients = settings["clients"]
+        assert isinstance(clients, list)
+        clients[0]["level"] = 0
+
+    cases: list[tuple[str, Callable[[dict[str, object]], None], str]] = [
+        ("stats 非空", stats_not_empty, "stats 必须是空对象"),
+        ("policy.levels.0 关掉上行计数", uplink_switch_off, "policy.levels.0"),
+        ("policy 多一个顶层块", policy_extra_block, "policy 只能有 levels"),
+        ("policy.levels 多一个档位", policy_extra_level, "policy.levels 只能有 level 0"),
+        ("api.listen 挪出回环", api_listen_outside_loopback, "Xray api 必须逐字是"),
+        ("api.services 加 HandlerService", api_adds_handler_service, "Xray api 必须逐字是"),
+        ("Reality clients[0] 加 level", reality_client_level, "每用户客户端清单"),
+        ("Reality clients 重复 email", reality_duplicate_email, "每用户客户端清单"),
+        ("Reality clients 重复 UUID", reality_duplicate_uuid, "每用户客户端清单"),
+        ("Reality clients 少一个用户", reality_missing_user, "每用户客户端清单"),
+        ("CDN clients 少一个用户", cdn_missing_user, "每用户客户端清单"),
+        ("CDN clients[0] 加 level", cdn_client_level, "每用户客户端清单"),
     ]
     for label, mutate, expected in cases:
         config = copy.deepcopy(pristine)
@@ -2000,7 +2384,9 @@ def test_ruleset_mirror_segment_is_derived_from_the_owner_token() -> None:
     segment = ruleset_mirror_segment(state.owner_token.reveal())
     for candidate in (state, changed):
         text = (
-            render_subscription_bundle(candidate, mihomo_template=_template("mihomo.yaml"))
+            render_subscription_bundle(
+                candidate, mihomo_template=_template("mihomo.yaml"), uuid=_UUID_ALICE
+            )
             .files["mihomo.yaml"]
             .decode("utf-8")
         )

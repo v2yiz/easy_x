@@ -1,7 +1,8 @@
 """Shared workflow steps: DNS, CloudFront, UFW 443 convergence, Caddy reload, probe LOG."""
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from easy_x.adapters._common import failure_message
@@ -10,10 +11,11 @@ from easy_x.domain.constants import CLOUDFLARE_ORIGIN_IPV4_CIDRS, PORT_PUBLIC_HT
 from easy_x.domain.errors import (
     CloudApiError,
     ConfigError,
+    EasyXError,
     ExternalCommandError,
     StateError,
 )
-from easy_x.domain.models import SecretStr
+from easy_x.domain.models import SecretStr, State
 from easy_x.domain.topology import ProtocolId, get_topology
 from easy_x.domain.validators import matches_domain_scope
 from easy_x.ports.cloud import CloudFrontDistribution, DnsRecord
@@ -185,6 +187,28 @@ def ensure_probe_log_ready(container: ServiceContainer) -> None:
     """Install the GFW probe LOG rule together with its boot-time unit."""
     container.probe_log.install()
     install_probe_log_unit(container)
+
+
+@contextmanager
+def rollback_proxy_config_on_error(container: ServiceContainer, state: State) -> Iterator[None]:
+    """Put the previous proxy config back when the guarded switch fails halfway.
+
+    快照在进入时读：`xray/config.json` 一旦被新的多用户配置覆盖，后续重启或订阅发布
+    任一失败都必须把 Xray 侧拉回上一次可用配置，调用方随原始异常抛出并保持
+    `state.json` 为 pending 供重试。
+    """
+    path = container.proxy_config_path(state)
+    snapshot = container.fs.read_bytes(path) if container.fs.exists(path) else None
+    try:
+        yield
+    except BaseException:
+        if snapshot is None:
+            container.fs.remove(path)
+        else:
+            container.fs.write_atomic(path, snapshot, mode=0o600)
+            with suppress(EasyXError):
+                container.systemd.reload_or_restart(container.proxy_unit(state))
+        raise
 
 
 def reload_caddy(container: ServiceContainer) -> None:

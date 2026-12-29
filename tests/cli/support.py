@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from easy_x.adapters.core_installer import ArchName, CoreInstallResult, CoreName
 from easy_x.adapters.fs import AtomicFileStore
@@ -74,6 +75,11 @@ _REALITY_PUBLIC_KEY = "B" * 43
 _ORIGIN_SECRET = "origin-secret-qzxef-7"
 
 _VLESS_UUID = "0f0e0d0c-0b0a-4909-8807-060504030201"
+
+# 每用户专属 UUID：与 `_VLESS_UUID`（旧共享 UUID）逐字不同，便于断言按户渲染没串号。
+_UUID_ALICE = "1d4a1f60-9c2b-4f7a-8e3d-5b6c7d8e9f01"
+
+_UUID_OWNER = "2e5b2a71-ad3c-4b8b-9f4e-6c7d8e9f0a12"
 
 _XRAY_KEYPAIR_STDOUT = f"PrivateKey: {_REALITY_PRIVATE_KEY}\nPassword: {_REALITY_PUBLIC_KEY}\n"
 
@@ -175,13 +181,23 @@ class _Store:
     def chmod(self, path: Path, mode: int) -> None:
         self._real.chmod(path, mode)
 
+    def list_dir(self, path: Path) -> tuple[str, ...]:
+        # 虚拟路径表里的伪文件不在真实磁盘上，枚举时按直接子项一并计入。
+        names = set(self._real.list_dir(path))
+        names.update(entry.name for entry in self.virtual if entry.parent == path)
+        return tuple(sorted(names))
+
 
 class _Runner:
     """CommandRunner double answering the host commands the CLI reaches."""
 
     def __init__(self, calls: _Calls) -> None:
         self._calls = calls
-        self.listen_ports: set[int] = {443, 9443, 10086}
+        self.listen_ports: set[int] = {443, 9443, 10085, 10086}
+        # Xray 单元的 InvocationID：同一进程内不变，重启后换成新值。
+        self.invocation_id = "inv-1"
+        # `xray api statsquery` 的每用户累计计数器：email → (uplink, downlink)。
+        self.user_counters: dict[str, tuple[int, int]] = {}
         # ``ss -ltnpH`` 里属于 sshd 自己的端口；未列出的监听端口算“其它服务”。
         self.sshd_owned_ports: set[int] = set()
         self.sshd_ports: tuple[int, ...] = (22,)
@@ -238,9 +254,22 @@ class _Runner:
             return CommandResult(0, self.lsblk_stdout, "")
         if args[:3] == ("systemctl", "list-jobs", "--no-legend"):
             return CommandResult(self.reboot_jobs_returncode, self.reboot_jobs, "")
+        if args[:4] == ("systemctl", "show", "-p", "InvocationID"):
+            return CommandResult(0, f"{self.invocation_id}\n", "")
         if args[1:] == ("x25519",):
             return CommandResult(0, _XRAY_KEYPAIR_STDOUT, "")
+        if Path(args[0]).name == "xray" and args[1:3] == ("api", "statsquery"):
+            return CommandResult(0, self._statsquery_document(), "")
         return CommandResult(0, "", "")
+
+    def _statsquery_document(self) -> str:
+        """``xray api statsquery`` 的 JSON：每个用户上下行各一条累计计数器。"""
+        stat = [
+            {"name": f"user>>>{email}>>>traffic>>>{direction}", "value": str(value)}
+            for email, counters in sorted(self.user_counters.items())
+            for direction, value in zip(("uplink", "downlink"), counters, strict=True)
+        ]
+        return json.dumps({"stat": stat})
 
 
 class _Systemd:
@@ -876,8 +905,12 @@ class _Certbot:
 class _Http:
     """HttpClient double serving the local acceptance probes the workflows issue."""
 
-    def __init__(self, camouflage_dir: Path) -> None:
-        self._index = camouflage_dir / "index.html"
+    # 与 renderers/caddy.py 渲染出的订阅路由同形：Token → 用户名的小写映射块。
+    _SUB_MAP_HEADER = "map {query.token} {easy_x_sub_user} {"
+
+    def __init__(self, paths: PathLayout) -> None:
+        self._paths = paths
+        self._index = paths.camouflage_dir / "index.html"
         self.public_probe_status = 403
         # 未部署订阅时 /subscribe 与未知路径一样 404，验收探针会据此断言端点已关闭。
         self.subscribe_closed = False
@@ -896,12 +929,49 @@ class _Http:
         if "subscribe?token=" in url:
             if self.subscribe_closed:
                 return HttpResponse(status=404, headers={}, body=b"")
+            bundle = self._published_bundle(url)
+            if bundle is not None:
+                return HttpResponse(
+                    status=200,
+                    headers={"Content-Type": "application/octet-stream"},
+                    body=bundle,
+                    final_url=url,
+                )
             status = 403 if resolve_ip is not None else self.public_probe_status
             return HttpResponse(status=status, headers={"X-Robots-Tag": "noindex"}, body=b"")
         if "__easy_x_404_check__" in url:
             return HttpResponse(status=404, headers={}, body=b"")
         payload = self._index.read_bytes() if self._index.exists() else b""
         return HttpResponse(status=200, headers={}, body=payload)
+
+    def _published_bundle(self, url: str) -> bytes | None:
+        """The per-user bundle the published Caddy `map` routes this query token to."""
+        token = parse_qs(urlparse(url).query).get("token", [""])[0]
+        username = self._token_usernames().get(token)
+        if username is None:
+            return None
+        bundle = self._paths.user_subscriptions_dir / username / "base64.txt"
+        return bundle.read_bytes() if bundle.is_file() else None
+
+    def _token_usernames(self) -> dict[str, str]:
+        """``map {query.token} {easy_x_sub_user}`` of the Caddyfile Caddy is serving."""
+        caddyfile = self._paths.caddy_config
+        if not caddyfile.exists():
+            return {}
+        lines = caddyfile.read_text(encoding="utf-8").splitlines()
+        opened = next(
+            (index for index, line in enumerate(lines) if self._SUB_MAP_HEADER in line), None
+        )
+        if opened is None:
+            return {}
+        entries: dict[str, str] = {}
+        for line in lines[opened + 1 :]:
+            fields = line.split()
+            if fields == ["}"]:
+                break
+            if len(fields) == 2 and fields[0] != "default":
+                entries[fields[0]] = fields[1]
+        return entries
 
 
 class _Host:
@@ -939,7 +1009,7 @@ class _Host:
                 not_after_utc=datetime(2027, 1, 1, tzinfo=timezone.utc),
                 sha256_fingerprint="ab" * 32,
             )
-        self.http = _Http(self.paths.camouflage_dir)
+        self.http = _Http(self.paths)
         self.state_store = StateStore(self.fs, self.paths)
         base = ServiceContainer.from_ports(
             paths=self.paths,
@@ -1012,6 +1082,11 @@ def _subscription_config() -> SubscriptionConfig:
     )
 
 
+def _user_vless_uuids() -> dict[str, str]:
+    """每用户 UUID 表：键集与 `_subscription_config()` 的 allowedTokens 逐字一致。"""
+    return {"alice": _UUID_ALICE, "owner": _UUID_OWNER}
+
+
 def _cloudfront_state() -> State:
     return State(
         schema_version=STATE_SCHEMA_VERSION,
@@ -1028,6 +1103,7 @@ def _cloudfront_state() -> State:
         cf_node_domain="node.example.com",
         cf_node_prefix="edge",
         vless_uuid=_VLESS_UUID,
+        user_vless_uuids=_user_vless_uuids(),
         vless_path="/edge",
         direct_domain="direct.example.com",
         direct_node_name="direct-edge",
@@ -1060,6 +1136,7 @@ def _reality_cloudflare_state() -> State:
         cf_node_domain="node.example.com",
         cf_node_prefix="edge",
         vless_uuid=_VLESS_UUID,
+        user_vless_uuids=_user_vless_uuids(),
         vless_path="/edge",
         direct_domain="direct.example.com",
         direct_node_name="direct-edge",
@@ -1089,6 +1166,7 @@ def _state_for_protocol(protocol: ProtocolId) -> State:
         "scheduled_reboot_enabled": False,
         "deploy_subscription": True,
         "vless_uuid": _VLESS_UUID,
+        "user_vless_uuids": _user_vless_uuids(),
         "vless_path": "/edge",
     }
     if spec.cdn_provider != "none":

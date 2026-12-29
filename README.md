@@ -88,12 +88,14 @@ easy_x show
 | `easy_x install` | 交互式全量部署（模式、域名、凭据、订阅与定时重启） |
 | `easy_x init` | 主机初始化；交互迁移 SSH 端口，或修复端口侧漂移 |
 | `easy_x status` | 查看服务状态、本月 CDN 流量与 Skyline 状态（`--json` 含脱敏配置） |
-| `easy_x show` | 查看订阅链接与节点 URI（别名 `subscription`） |
+| `easy_x show` | 查看订阅链接与按用户列出的节点 URI（别名 `subscription`） |
 | `easy_x apply` | 在本机重建代理、Caddy 与订阅配置（模式 3 支持 `--blocked` / `--unblock`） |
 | `easy_x apply-cloud` | 同步收敛云端 DNS、CDN 与证书资源 |
 | `easy_x edit-sub` | 修改订阅名称、节点名、多用户 Token 与外部聚合节点 |
 | `easy_x renew-cert` | 续期 TLS 证书并重载 Caddy |
 | `easy_x hellogfw` | 分析 443 端口主动探测日志 |
+| `easy_x users-traffic` | 查看按用户流量用量（`--json` 机器可读） |
+| `easy_x user-traffic-sync` | 立即采样并按用户累计流量（60 秒定时器也会调用） |
 | `easy_x refresh-rulesets` | 刷新 7 个 Mihomo 远端规则集镜像（每日定时器也会调用） |
 | `easy_x upgrade` | 更新 easy_x 代码与启动器（`--ref` 可锁定分支或标签） |
 | `easy_x update-core` | 更新 Xray-Core（最新稳定版，可用 `--xray-version` 指定）与锁定版 Caddy `2.11.9` 并重启 |
@@ -104,6 +106,7 @@ easy_x show
 - **单端口复用**：业务入口统一收敛在 TCP `443`（模式 2 仅对 Cloudflare IPv4 回源段放行），承载代理、CDN 回源、订阅与伪装站分流。
 - **源站保护**：模式 2/3/4 通过 `X-Easy-X-Origin-Key` 校验回源请求（模式 2 叠加 Cloudflare 回源段 UFW 白名单），其余流量展示伪装站；全模式集成 UFW、Fail2ban 与内网 SSRF 阻断。
 - **流量熔断**：模式 3 内置 `100 GiB`（约 `107.4 GB`）月度下行保护，达阈值自动切换阻断态，次月 UTC 零点自动恢复。
+- **按用户流量计量**：每用户独立 VLESS UUID，Xray 原生用户统计器按用户名累计上下行到本地账本（60 秒采样，`easy_x users-traffic` 查看）；用户侧仅需更新订阅。
 - **探测分析**：自动记录 `443` 端口主动探测日志，可通过 `easy_x hellogfw` 统计分析。
 - **规则集自托管**：Mihomo 订阅的 7 个远端规则集（`geosite-private`、`geosite-apple-cn`、`geosite-cn`、`geosite-ai`、`geosite-google`、`geoip-cn`、`ads-antiad`）镜像到本机同域名的不可预测路径段，由每日定时器自动刷新。
 - **内置去广告**：Mihomo 订阅在 `captive-portal` 等前置规则之后、域名分流之前用 anti-AD 规则集直接 `REJECT` 广告域；与其重叠的旧直连域名已删除。

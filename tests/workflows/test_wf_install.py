@@ -64,14 +64,25 @@ def test_install_every_topology_end_to_end(tmp_path: Path, protocol: ProtocolId)
     assert result.state.tcp_acceleration == "bbr"
     persisted = json.loads(host.paths.state_file.read_text(encoding="utf-8"))
     assert persisted["protocol"] == protocol.value
+    # 单用户（含未部署订阅的单 owner）沿用旧共享 UUID 不轮换，装完即为已迁移态。
+    assert persisted["user_vless_uuids"] == {"alice": result.state.vless_uuid}
     assert State.from_json_dict(persisted).protocol is protocol
     assert host.paths.state_file.stat().st_mode & 0o777 == 0o600
 
     assert host.paths.caddy_config.exists()
     assert host.container.proxy_config_path(result.state).exists()
-    assert len(_subscription_products(host)) == 4
+    assert _subscription_products(host) == [
+        "users/alice/base64-all.txt",
+        "users/alice/base64.txt",
+        "users/alice/mihomo-all.yaml",
+        "users/alice/mihomo.yaml",
+    ]
     assert (host.paths.systemd_dir / "easy_x-caddy.service").exists()
     assert (host.paths.systemd_dir / host.container.proxy_unit(result.state)).exists()
+    # 按用户计量的 60s 同步单元全拓扑安装并启用，漏装等于账本静默停摆。
+    for unit in ("easy_x-user-traffic-sync.service", "easy_x-user-traffic-sync.timer"):
+        assert (host.paths.systemd_dir / unit).exists()
+    assert ("systemctl", "enable", "--now", "easy_x-user-traffic-sync.timer") in host.runner.calls
     if protocol is ProtocolId.REALITY_CLOUDFRONT:
         # 首次触发靠 OnBootSec；只有 OnUnitActiveSec 时该 timer 永不同期（service 从未激活）。
         guard_timer = (host.paths.systemd_dir / "easy_x-cdn-traffic-guard.timer").read_text(
@@ -694,23 +705,20 @@ def test_install_reality_cloudflare_xray_wires_unit_caddy_check(tmp_path: Path) 
     unit_text = unit_file.read_text(encoding="utf-8")
     assert f"{host.paths.xray_bin} run -c {host.paths.xray_config}" in unit_text
     assert _subscription_products(host) == [
-        "base64-all.txt",
-        "base64.txt",
-        "mihomo-all.yaml",
-        "mihomo.yaml",
+        "users/alice/base64-all.txt",
+        "users/alice/base64.txt",
+        "users/alice/mihomo-all.yaml",
+        "users/alice/mihomo.yaml",
     ]
     caddyfile = host.paths.caddy_config.read_text(encoding="utf-8")
     assert "/singbox.json" not in caddyfile
     assert "/singbox-all.json" not in caddyfile
     assert "reverse_proxy h2c://127.0.0.1:10086" in caddyfile
     # 外部聚合节点照旧下发：sing-box 订阅下线不影响它进 Base64/Mihomo。
-    base64_text = base64.b64decode(
-        (host.paths.subscription_dir / "base64.txt").read_bytes()
-    ).decode()
+    alice_dir = host.paths.user_subscriptions_dir / "alice"
+    base64_text = base64.b64decode((alice_dir / "base64.txt").read_bytes()).decode()
     assert "#ext-xhttp" in base64_text
-    assert '- name: "ext-xhttp"' in (host.paths.subscription_dir / "mihomo.yaml").read_text(
-        encoding="utf-8"
-    )
+    assert '- name: "ext-xhttp"' in (alice_dir / "mihomo.yaml").read_text(encoding="utf-8")
     check_calls = [
         call
         for call in host.runner.calls
@@ -761,11 +769,13 @@ def test_apply_local_removes_legacy_singbox_subscription_files(tmp_path: Path) -
     lifecycle.apply_local(host.container)
 
     assert _subscription_products(host) == [
-        "base64-all.txt",
-        "base64.txt",
-        "mihomo-all.yaml",
-        "mihomo.yaml",
+        "users/alice/base64-all.txt",
+        "users/alice/base64.txt",
+        "users/alice/mihomo-all.yaml",
+        "users/alice/mihomo.yaml",
     ]
+    assert not (host.paths.subscription_dir / "singbox.json").exists()
+    assert not (host.paths.subscription_dir / "singbox-all.json").exists()
     assert legacy_unit.exists()
 
 
@@ -849,9 +859,8 @@ def test_first_publish_rollback_restores_the_files_and_leaves_caddy_alone(
     _install(host, ProtocolId.REALITY)
     state = host.state_store.load_state()
     products_before = {
-        path.name: path.read_bytes()
-        for path in host.paths.subscription_dir.iterdir()
-        if path.is_file()
+        name: (host.paths.subscription_dir / name).read_bytes()
+        for name in _subscription_products(host)
     }
     caddy_before = host.paths.caddy_config.read_bytes()
     reloads_before = host.runner.count(str(host.paths.caddy_bin), "reload")
@@ -863,10 +872,10 @@ def test_first_publish_rollback_restores_the_files_and_leaves_caddy_alone(
         publish_subscription_transaction(host.container, state, reload_caddyfile=False)
 
     assert host.paths.caddy_config.read_bytes() == caddy_before
+    assert products_before
     assert {
-        path.name: path.read_bytes()
-        for path in host.paths.subscription_dir.iterdir()
-        if path.is_file()
+        name: (host.paths.subscription_dir / name).read_bytes()
+        for name in _subscription_products(host)
     } == products_before
     assert host.runner.count(str(host.paths.caddy_bin), "reload") == reloads_before
     assert (

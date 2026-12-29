@@ -19,6 +19,7 @@ from easy_x.workflows.container import (
     REBOOT_UNITS,
     RULESET_REFRESH_UNITS,
     TRAFFIC_GUARD_UNITS,
+    USER_TRAFFIC_UNITS,
     ServiceContainer,
 )
 from easy_x.workflows.state_store import StateStore
@@ -136,6 +137,7 @@ def _revert_maintenance_timers(
     warnings: list[tuple[str, str]] = []
     units = (
         *TRAFFIC_GUARD_UNITS,
+        *USER_TRAFFIC_UNITS,
         *REBOOT_UNITS,
         *CERT_RENEW_UNITS,
         *RULESET_REFRESH_UNITS,

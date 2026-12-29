@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from easy_x.domain.constants import (
     PORT_LOCAL_CDN_BACKEND,
     PORT_LOCAL_REALITY_CAMOUFLAGE,
+    PORT_LOCAL_XRAY_API,
     PORT_PUBLIC_HTTPS,
     PRIVATE_IPV4_CIDRS,
     PRIVATE_IPV6_CIDRS,
@@ -15,6 +16,7 @@ from easy_x.domain.constants import (
 from easy_x.domain.errors import ConfigError, ValidationError
 from easy_x.domain.models import SecretStr, State
 from easy_x.domain.topology import TopologySpec, get_topology
+from easy_x.domain.validators import validate_uuid
 from easy_x.renderers._shared import (
     as_mapping,
     as_sequence,
@@ -40,6 +42,12 @@ _XMUX = (
 # 拓扑用 `ws`/`xhttp` 命名 CDN 传输，Xray 的 `streamSettings.method` 叫
 # `websocket`/`xhttp`（`raw`/`websocket` 与旧别名 `tcp`/`ws` 都被 Build() 接受）。
 _CDN_METHODS: Mapping[str, str] = {"xhttp": "xhttp", "ws": "websocket"}
+# 简易模式 API：只挂只读 StatsService，供 `xray api statsquery` 按 email 读用户流量。
+_API_TAG = "api"
+_API_LISTEN = f"127.0.0.1:{PORT_LOCAL_XRAY_API}"
+_STATS_SERVICE = "StatsService"
+# level 0 是入站默认档位：两个用户计数开关都开，`user>>><email>` 计数器才会被累加。
+_LEVEL0_STATS_POLICY = {"statsUserUplink": True, "statsUserDownlink": True}
 
 
 @dataclass(frozen=True)
@@ -140,9 +148,33 @@ def _expect_int(value: object, expected: int, message: str) -> None:
     _expect(type(value) is int and value == expected, message)
 
 
+def resolved_xray_clients(state: State) -> tuple[tuple[str, str], ...]:
+    """Every allowed user's VLESS identity, as ``(email, uuid)`` sorted by username.
+
+    渲染入口对 pending（``user_vless_uuids`` 为空）只在这里 fail-closed 一次：还没跑过
+    ``apply`` 迁移的状态没有每用户 UUID，按旧共享 UUID 渲染会让所有用户共用一个统计器。
+    """
+    uuids = state.user_vless_uuids
+    if not uuids:
+        raise ConfigError("用户流量计量尚未迁移：请先执行 sudo easy_x apply")
+    usernames = sorted(state.subscription_config.allowed_tokens)
+    if set(uuids) != set(usernames):
+        raise ConfigError("每用户 VLESS UUID 映射的用户名集合与订阅 Token 不一致")
+    clients: list[tuple[str, str]] = []
+    for username in usernames:
+        try:
+            clients.append((username, validate_uuid(uuids[username])))
+        except ValidationError as exc:
+            raise ConfigError(f"用户 {username} 的 VLESS UUID 非法") from exc
+    if len({uid for _, uid in clients}) != len(clients):
+        raise ConfigError("每用户 VLESS UUID 必须两两互异：重复值会让两个用户共用一个统计器")
+    return tuple(clients)
+
+
 def render_xray_server_config(state: State, *, blocked: bool = False) -> dict[str, object]:
     """Render the Xray server config (optional Reality 443 + optional CDN 10086)."""
     spec = _topology(state)
+    clients = resolved_xray_clients(state)
     inbounds: list[object] = []
     if spec.direct_reality:
         domain, _, _, short_id = _reality_identity(state)
@@ -156,7 +188,10 @@ def render_xray_server_config(state: State, *, blocked: bool = False) -> dict[st
                 "port": PORT_PUBLIC_HTTPS,
                 "protocol": "vless",
                 "settings": {
-                    "clients": [{"id": state.vless_uuid, "flow": "xtls-rprx-vision"}],
+                    "clients": [
+                        {"id": uid, "flow": "xtls-rprx-vision", "email": email}
+                        for email, uid in clients
+                    ],
                     "decryption": "none",
                 },
                 "streamSettings": {
@@ -186,13 +221,23 @@ def render_xray_server_config(state: State, *, blocked: bool = False) -> dict[st
                 "listen": "127.0.0.1",
                 "port": PORT_LOCAL_CDN_BACKEND,
                 "protocol": "vless",
-                "settings": {"clients": [{"id": state.vless_uuid}], "decryption": "none"},
+                "settings": {
+                    "clients": [{"id": uid, "email": email} for email, uid in clients],
+                    "decryption": "none",
+                },
                 "streamSettings": {"method": method, "security": "none", **options},
             }
         )
     config: dict[str, object] = {
         "log": {"loglevel": _LOG_LEVEL},
         "dns": {"servers": [_DNS_SERVER], "queryStrategy": "UseIPv4"},
+        "stats": {},
+        "policy": {"levels": {"0": dict(_LEVEL0_STATS_POLICY)}},
+        "api": {
+            "tag": _API_TAG,
+            "listen": _API_LISTEN,
+            "services": [_STATS_SERVICE],
+        },
         "inbounds": inbounds,
         "outbounds": [
             {
@@ -225,9 +270,11 @@ def validate_xray_server_config(
     """
     root = as_mapping(config, label="Xray 配置")
     _expect(
-        set(root) == {"log", "dns", "inbounds", "outbounds", "routing"},
-        "Xray 配置顶层只能有 log/dns/inbounds/outbounds/routing：`reverse` 会把本机变成中转"
-        "桥、`api`/`policy` 能在运行期改写路由与出站，都会改变流量走向，必须显式评审才能加",
+        set(root) == {"log", "dns", "stats", "policy", "api", "inbounds", "outbounds", "routing"},
+        "Xray 配置顶层只能有 log/dns/stats/policy/api/inbounds/outbounds/routing：`reverse` "
+        "会把本机变成中转桥、其它未评审顶层块会改写流量走向；`api` 已锁定为只读的 "
+        f"{_STATS_SERVICE}（只含 tag/listen/services 三个键），要挂 HandlerService/"
+        "RoutingService/LoggerService 必须显式评审",
     )
     log = as_mapping(root.get("log"), label="log")
     _expect(set(log) == {"loglevel"}, "Xray log 只能有 loglevel：多出的键不受这份校验约束")
@@ -242,6 +289,39 @@ def validate_xray_server_config(
         "Xray 服务端 dns 必须是单源海外上游 8.8.8.8 且 queryStrategy=UseIPv4：服务端在海外出口"
         "解析目标域名并依赖 ECS 就近调度，换成国内 DoH 会引入污染与跨国延迟；查询策略只发 A 记录，"
         "IPv6 已整条禁用",
+    )
+    stats = root.get("stats")
+    _expect(
+        isinstance(stats, Mapping) and dict(stats) == {},
+        "Xray stats 必须是空对象：统计项的开关与保留策略都写在 policy 里，多出的键会改变计数口径",
+    )
+    policy = as_mapping(root.get("policy"), label="policy")
+    _expect(
+        set(policy) == {"levels"},
+        "Xray policy 只能有 levels：`system` 等键能改写进程级限制，必须显式评审才能加",
+    )
+    levels = as_mapping(policy.get("levels"), label="policy.levels")
+    _expect(
+        set(levels) == {"0"},
+        "Xray policy.levels 只能有 level 0：入站不设 level 时默认就是 0，"
+        "其它档位即使开了计数也统计不到",
+    )
+    level0 = as_mapping(levels.get("0"), label="policy.levels.0")
+    _expect(
+        set(level0) == {"statsUserUplink", "statsUserDownlink"}
+        and all(type(value) is bool and value is True for value in level0.values()),
+        "Xray policy.levels.0 必须逐字是 statsUserUplink=true 与 statsUserDownlink=true："
+        "少一个开关就少记一半流量，换成非布尔值会被 Xray 静默忽略",
+    )
+    api = as_mapping(root.get("api"), label="api")
+    _expect(
+        set(api) == {"tag", "listen", "services"}
+        and api.get("tag") == _API_TAG
+        and api.get("listen") == _API_LISTEN
+        and api.get("services") == [_STATS_SERVICE],
+        f"Xray api 必须逐字是 tag={_API_TAG}、listen={_API_LISTEN}、"
+        f"services=[{_STATS_SERVICE}]：多一个服务就多一份能在本机改写路由与主动断开用户"
+        "连接的 gRPC 权限，改 listen 则把这份权限放到回环之外",
     )
     outbounds = [
         as_mapping(item, label="outbounds")
@@ -358,6 +438,12 @@ def validate_xray_server_config(
         sorted(inbounds) == sorted(expected_tags),
         f"Xray 入站集合必须恰好是 {expected_tags}：多出一个监听就会静默上线",
     )
+    # 每个用户一个客户端：Xray 的 `user>>><email>` 统计器就是按这里的 email 建账。
+    expected_clients = resolved_xray_clients(state)
+    expected_reality_clients = [
+        {"id": uid, "flow": "xtls-rprx-vision", "email": email} for email, uid in expected_clients
+    ]
+    expected_cdn_clients = [{"id": uid, "email": email} for email, uid in expected_clients]
     if spec.direct_reality:
         reality_in = inbounds[_REALITY_TAG]
         reality_settings = as_mapping(reality_in.get("settings"), label="reality.settings")
@@ -390,17 +476,24 @@ def validate_xray_server_config(
             "Xray Reality 入站 settings.decryption 必须是 none",
         )
         _expect(
-            len(reality_clients) == 1 and reality_clients[0].get("id") == state.vless_uuid,
-            "Xray Reality 入站的 settings.clients 必须恰好是本机 VLESS UUID 的那一个客户端",
+            [dict(client) for client in reality_clients] == expected_reality_clients,
+            "Xray Reality 入站的 settings.clients 必须逐项等于每用户客户端清单（id/flow/email，"
+            "email 逐字等于 Token 用户名）：多一个客户端就是多一个能拨通节点的身份，少一个则"
+            "合法用户被拒，flow 与 email 缺一不可（少了 flow 用不了 Vision，少了 email 就"
+            "记不到用户统计器上）",
         )
         _expect(
-            set(reality_clients[0]) == {"id", "flow"},
-            "Xray Reality 入站的 clients[0] 只能有 id/flow：新增字段（如 level/email）会改变"
-            "这个客户端的连接参数，必须显式评审才能加",
+            len({client["id"] for client in reality_clients}) == len(reality_clients)
+            and len({str(client["email"]).lower() for client in reality_clients})
+            == len(reality_clients),
+            "Xray Reality 入站的 clients 必须 id 与 email 都两两互异：重复的 email 会让两个"
+            "身份记进同一个用户统计器（谁用的流量就分不清了），重复的 id 让计数归属取决于"
+            "Xray 的匹配顺序",
         )
         _expect(
-            reality_clients[0].get("flow") == "xtls-rprx-vision",
-            "Xray Reality 入站客户端必须启用 xtls-rprx-vision",
+            all("level" not in client for client in reality_clients),
+            "Xray 入站客户端不得设置 level：入站默认 level 0 才套得上开了用户计数的 policy，"
+            "自设 level 会绕开计数",
         )
         _expect(
             set(reality_stream) == {"method", "security", "realitySettings"},
@@ -468,17 +561,20 @@ def validate_xray_server_config(
             "Xray CDN 入站 settings.decryption 必须是 none",
         )
         _expect(
-            len(cdn_clients) == 1 and cdn_clients[0].get("id") == state.vless_uuid,
-            "Xray CDN 入站的 settings.clients 必须恰好是本机 VLESS UUID 的那一个客户端",
+            [dict(client) for client in cdn_clients] == expected_cdn_clients,
+            "Xray CDN 入站的 settings.clients 必须逐项等于每用户客户端清单（id/email，"
+            "email 逐字等于 Token 用户名）：多一个客户端就是多一个能经 CDN 拨通的身份，"
+            "少一个则合法用户被拒",
         )
         _expect(
-            set(cdn_clients[0]) == {"id"},
-            "Xray CDN 入站的 clients[0] 只能有 id：新增字段（如 flow/level/email）会改变这个"
-            "客户端的连接参数，必须显式评审才能加",
+            len({client["id"] for client in cdn_clients}) == len(cdn_clients)
+            and len({str(client["email"]).lower() for client in cdn_clients}) == len(cdn_clients),
+            "Xray CDN 入站的 clients 必须 id 与 email 都两两互异：重复的 email 会让两个身份"
+            "记进同一个用户统计器（谁用的流量就分不清了）",
         )
         _expect(
-            "flow" not in cdn_clients[0],
-            "Xray CDN 入站客户端不得设置 flow：XHTTP/WS 没有 Vision 流控",
+            all("level" not in client for client in cdn_clients),
+            "Xray CDN 入站客户端不得设置 level：入站默认 level 0 才套得上开了用户计数的 policy",
         )
         _expect(
             set(cdn_stream) == {"method", "security", key},
@@ -505,11 +601,11 @@ def validate_xray_server_config(
         )
 
 
-def build_xray_reality_uri(state: State) -> str:
-    """VLESS Reality share link served to subscribers."""
+def build_xray_reality_uri(state: State, *, uuid: str) -> str:
+    """VLESS Reality share link for one user's UUID."""
     domain, node_name, public_key, short_id = _reality_identity(state)
     return render_vless_uri(
-        uuid=state.vless_uuid,
+        uuid=uuid,
         host=domain,
         port=PORT_PUBLIC_HTTPS,
         name=node_name,
@@ -528,7 +624,11 @@ def build_xray_reality_uri(state: State) -> str:
 
 
 def build_xray_cdn_uri(
-    state: State, *, server_override: str | None = None, name_override: str | None = None
+    state: State,
+    *,
+    uuid: str,
+    server_override: str | None = None,
+    name_override: str | None = None,
 ) -> str:
     """VLESS CDN share link: XHTTP (h2 + XMUX) for modes 2/4, WebSocket for mode 3."""
     spec = _topology(state)
@@ -563,7 +663,7 @@ def build_xray_cdn_uri(
     else:
         raise ConfigError(f"{state.protocol.value} 的 CDN 传输 {spec.cdn_transport} 不受支持")
     return render_vless_uri(
-        uuid=state.vless_uuid,
+        uuid=uuid,
         host=server_override or _cdn_edge_address(state, spec),
         port=PORT_PUBLIC_HTTPS,
         name=name_override or _cdn_node_name(state),
@@ -571,7 +671,7 @@ def build_xray_cdn_uri(
     )
 
 
-def build_mihomo_xray_reality_yaml(state: State) -> str:
+def build_mihomo_xray_reality_yaml(state: State, *, uuid: str) -> str:
     """Mihomo proxy entry for the Xray Reality node (X25519MLKEM768, Xray 25+ 密钥族).
 
     ``xray x25519`` 自 25.x 起生成的是 X25519MLKEM768 可用的密钥（输出标签变成
@@ -584,7 +684,7 @@ def build_mihomo_xray_reality_yaml(state: State) -> str:
         name=node_name,
         host=domain,
         port=PORT_PUBLIC_HTTPS,
-        uuid=state.vless_uuid,
+        uuid=uuid,
         network="tcp",
         sni=domain,
         flow="xtls-rprx-vision",
@@ -598,7 +698,11 @@ def build_mihomo_xray_reality_yaml(state: State) -> str:
 
 
 def build_mihomo_xray_cdn_yaml(
-    state: State, *, server_override: str | None = None, name_override: str | None = None
+    state: State,
+    *,
+    uuid: str,
+    server_override: str | None = None,
+    name_override: str | None = None,
 ) -> str:
     """Mihomo proxy entry for the CDN node: XHTTP for modes 2/4, WebSocket for mode 3."""
     spec = _topology(state)
@@ -635,7 +739,7 @@ def build_mihomo_xray_cdn_yaml(
         name=name_override or _cdn_node_name(state),
         host=server_override or _cdn_edge_address(state, spec),
         port=PORT_PUBLIC_HTTPS,
-        uuid=state.vless_uuid,
+        uuid=uuid,
         network=network,
         sni=host,
         extra=extra,

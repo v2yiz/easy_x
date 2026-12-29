@@ -43,6 +43,21 @@ def test_atomic_write_failure_keeps_existing_target(
     assert [entry.name for entry in tmp_path.iterdir()] == ["state.json"]
 
 
+def test_list_dir_returns_sorted_names_and_empty_for_missing_or_non_directory(
+    tmp_path: Path,
+) -> None:
+    store = AtomicFileStore()
+    assert store.list_dir(tmp_path / "absent") == ()
+    plain_file = tmp_path / "plain.txt"
+    plain_file.write_text("x", encoding="utf-8")
+    assert store.list_dir(plain_file) == ()
+    users_dir = tmp_path / "subscriptions" / "users"
+    (users_dir / "bob").mkdir(parents=True)
+    (users_dir / "alice").mkdir()
+    (users_dir / "stray.txt").write_text("x", encoding="utf-8")
+    assert store.list_dir(users_dir) == ("alice", "bob", "stray.txt")
+
+
 def test_flock_provider_is_reentrant_and_keeps_the_lock_file(tmp_path: Path) -> None:
     provider = FlockLockProvider()
     lock_path = tmp_path / "var" / "lib" / "easy_x" / "runtime-write.lock"

@@ -25,16 +25,22 @@ from tests.workflows.support import (
 
 def test_status_and_show_are_masked(tmp_path: Path) -> None:
     host = _Host(tmp_path)
-    _install(host, ProtocolId.REALITY_CLOUDFRONT)
+    result = _install(host, ProtocolId.REALITY_CLOUDFRONT)
     status = lifecycle.get_status(host.container)
     assert status.protocol is ProtocolId.REALITY_CLOUDFRONT
     assert status.caddy_service_active is True
+    assert status.user_traffic_corrupt is False
     masked = json.dumps(status.masked_state, ensure_ascii=False)
     assert _OWNER_TOKEN not in masked
     assert _ALICE_TOKEN not in masked
+    assert status.masked_state["user_vless_uuids"] == {"alice": "***"}
+    assert result.state.user_vless_uuids["alice"] not in masked
     show = lifecycle.get_show_info(host.container)
+    assert show.pending_migration is False
     assert show.subscription_urls["alice"].endswith(f"token={_ALICE_TOKEN}")
-    assert show.node_uris
+    assert list(show.node_uris) == ["alice"]
+    assert show.node_uris["alice"]
+    assert all(result.state.user_vless_uuids["alice"] in uri for uri in show.node_uris["alice"])
 
 
 def test_require_initialized_reports_a_drifted_invariant_with_the_force_hint(
@@ -93,16 +99,37 @@ def test_require_initialized_rejects_a_missing_ufw_default_policy(tmp_path: Path
 
 def test_pure_reality_status_and_show_stay_single_link(tmp_path: Path) -> None:
     host = _Host(tmp_path)
-    _install(host, ProtocolId.REALITY)
+    result = _install(host, ProtocolId.REALITY)
     status = lifecycle.get_status(host.container)
     assert status.protocol is ProtocolId.REALITY
     assert status.traffic_usage is None
     assert "cf_node_domain" not in status.masked_state
     assert "cf_node_prefix" not in status.masked_state
     show = lifecycle.get_show_info(host.container)
+    assert show.pending_migration is False
     assert show.subscription_urls == {
         "alice": f"https://sub.example.com/subscribe?token={_ALICE_TOKEN}"
     }
-    assert len(show.node_uris) == 1
-    assert show.node_uris[0].startswith("vless://")
-    assert "direct.example.com" in show.node_uris[0]
+    # 单用户节点仍是单条 URI，但按用户名映射且带该用户的专属 UUID。
+    assert list(show.node_uris) == ["alice"]
+    assert len(show.node_uris["alice"]) == 1
+    assert show.node_uris["alice"][0].startswith("vless://")
+    assert "direct.example.com" in show.node_uris["alice"][0]
+    assert result.state.user_vless_uuids["alice"] in show.node_uris["alice"][0]
+
+
+def test_show_reports_a_pending_migration_with_the_shared_uuid(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    state = host.state_store.load_state()
+    # 重写成 v2 pending 文档：本机 Xray 仍用旧的共享 UUID，show 必须与它自洽。
+    legacy = state.to_json_dict()
+    legacy["schema_version"] = 2
+    legacy.pop("user_vless_uuids", None)
+    host.paths.state_file.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+
+    show = lifecycle.get_show_info(host.container)
+    assert show.pending_migration is True
+    assert list(show.node_uris) == ["alice"]
+    assert len(show.node_uris["alice"]) == 1
+    assert state.vless_uuid in show.node_uris["alice"][0]

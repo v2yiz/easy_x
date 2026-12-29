@@ -8,6 +8,22 @@
     ],
     "queryStrategy": "UseIPv4"
   },
+  "stats": {},
+  "policy": {
+    "levels": {
+      "0": {
+        "statsUserUplink": true,
+        "statsUserDownlink": true
+      }
+    }
+  },
+  "api": {
+    "tag": "api",
+    "listen": "127.0.0.1:10085",
+    "services": [
+      "StatsService"
+    ]
+  },
   "inbounds": [
     {
       "tag": "vless-cdn-in",
@@ -17,7 +33,12 @@
       "settings": {
         "clients": [
           {
-            "id": "0f0e0d0c-0b0a-4909-8807-060504030201"
+            "id": "3f6c3b82-be4d-4c9c-8a5f-7d8e9f0a1b23",
+            "email": "alice"
+          },
+          {
+            "id": "4a7d4c93-cf5e-4d0d-9b60-8e9fa0b1c234",
+            "email": "bob"
           }
         ],
         "decryption": "none"

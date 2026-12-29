@@ -2,8 +2,14 @@
 
 import pytest
 
+from easy_x.domain.constants import PORT_LOCAL_XRAY_API
 from easy_x.domain.errors import ValidationError
-from easy_x.domain.topology import TOPOLOGIES, ProtocolId, get_topology
+from easy_x.domain.topology import (
+    TOPOLOGIES,
+    ProtocolId,
+    get_topology,
+    required_listen_ports,
+)
 
 
 def test_get_topology_accepts_members_and_raw_values() -> None:
@@ -32,3 +38,10 @@ def test_mode_numbers_put_pure_reality_first() -> None:
         3: ProtocolId.REALITY_CLOUDFRONT,
         4: ProtocolId.REALITY_CLOUDFLARE,
     }
+
+
+@pytest.mark.parametrize("protocol", list(ProtocolId))
+def test_required_listen_ports_include_the_local_xray_stats_api(protocol: ProtocolId) -> None:
+    # 按用户流量计量 API 挂在 127.0.0.1:10085：四种拓扑都必须占位（blocked 态也保留）。
+    assert PORT_LOCAL_XRAY_API == 10085
+    assert PORT_LOCAL_XRAY_API in required_listen_ports(protocol)

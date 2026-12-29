@@ -22,12 +22,14 @@ from easy_x.domain.validators import (
     validate_subscription_config,
     validate_subscription_domain_conflict,
     validate_token_value,
+    validate_user_vless_uuids,
     validate_uuid,
     validate_vless_path,
 )
 from tests.domain.support import (
     _TOKEN_ALICE,
     _UUID_REALITY,
+    _UUID_XHTTP,
     _subscription_payload,
     _subscription_with_node,
 )
@@ -457,3 +459,80 @@ def test_cdn_auto_group_name_terminates_on_multi_keyword_prefixes(prefix: str) -
     auto = cdn_auto_group_name(prefix, None)
     assert auto.endswith("-自动选优")
     assert "--" not in auto
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ({}, {}),
+        ({"alice": _UUID_REALITY}, {"alice": _UUID_REALITY}),
+        ({"alice": _UUID_REALITY.upper()}, {"alice": _UUID_REALITY}),
+        ({" alice ": _UUID_REALITY}, {"alice": _UUID_REALITY}),
+        (
+            {"alice": _UUID_REALITY, "bob_2": _UUID_XHTTP},
+            {"alice": _UUID_REALITY, "bob_2": _UUID_XHTTP},
+        ),
+    ],
+    ids=["empty-pending", "single-user", "lowercases-uuid", "trims-username", "two-users"],
+)
+def test_validate_user_vless_uuids_accepts(
+    raw: dict[str, object], expected: dict[str, str]
+) -> None:
+    assert validate_user_vless_uuids(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"alice": _UUID_REALITY, "Alice": _UUID_XHTTP},
+        {"alice": _UUID_REALITY, "bob": _UUID_REALITY},
+        {"alice": _UUID_REALITY.upper(), "bob": _UUID_REALITY},
+        {"alice": "not-a-uuid"},
+        {"alice": ""},
+        {"alice": 7},
+        {"alice": None},
+        {"": _UUID_REALITY},
+        {".": _UUID_REALITY},
+        {"..": _UUID_REALITY},
+        {"bad name": _UUID_REALITY},
+        {"alice>evil": _UUID_REALITY},
+        {"用户": _UUID_REALITY},
+        {"x" * 65: _UUID_REALITY},
+        {7: _UUID_REALITY},
+    ],
+    ids=[
+        "duplicate-username-case",
+        "duplicate-uuid",
+        "duplicate-uuid-after-lowercasing",
+        "malformed-uuid",
+        "empty-uuid",
+        "non-string-uuid-int",
+        "non-string-uuid-none",
+        "empty-username",
+        "dot-username",
+        "dotdot-username",
+        "space-in-username",
+        "gt-in-username",
+        "non-ascii-username",
+        "too-long-username",
+        "non-string-username",
+    ],
+)
+def test_validate_user_vless_uuids_rejects(raw: dict[object, object]) -> None:
+    with pytest.raises(ValidationError):
+        validate_user_vless_uuids(raw)
+
+
+@pytest.mark.parametrize("raw", [[], ["alice", _UUID_REALITY], "alice", None, 7])
+def test_validate_user_vless_uuids_rejects_a_non_mapping(raw: object) -> None:
+    with pytest.raises(ValidationError, match="user_vless_uuids must be an object"):
+        validate_user_vless_uuids(raw)  # type: ignore[arg-type]
+
+
+def test_validate_user_vless_uuids_errors_never_echo_a_uuid() -> None:
+    with pytest.raises(ValidationError) as bad:
+        validate_user_vless_uuids({"alice": "not-a-uuid-value-1234"})
+    assert "not-a-uuid-value-1234" not in str(bad.value)
+    with pytest.raises(ValidationError) as duplicated:
+        validate_user_vless_uuids({"alice": _UUID_REALITY, "bob": _UUID_REALITY})
+    assert _UUID_REALITY not in str(duplicated.value)

@@ -70,7 +70,6 @@ https://sub.example.com:9443 {
 
 		handle @easy_x_sub {
 			route {
-				root * /var/lib/easy_x/subscriptions
 				header Vary "User-Agent"
 				header Cache-Control "no-store, no-cache, must-revalidate, max-age=0"
 				header Pragma "no-cache"
@@ -81,6 +80,12 @@ https://sub.example.com:9443 {
 				respond @easy_x_sub_bad_method 405
 				@easy_x_sub_denied expression !({query.token} in ['token-alice-1','zbiqp-wmzrt-6'])
 				respond @easy_x_sub_denied 403
+				map {query.token} {easy_x_sub_user} {
+					token-alice-1 alice
+					zbiqp-wmzrt-6 bob
+					default @invalid
+				}
+				root * /var/lib/easy_x/subscriptions/users/{easy_x_sub_user}
 				@easy_x_sub_yaml_flag expression {query.flag}.lowerAscii() in ['clash','mihomo','meta','stash','yaml']
 				@easy_x_sub_base64_flag expression {query.flag}.lowerAscii() in ['base64','uri','v2ray','shadowrocket']
 				@easy_x_sub_yaml_ua expression {http.request.header.User-Agent}.lowerAscii().matches('.*(clash|mihomo|stash|flclash|verge|bettbox).*')

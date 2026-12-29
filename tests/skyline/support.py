@@ -256,6 +256,8 @@ def _state() -> State:
         cf_node_domain="node.example.com",
         cf_node_prefix="edge",
         vless_uuid="0f0e0d0c-0b0a-4909-8807-060504030201",
+        # 单用户节点：唯一用户名沿用旧共享 UUID 不轮换（与 apply 的迁移结果一致）。
+        user_vless_uuids={"owner": "0f0e0d0c-0b0a-4909-8807-060504030201"},
         vless_path="/edge",
         direct_domain="direct.example.com",
         direct_node_name="direct-edge",

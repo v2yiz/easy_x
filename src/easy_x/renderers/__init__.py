@@ -9,6 +9,7 @@ from easy_x.renderers.camouflage import (
 from easy_x.renderers.subscription import (
     SubscriptionBundle,
     render_subscription_bundle,
+    render_user_subscription_bundles,
 )
 from easy_x.renderers.xray_server import (
     RealityKeypair,
@@ -18,6 +19,7 @@ from easy_x.renderers.xray_server import (
     build_xray_reality_uri,
     parse_xray_x25519_output,
     render_xray_server_config,
+    resolved_xray_clients,
     validate_xray_server_config,
 )
 
@@ -35,7 +37,9 @@ __all__ = [
     "render_caddyfile",
     "render_camouflage_site",
     "render_subscription_bundle",
+    "render_user_subscription_bundles",
     "render_xray_server_config",
+    "resolved_xray_clients",
     "validate_caddyfile",
     "validate_xray_server_config",
 ]

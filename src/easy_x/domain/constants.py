@@ -3,9 +3,10 @@
 import re
 from collections.abc import Mapping
 
-STATE_SCHEMA_VERSION = 2
+STATE_SCHEMA_VERSION = 3
 INSTALL_PROGRESS_SCHEMA_VERSION = 1
 HOST_INIT_SCHEMA_VERSION = 1
+USER_TRAFFIC_SCHEMA_VERSION = 1
 TCP_ACCELERATION_MODES = ("skyline", "bbr", "default")
 
 ORIGIN_KEY_HEADER = "X-Easy-X-Origin-Key"
@@ -19,6 +20,7 @@ CERTBOT_LINEAGE_CDN = "easy_x-cdn"
 PORT_PUBLIC_HTTPS = 443
 PORT_LOCAL_CDN_BACKEND = 10086
 PORT_LOCAL_REALITY_CAMOUFLAGE = 9443
+PORT_LOCAL_XRAY_API = 10085
 
 # 对应 CloudFront Flat-Rate Free 套餐（每月 100 GB 基准流量、无超额计费）；
 # 100 GiB（约 107.4 GB）作为本机月度下行字节软上限保护。

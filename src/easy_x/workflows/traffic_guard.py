@@ -15,11 +15,16 @@ from easy_x.domain.errors import ConfigError, ExternalCommandError, StateError
 from easy_x.domain.models import State
 from easy_x.domain.topology import get_topology
 from easy_x.domain.validators import parse_bool, parse_int
+from easy_x.workflows._common import rollback_proxy_config_on_error
 from easy_x.workflows.container import TRAFFIC_GUARD_SERVICE, TRAFFIC_GUARD_TIMER, ServiceContainer
 from easy_x.workflows.state_store import StateStore
 from easy_x.workflows.subscription_txn import (
     SubscriptionPublishResult,
     publish_subscription_transaction,
+)
+from easy_x.workflows.user_traffic import (
+    flush_user_traffic_best_effort,
+    reconcile_user_vless_uuids,
 )
 
 TRAFFIC_USAGE_SCHEMA_VERSION = 1
@@ -169,16 +174,25 @@ def apply_cdn_traffic_state(
     """Switch the runtime to ``blocked`` in the mandated checkpoint-first order.
 
     The checkpoint is durable before any runtime change, so a crash mid-switch always
-    leaves a state that ``cdn-traffic-sync`` or ``apply`` can converge from.
+    leaves a state that ``cdn-traffic-sync`` or ``apply`` can converge from. 这里也是模式
+    3 唯一真正改写运行配置的切换点：pending 的 v2 状态只在 Xray 与订阅都切换成功后，
+    才把 reconcile 出来的已迁移状态落盘。
     """
+    reconciled = reconcile_user_vless_uuids(state)
+    flush_user_traffic_best_effort(container, state)
     checkpoint = replace(usage, blocked=blocked, enforced=False)
     save_traffic_usage(container, checkpoint)
-    write_userinfo(container, state, checkpoint)
-    container.write_proxy_config(state, blocked=blocked)
-    container.systemd.reload_or_restart(container.proxy_unit(state))
-    published = publish_subscription_transaction(container, state, blocked=blocked, verify=verify)
+    write_userinfo(container, reconciled, checkpoint)
+    with rollback_proxy_config_on_error(container, reconciled):
+        container.write_proxy_config(reconciled, blocked=blocked)
+        container.systemd.reload_or_restart(container.proxy_unit(reconciled))
+        published = publish_subscription_transaction(
+            container, reconciled, blocked=blocked, verify=verify
+        )
     enforced = replace(checkpoint, enforced=True)
     save_traffic_usage(container, enforced)
+    if reconciled is not state:
+        StateStore(container.fs, container.paths).save_state(reconciled)
     return enforced, published
 
 

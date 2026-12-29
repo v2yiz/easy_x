@@ -71,6 +71,7 @@ from easy_x.workflows.traffic_guard import (
     seed_userinfo,
     write_userinfo,
 )
+from easy_x.workflows.user_traffic import ensure_user_traffic_units
 from easy_x.workflows.verification import verify_local_deployment, verify_public_deployment
 
 REBOOT_SERVICE = "easy_x-reboot.service"
@@ -604,6 +605,14 @@ def run_install(
                     reality_short_id=identity.reality_short_id or secrets.token_hex(4),
                 )
                 store.save_identity(identity)
+            # 每用户独立 UUID：单用户（含 deploy_subscription=False 单 owner）复用
+            # identity.vless_uuid 不轮换，多用户全员硬切（与 reconcile 的 pending 规则同源）。
+            users = sorted(request.subscription_config.allowed_tokens)
+            user_vless_uuids = (
+                {users[0]: identity.vless_uuid}
+                if len(users) == 1
+                else {username: str(uuid.uuid4()) for username in users}
+            )
             payload: dict[str, object] = {
                 "schema_version": STATE_SCHEMA_VERSION,
                 "protocol": request.protocol.value,
@@ -621,6 +630,7 @@ def run_install(
                 "scheduled_reboot_enabled": request.scheduled_reboot_enabled,
                 "vless_uuid": identity.vless_uuid,
                 "vless_path": identity.vless_path,
+                "user_vless_uuids": user_vless_uuids,
             }
             if spec.cdn_provider != "none":
                 if request.cf_node_domain is None or request.cf_node_prefix is None:
@@ -820,6 +830,8 @@ def run_install(
             timer_names = [CERT_RENEW_TIMER]
             if spec.traffic_guard:
                 ensure_sampling_units(container)
+            # 按用户计量单元与拓扑无关且自带 enable_and_start：不进 timer_names，避免重复启用。
+            ensure_user_traffic_units(container)
             if request.scheduled_reboot_enabled:
                 if request.scheduled_reboot_hour is None:
                     raise ValidationError("启用定时重启时必须给出 0..23 的小时")

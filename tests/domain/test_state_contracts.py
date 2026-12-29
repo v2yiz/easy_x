@@ -5,17 +5,27 @@ import json
 
 import pytest
 
+from easy_x.domain.constants import STATE_SCHEMA_VERSION
 from easy_x.domain.errors import StateError
 from easy_x.domain.models import (
     SecretStr,
     State,
 )
+from easy_x.domain.validators import validate_subscription_config
 from tests.domain.support import (
     _PROTOCOLS,
     _SECRET_PLAINTEXTS,
+    _TOKEN_ALICE,
+    _UUID_ALICE,
     _subscription_with_node,
     _topology_payload,
+    _v2_payload,
 )
+
+# bob 的专属 UUID 与 token：只用于「两用户映射」的重复/失配用例。
+_UUID_BOB = "2b7d4c93-af5e-4d0d-9b6f-8e7d6c5b4a39"
+
+_TOKEN_BOB = "hoqwn-rivjm-5"
 
 
 @pytest.mark.parametrize("protocol", _PROTOCOLS)
@@ -320,3 +330,124 @@ def test_state_loads_again_after_the_conflicting_node_name_is_edited() -> None:
         **baseline.to_json_dict(include_secrets=True),
         "direct_node_name": "direct-fixed",
     }
+
+
+@pytest.mark.parametrize("protocol", _PROTOCOLS)
+def test_state_loads_a_v2_document_as_a_pending_v3_state(protocol: str) -> None:
+    state = State.from_json_dict(_v2_payload(protocol))
+    assert STATE_SCHEMA_VERSION == 3
+    assert state.schema_version == STATE_SCHEMA_VERSION
+    # v2 缺 user_vless_uuids：按 pending（空映射）加载，绝不在这里生成 UUID。
+    assert dict(state.user_vless_uuids) == {}
+    dumped = state.to_json_dict(include_secrets=True)
+    assert dumped["schema_version"] == STATE_SCHEMA_VERSION
+    assert dumped["user_vless_uuids"] == {}
+    assert json.loads(json.dumps(dumped)) == dumped
+    assert State.from_json_dict(dumped) == state
+
+
+@pytest.mark.parametrize(
+    ("mutate", "match"),
+    [
+        (lambda p: p.pop("user_vless_uuids"), "missing document key: user_vless_uuids"),
+        (lambda p: p.__setitem__("user_vless_uuids", ["alice"]), "user_vless_uuids"),
+        (lambda p: p.__setitem__("user_vless_uuids", "alice"), "user_vless_uuids"),
+        (lambda p: p.__setitem__("user_vless_uuids", {"bob": _UUID_BOB}), "allowedTokens"),
+        (
+            lambda p: p.__setitem__("user_vless_uuids", {"alice": _UUID_ALICE, "bob": _UUID_BOB}),
+            "allowedTokens",
+        ),
+        (lambda p: p.__setitem__("user_vless_uuids", {"alice": "not-a-uuid"}), "uuid is invalid"),
+        (lambda p: p.__setitem__("user_vless_uuids", {"alice": 7}), "must be strings"),
+        (
+            lambda p: p.__setitem__("user_vless_uuids", {"..": _UUID_ALICE}),
+            "invalid username",
+        ),
+    ],
+    ids=[
+        "v3-missing-key",
+        "list-value",
+        "string-value",
+        "unknown-username",
+        "extra-username",
+        "malformed-uuid",
+        "non-string-uuid",
+        "dotdot-username",
+    ],
+)
+def test_state_rejects_bad_user_vless_uuids_documents(mutate: object, match: str) -> None:
+    payload = _topology_payload("reality-cloudflare")
+    assert callable(mutate)
+    mutate(payload)
+    with pytest.raises(StateError, match=match):
+        State.from_json_dict(payload)
+
+
+@pytest.mark.parametrize(
+    ("uuids", "match"),
+    [
+        ({"alice": _UUID_ALICE, "bob": _UUID_ALICE}, "duplicate uuid values"),
+        (
+            {"alice": _UUID_ALICE.upper(), "bob": _UUID_ALICE},
+            "duplicate uuid values",
+        ),
+        ({"alice": _UUID_ALICE, "Alice": _UUID_BOB}, "duplicate usernames"),
+    ],
+    ids=["duplicate-uuid", "duplicate-uuid-after-lowercasing", "duplicate-username"],
+)
+def test_state_rejects_a_two_user_uuid_map_with_duplicates(
+    uuids: dict[str, str], match: str
+) -> None:
+    payload = _topology_payload("reality-cloudflare")
+    payload["subscription_config"]["allowedTokens"] = {
+        "alice": _TOKEN_ALICE,
+        "bob": _TOKEN_BOB,
+    }
+    payload["user_vless_uuids"] = uuids
+    with pytest.raises(StateError, match=match):
+        State.from_json_dict(payload)
+
+
+def test_state_accepts_a_migrated_two_user_uuid_map() -> None:
+    payload = _topology_payload("reality-cloudflare")
+    payload["subscription_config"]["allowedTokens"] = {
+        "alice": _TOKEN_ALICE,
+        "bob": _TOKEN_BOB,
+    }
+    payload["user_vless_uuids"] = {"alice": _UUID_ALICE, "bob": _UUID_BOB.upper()}
+    state = State.from_json_dict(payload)
+    assert dict(state.user_vless_uuids) == {"alice": _UUID_ALICE, "bob": _UUID_BOB}
+
+
+def test_state_masks_the_per_user_uuid_map_and_stays_json_serialisable() -> None:
+    state = State.from_json_dict(_topology_payload("reality-cloudflare"))
+    masked = state.to_json_dict(include_secrets=False)
+    assert masked["user_vless_uuids"] == {"alice": "***"}
+    masked_json = json.dumps(masked)
+    assert _UUID_ALICE not in masked_json
+    assert _UUID_BOB not in masked_json
+    assert json.loads(masked_json) == masked
+    unmasked = state.to_json_dict(include_secrets=True)
+    # MappingProxyType 不能直接进 json.dumps：对外一律转成普通 dict。
+    assert type(unmasked["user_vless_uuids"]) is dict
+    assert unmasked["user_vless_uuids"] == {"alice": _UUID_ALICE}
+    assert json.loads(json.dumps(unmasked)) == unmasked
+
+
+def test_state_replace_tolerates_a_uuid_map_left_over_from_the_old_whitelist() -> None:
+    """`edit_subscription` 先换 token 表再 reconcile：中间态的键集可以暂时失配。"""
+    state = State.from_json_dict(_topology_payload("reality-cloudflare"))
+    config, _node = _subscription_with_node(0)
+    config["allowedTokens"] = {"alice": _TOKEN_ALICE, "bob": _TOKEN_BOB}
+    intermediate = dataclasses.replace(
+        state, subscription_config=validate_subscription_config(config)
+    )
+    assert dict(intermediate.user_vless_uuids) == {"alice": _UUID_ALICE}
+    assert set(intermediate.subscription_config.allowed_tokens) == {"alice", "bob"}
+
+
+def test_state_direct_construction_normalises_the_per_user_uuid_map() -> None:
+    state = State.from_json_dict(_topology_payload("reality-cloudflare"))
+    constructed = dataclasses.replace(state, user_vless_uuids={" alice ": _UUID_ALICE.upper()})
+    assert dict(constructed.user_vless_uuids) == {"alice": _UUID_ALICE}
+    assert constructed.to_json_dict()["user_vless_uuids"] == {"alice": _UUID_ALICE}

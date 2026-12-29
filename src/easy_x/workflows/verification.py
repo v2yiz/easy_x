@@ -1,5 +1,7 @@
 """Post-change acceptance: local deployment probes plus the public edge check."""
 
+import base64
+import binascii
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -69,6 +71,8 @@ def verify_local_deployment(
             container.proxy_unit(state),
         ),
     ]
+    # 阻断态只摘掉 CDN 回源口 10086：Xray 的本地 StatsService 口（10085）在任何拓扑、
+    # 任何阻断态都必须在线，否则按用户计量整段停摆，所以这里绝不跳它。
     skip_port = PORT_LOCAL_CDN_BACKEND if blocked else None
     required = [port for port in required_listen_ports(state.protocol) if port != skip_port]
     listening = listening_tcp_ports(container)
@@ -156,6 +160,32 @@ def verify_local_deployment(
         )
     except (EasyXError, OSError) as exc:
         checks.append(("camouflage_bytes", False, str(exc)))
+    if state.deploy_subscription and state.user_vless_uuids:
+        # 订阅已按户分发时，用首个合法 Token 实测一次：200 且产物里必须有该用户专属 UUID，
+        # 否则订阅按户路由（Caddy map/root）或按户渲染有一头没生效。报告只留状态码。
+        probe_user = sorted(state.subscription_config.allowed_tokens)[0]
+        secret = state.subscription_config.allowed_tokens[probe_user].reveal()
+        uid_bytes = state.user_vless_uuids[probe_user].encode("utf-8")
+        try:
+            response = container.http.request(
+                "GET",
+                f"{base}/subscribe?token={secret}",
+                headers=origin_headers or None,
+                resolve_ip="127.0.0.1",
+            )
+            try:
+                decoded = base64.b64decode(response.body.strip())
+            except binascii.Error:
+                # 订阅产物不保证是 base64（如 mihomo.yaml）：解不开就只按原文比对。
+                decoded = b""
+            has_uid = uid_bytes in response.body or uid_bytes in decoded
+            detail = f"状态 {response.status}"
+            if not has_uid:
+                detail += "，响应未包含该用户专属 UUID"
+            checks.append(("subscribe_user_uuid", response.status == 200 and has_uid, detail))
+        except EasyXError as exc:
+            # 探测 URL 里带的是合法 Token：明细先抹掉 Token 再写进验收报告。
+            checks.append(("subscribe_user_uuid", False, str(exc).replace(secret, "***")))
     _raise_on_failure(checks, "本机验收失败")
     return VerificationReport(checks=tuple(checks))
 

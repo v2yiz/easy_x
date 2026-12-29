@@ -1,5 +1,6 @@
 """Tests split from test_workflows_e2e.py."""
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from easy_x.domain.topology import ProtocolId
 from easy_x.workflows import (
     lifecycle,
     traffic_guard,
+    user_traffic,
 )
 from easy_x.workflows.container import ServiceContainer
 from tests.workflows.support import (
@@ -37,6 +39,17 @@ from tests.workflows.support import (
     _subscription_products,
     _xray_tags,
 )
+
+
+def _multi_user_document() -> dict[str, object]:
+    return {"allowedTokens": {"alice": _ALICE_TOKEN, "bob": _BOB_TOKEN}, "nodes": []}
+
+
+def _xray_clients(host: _Host) -> list[tuple[str, str]]:
+    """The Reality inbound ``clients[]`` as ``(email, id)`` pairs, in rendered order."""
+    config = json.loads(host.paths.xray_config.read_text(encoding="utf-8"))
+    inbound = next(item for item in config["inbounds"] if item["tag"] == "vless-reality-in")
+    return [(client["email"], client["id"]) for client in inbound["settings"]["clients"]]
 
 
 def test_apply_local_converges_hardened_core_service_units(tmp_path: Path) -> None:
@@ -100,13 +113,103 @@ def test_edit_subscription_publishes_then_persists(tmp_path: Path) -> None:
     )
     state = host.state_store.load_state()
     assert set(state.subscription_config.allowed_tokens) == {"bob"}
+    assert set(state.user_vless_uuids) == {"bob"}
     assert state.direct_node_name == "direct-renamed"
     assert state.cf_node_prefix == "cdn-renamed"
     caddyfile = host.paths.caddy_config.read_text(encoding="utf-8")
     assert f"'{_BOB_TOKEN}'" in caddyfile
-    mihomo = (host.paths.subscription_dir / "mihomo.yaml").read_text(encoding="utf-8")
+    assert _subscription_products(host) == [
+        "users/bob/base64-all.txt",
+        "users/bob/base64.txt",
+        "users/bob/mihomo-all.yaml",
+        "users/bob/mihomo.yaml",
+    ]
+    mihomo = (host.paths.user_subscriptions_dir / "bob" / "mihomo.yaml").read_text(encoding="utf-8")
     assert "direct-renamed" in mihomo
     assert "cdn-renamed" in mihomo
+
+
+def test_edit_subscription_syncs_xray_clients_with_the_user_directories(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    initial = host.state_store.load_state()
+
+    lifecycle.edit_subscription(host.container, _multi_user_document())
+
+    added = host.state_store.load_state()
+    assert set(added.user_vless_uuids) == {"alice", "bob"}
+    assert added.user_vless_uuids["alice"] == initial.vless_uuid
+    assert _xray_clients(host) == [
+        ("alice", added.user_vless_uuids["alice"]),
+        ("bob", added.user_vless_uuids["bob"]),
+    ]
+    for username in ("alice", "bob"):
+        assert (host.paths.user_subscriptions_dir / username / "base64.txt").exists()
+
+    # 仅大小写改名保号：Xray 的 email 逐字跟随 allowedTokens，产物目录仍按小写落盘。
+    lifecycle.edit_subscription(
+        host.container,
+        {"allowedTokens": {"alice": _ALICE_TOKEN, "Bob": _BOB_TOKEN}, "nodes": []},
+    )
+
+    renamed = host.state_store.load_state()
+    assert set(renamed.user_vless_uuids) == {"alice", "Bob"}
+    assert renamed.user_vless_uuids["Bob"] == added.user_vless_uuids["bob"]
+    assert _xray_clients(host) == [
+        ("Bob", renamed.user_vless_uuids["Bob"]),
+        ("alice", renamed.user_vless_uuids["alice"]),
+    ]
+    assert _subscription_products(host) == [
+        "users/alice/base64-all.txt",
+        "users/alice/base64.txt",
+        "users/alice/mihomo-all.yaml",
+        "users/alice/mihomo.yaml",
+        "users/bob/base64-all.txt",
+        "users/bob/base64.txt",
+        "users/bob/mihomo-all.yaml",
+        "users/bob/mihomo.yaml",
+    ]
+
+    # 删掉 alice：clients[] 与 users/alice 目录必须同步消失。
+    lifecycle.edit_subscription(host.container, {"allowedTokens": {"Bob": _BOB_TOKEN}, "nodes": []})
+
+    pruned = host.state_store.load_state()
+    assert set(pruned.user_vless_uuids) == {"Bob"}
+    assert _xray_clients(host) == [("Bob", renamed.user_vless_uuids["Bob"])]
+    assert _subscription_products(host) == [
+        "users/bob/base64-all.txt",
+        "users/bob/base64.txt",
+        "users/bob/mihomo-all.yaml",
+        "users/bob/mihomo.yaml",
+    ]
+
+
+def test_edit_subscription_restores_the_xray_config_when_publishing_fails(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    initial = host.state_store.load_state()
+    xray_before = host.paths.xray_config.read_bytes()
+    caddy_before = host.paths.caddy_config.read_bytes()
+    state_before = host.paths.state_file.read_bytes()
+    products_before = {
+        name: (host.paths.subscription_dir / name).read_bytes()
+        for name in _subscription_products(host)
+    }
+    host.runner.fail_matches.append("caddy reload")
+
+    with pytest.raises(ExternalCommandError):
+        lifecycle.edit_subscription(host.container, _multi_user_document())
+
+    # Xray 配置、Caddyfile 与订阅产物三方都回到旧字节，state.json 保持旧快照供重试。
+    assert host.paths.xray_config.read_bytes() == xray_before
+    assert host.paths.caddy_config.read_bytes() == caddy_before
+    assert host.paths.state_file.read_bytes() == state_before
+    assert products_before
+    assert {
+        name: (host.paths.subscription_dir / name).read_bytes()
+        for name in _subscription_products(host)
+    } == products_before
+    assert _xray_clients(host) == [("alice", initial.vless_uuid)]
 
 
 def test_edit_subscription_rejects_local_node_name_collisions(tmp_path: Path) -> None:
@@ -163,8 +266,10 @@ def test_edit_subscription_keeps_a_steady_traffic_block(tmp_path: Path) -> None:
     assert set(host.state_store.load_state().subscription_config.allowed_tokens) == {"bob"}
     usage = traffic_guard.read_traffic_usage(host.container)
     assert usage is not None and usage.blocked and usage.enforced
+    # 硬切后用户表就是 Xray 的 clients[]：删掉 alice 必须重建并以 blocked 态重启 Xray 才生效。
     assert (
-        host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service") == reloads_before
+        host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service")
+        == reloads_before + 1
     )
 
 
@@ -317,6 +422,42 @@ def test_edit_subscription_rolls_back_a_pending_publish_when_caddy_reload_fails(
     assert not _caddy_is_blocked(host)
 
 
+def test_apply_local_keeps_a_pending_v2_state_until_the_switch_succeeds(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    state = host.state_store.load_state()
+    legacy = state.to_json_dict()
+    legacy["schema_version"] = 2
+    legacy.pop("user_vless_uuids", None)
+    subscription = state.subscription_config.to_json_dict()
+    subscription["allowedTokens"] = {"alice": _ALICE_TOKEN, "bob": _BOB_TOKEN}
+    legacy["subscription_config"] = subscription
+    host.paths.state_file.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+    pending_bytes = host.paths.state_file.read_bytes()
+    xray_before = host.paths.xray_config.read_bytes()
+
+    # 多用户 pending 迁移失败：Xray 配置回到旧字节，state.json 保持 pending 供重试。
+    host.runner.fail_matches.append("caddy reload")
+    with pytest.raises(ExternalCommandError):
+        lifecycle.apply_local(host.container)
+    assert host.paths.state_file.read_bytes() == pending_bytes
+    assert host.paths.xray_config.read_bytes() == xray_before
+
+    host.runner.fail_matches.clear()
+    lifecycle.apply_local(host.container)
+
+    migrated = host.state_store.load_state()
+    assert set(migrated.user_vless_uuids) == {"alice", "bob"}
+    assert migrated.user_vless_uuids["alice"] != migrated.vless_uuid
+    assert migrated.user_vless_uuids["bob"] != migrated.vless_uuid
+    assert _xray_clients(host) == [
+        ("alice", migrated.user_vless_uuids["alice"]),
+        ("bob", migrated.user_vless_uuids["bob"]),
+    ]
+    for username in ("alice", "bob"):
+        assert (host.paths.user_subscriptions_dir / username / "base64.txt").exists()
+
+
 def test_apply_local_rebuilds_the_persisted_state_after_a_failed_state_write(
     tmp_path: Path,
 ) -> None:
@@ -392,6 +533,27 @@ def test_update_cores_reinstalls_and_restarts_services(tmp_path: Path) -> None:
     assert len(versions) == 2
     assert host.runner.count("systemctl", "reload-or-restart", "easy_x-xray.service") == 1
     assert host.runner.count("systemctl", "reload-or-restart", "easy_x-caddy.service") == 1
+
+
+def test_update_cores_flushes_user_traffic_before_restarting(tmp_path: Path) -> None:
+    host = _Host(tmp_path)
+    _install(host, ProtocolId.REALITY)
+    host.runner.user_counters = {"alice": (100, 250)}
+    host.runner.calls.clear()
+
+    lifecycle.update_cores(host.container)
+
+    # 非受管重启会换掉 InvocationID 并清零 Xray 计数器：重启前必须先把这段流量入账。
+    ledger = user_traffic.read_user_traffic(host.container)
+    assert ledger is not None
+    alice = ledger.users["alice"]
+    assert (alice.uplink_bytes, alice.downlink_bytes) == (100, 250)
+    assert ledger.xray_invocation_id == host.runner.invocation_id
+    sample = next(
+        index for index, call in enumerate(host.runner.calls) if call[1:3] == ("api", "statsquery")
+    )
+    restart = host.runner.calls.index(("systemctl", "reload-or-restart", "easy_x-xray.service"))
+    assert sample < restart
 
 
 def test_update_cores_forwards_a_requested_xray_version(tmp_path: Path) -> None:

@@ -115,6 +115,12 @@ class _VirtualStore:
     def chmod(self, path: Path, mode: int) -> None:
         self._store.chmod(path, mode)
 
+    def list_dir(self, path: Path) -> tuple[str, ...]:
+        # 虚拟路径表里的伪文件不在真实磁盘上，枚举时按直接子项一并计入。
+        names = set(self._store.list_dir(path))
+        names.update(entry.name for entry in self._virtual if entry.parent == path)
+        return tuple(sorted(names))
+
 
 class _FakeHttpClient:
     """HttpClient double that replays canned responses per url."""
