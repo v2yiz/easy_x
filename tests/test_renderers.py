@@ -496,6 +496,7 @@ def test_xray_cdn_uris_and_mihomo_follow_transport() -> None:
     assert "path=%2Fedge" in ws_uri
     assert "mode=" not in ws_uri
     assert "extra=" not in ws_uri
+    assert "ech=" not in ws_uri
     cloudfront_default = replace(
         cloudfront,
         subscription_config=SubscriptionConfig(
@@ -518,6 +519,7 @@ def test_xray_cdn_uris_and_mihomo_follow_transport() -> None:
         "path",
         "mode",
         "extra",
+        "ech",
         "packetEncoding",
     ]
     query = _uri_query(xhttp_uri)
@@ -527,7 +529,8 @@ def test_xray_cdn_uris_and_mihomo_follow_transport() -> None:
     assert query["sni"] == "node.example.com"
     assert query["host"] == "node.example.com"
     assert query["path"] == "/edge"
-    assert query["mode"] == "stream-up"
+    assert query["mode"] == "packet-up"
+    assert query["ech"] == "cloudflare-ech.com+https://223.5.5.5/dns-query"
     assert query["packetEncoding"] == "xudp"
     extra = json.loads(query["extra"])
     assert list(extra) == ["xmux"]
@@ -545,6 +548,7 @@ def test_xray_cdn_uris_and_mihomo_follow_transport() -> None:
     assert "    network: ws" in ws_yaml
     assert "    ws-opts:" in ws_yaml
     assert "      - http/1.1" in ws_yaml
+    assert "ech-opts:" not in ws_yaml
     assert "v2ray-http-upgrade" not in ws_yaml
     assert '    server: "edge.example.com"' in ws_yaml
     xhttp_yaml = build_mihomo_xray_cdn_yaml(cloudflare, uuid=_UUID_BOB)
@@ -552,8 +556,11 @@ def test_xray_cdn_uris_and_mihomo_follow_transport() -> None:
     assert "    network: xhttp" in xhttp_yaml
     assert "    alpn:" in xhttp_yaml
     assert "      - h2" in xhttp_yaml
+    assert "    ech-opts:" in xhttp_yaml
+    assert "      enable: true" in xhttp_yaml
+    assert '      query-server-name: "cloudflare-ech.com"' in xhttp_yaml
     assert "    xhttp-opts:" in xhttp_yaml
-    assert "      mode: stream-up" in xhttp_yaml
+    assert "      mode: packet-up" in xhttp_yaml
     assert "      reuse-settings:" in xhttp_yaml
     for setting in (
         '        max-concurrency: "8-16"',

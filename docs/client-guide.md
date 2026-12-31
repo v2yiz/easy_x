@@ -26,7 +26,7 @@
 | **iOS / iPadOS**（外区 Apple ID） | [Clash Mi](https://clashmi.app/download)、[Shadowrocket（小火箭）](https://apps.apple.com/us/app/shadowrocket/id932747118) | Shadowrocket（小火箭）、Happ、OneXray |
 | **Linux** | **[FlClash](https://github.com/chen08209/FlClash/releases)**（首选）、[Clash Verge Rev](https://github.com/clash-verge-rev/clash-verge-rev/releases)、[Mihomo Core](https://github.com/MetaCubeX/mihomo/releases) | [v2rayN](https://github.com/2dust/v2rayN/releases) |
 
-内核要求：Mihomo 客户端需 **Mihomo ≥ 1.19.23**；Xray 系客户端需支持 XHTTP 传输（v2rayN / v2rayNG 近一年版本、Shadowrocket 较新版本、Happ、OneXray），均保持开启 TLS 证书校验。
+内核要求：Mihomo 客户端需 **Mihomo ≥ 1.19.23**；Xray 系客户端需支持 XHTTP 传输与 ECH（Xray-core ≥ 25.7.26，对应 v2rayN / v2rayNG 近一年版本、Shadowrocket 较新版本、Happ、OneXray），均保持开启 TLS 证书校验。
 
 ## 2. 导入与使用
 
@@ -40,7 +40,7 @@
 ## 3. 各模式与平台说明
 
 - **模式 1（纯 Reality）**：单条 VLESS Reality 直连节点。
-- **模式 2（纯 CloudFlare）**：橙云 `VLESS + XHTTP`（`alpn=h2`、客户端 `mode=stream-up`、服务端 `mode: auto`、含 XMUX 复用），搭配 6 个固定 Cloudflare 边缘域。
+- **模式 2（纯 CloudFlare）**：橙云 `VLESS + XHTTP`（`alpn=h2`、客户端 `mode=packet-up`、服务端 `mode: auto`、动态 ECH、含 XMUX 复用），搭配 6 个固定 Cloudflare 边缘域。
 - **模式 3（Reality + CloudFront）**：Reality 直连 + CloudFront `VLESS + WebSocket`（`alpn=http/1.1`），搭配 6 个固定 AWS 边缘域。
 - **模式 4（Reality + CloudFlare）**：Reality 直连 + 橙云 `VLESS + XHTTP`（参数同模式 2）。
 - **CDN 订阅聚合结构（模式 2 / 3 / 4 共用）**：
@@ -51,15 +51,16 @@
 - **iOS**：`Clash Mi` 复用统一的 50 MiB 低内存 Mihomo 模板；`Shadowrocket` 导入节点后启用内置分流规则即可。
 - **Android Google FCM**：在系统与客户端中将 Google Play 服务设为走代理并允许后台无限制运行，调整后重启设备生效。
 
-### 3.1 XHTTP 与 XMUX（模式 2 / 4）
+### 3.1 XHTTP、ECH 与 XMUX（模式 2 / 4）
 
-- **为何用 `stream-up`**：上行走独立 HTTP/2 流持续发送，降低建连开销；服务端固定 `mode: auto`（同时兼容 `stream-up` / `packet-up` / `stream-one`），客户端可直接热切模式。
+- **为何用 `packet-up`**：上行拆成多个短 HTTP/2 POST，对 CDN 与反代兼容性最好；服务端固定 `mode: auto`（同时兼容 `packet-up` / `stream-up` / `stream-one`），客户端可直接热切模式。
+- **动态 ECH**：外层 SNI 统一为 `cloudflare-ech.com`，真实域名只出现在内层 SNI 与 HTTP `Host`。Base64 下发 `ech=cloudflare-ech.com+https://223.5.5.5/dns-query`，Mihomo 下发 `ech-opts`（`enable: true`、`query-server-name: "cloudflare-ech.com"`，经模板的 `dns.proxy-server-nameserver` 国内 DoH 查询）。客户端按 DNS HTTPS(65) 记录动态拉取 Cloudflare 轮换的 ECH 公钥，轮换后无需重建订阅；要求 Xray-core ≥ 25.7.26（Xray 系客户端）或 Mihomo ≥ 1.19.22（`ech-opts` 与 `xhttp-opts` 同用）。DoH 取不到该 HTTPS 记录时握手直接失败、没有自动回退；模式 3（CloudFront）与外部聚合节点不带 ECH。
 - **XMUX 复用参数**：在单条 HTTP/2 连接上并发多条上行流，降低握手开销与请求数。Mihomo 下发 `reuse-settings`（`max-concurrency: "8-16"`、`c-max-reuse-times: "64-128"`、`h-max-request-times: "400-800"`、`h-max-reusable-secs: "900-1800"`）；Base64 在 `extra.xmux` 写入等价驼峰字段。
-- **异常排查**：若测速或上行异常，可在客户端直接将 `mode` 临时改用 `packet-up` 排查。
+- **异常排查**：若测速或上行异常，可在客户端将 `mode` 临时改回 `stream-up` 排查（服务端 `mode: auto` 已兼容；需保持 Cloudflare **Network → gRPC** 开启）。
 
 ## 4. 常见问题排查
 
-- **Mihomo 版本要求**：升级至 ≥ 1.19.23 以启用 `reuse-settings` / XMUX 并发复用特性（旧版本仅以普通单流运行）。
+- **Mihomo 版本要求**：升级至 ≥ 1.19.23 以启用 `reuse-settings` / XMUX 并发复用特性（旧版本仅以普通单流运行）；`ech-opts` 与 `xhttp-opts` 同用另需 ≥ 1.19.22。
 - **iOS 内存余量**：模板新增约 10 万条 `ads-antiad` 域名后，iPhone NetworkExtension 的 50 MiB 余量更紧；若更新订阅后连接立即断开或被系统终止，请在真机确认内存峰值。
 - **订阅更新超时或解析失败**：在客户端开启自定义 DNS 覆写，填写 `https://223.5.5.5/dns-query` 或 `https://1.1.1.1/dns-query` 后重试。
 - **国内域名仍走 `PROXY`（连接详情落在最后的 `MATCH,PROXY` 兜底，当前模板为第 30 条、旧模板第 28 条）**：订阅只下发规则集 URL，真正的 `geosite-cn` / `geoip-cn` MRS 由客户端自行下载；rule-provider 初始化失败时 Mihomo 只写日志并继续运行，空集合会让流量一路落到 `MATCH,PROXY`。排查顺序：

@@ -32,7 +32,11 @@ _CDN_TAG = "vless-cdn-in"
 _DIRECT_TAG = "easy_x-direct"
 _BLOCK_TAG = "easy_x-block"
 _PRIVATE_IP_CIDRS = (*PRIVATE_IPV4_CIDRS, *PRIVATE_IPV6_CIDRS)
-_XHTTP_MODE = "stream-up"
+_XHTTP_MODE = "packet-up"
+_CLOUDFLARE_ECH_PUBLIC_NAME = "cloudflare-ech.com"
+# Cloudflare 动态 ECH：外层 SNI 统一伪装为 cloudflare-ech.com，通过国内 DoH 动态拉取
+# HTTPS 记录中的 ECHConfigList（与 mihomo.yaml 的 proxy-server-nameserver 保持一致）。
+_CLOUDFLARE_XRAY_ECH = f"{_CLOUDFLARE_ECH_PUBLIC_NAME}+https://223.5.5.5/dns-query"
 _XMUX = (
     ("maxConcurrency", "8-16"),
     ("cMaxReuseTimes", "64-128"),
@@ -630,11 +634,11 @@ def build_xray_cdn_uri(
     server_override: str | None = None,
     name_override: str | None = None,
 ) -> str:
-    """VLESS CDN share link: XHTTP (h2 + XMUX) for modes 2/4, WebSocket for mode 3."""
+    """VLESS CDN share link: XHTTP (packet-up + h2 + XMUX + ECH) for modes 2/4, WS for mode 3."""
     spec = _topology(state)
     host = _cdn_public_host(state, spec)
     if spec.cdn_transport == "xhttp":
-        # stream-up 只能跑在 H2 上：alpn 钉死 h2，extra.xmux 让客户端按复用上限轮换连接。
+        # packet-up 走 H2 + XMUX，Cloudflare 链路开启 ECH 隐藏真实 SNI。
         query = [
             ("encryption", "none"),
             ("security", "tls"),
@@ -646,6 +650,7 @@ def build_xray_cdn_uri(
             ("path", state.vless_path),
             ("mode", _XHTTP_MODE),
             ("extra", json.dumps({"xmux": dict(_XMUX)}, ensure_ascii=False, separators=(",", ":"))),
+            *([("ech", _CLOUDFLARE_XRAY_ECH)] if spec.cdn_provider == "cloudflare" else []),
             ("packetEncoding", "xudp"),
         ]
     elif spec.cdn_transport == "ws":
@@ -704,7 +709,7 @@ def build_mihomo_xray_cdn_yaml(
     server_override: str | None = None,
     name_override: str | None = None,
 ) -> str:
-    """Mihomo proxy entry for the CDN node: XHTTP for modes 2/4, WebSocket for mode 3."""
+    """Mihomo proxy entry for the CDN node: XHTTP (+ ECH) for modes 2/4, WS for mode 3."""
     spec = _topology(state)
     host = _cdn_public_host(state, spec)
     if spec.cdn_transport == "xhttp":
@@ -712,6 +717,15 @@ def build_mihomo_xray_cdn_yaml(
         extra = [
             "    alpn:",
             "      - h2",
+            *(
+                [
+                    "    ech-opts:",
+                    "      enable: true",
+                    f"      query-server-name: {json_scalar(_CLOUDFLARE_ECH_PUBLIC_NAME)}",
+                ]
+                if spec.cdn_provider == "cloudflare"
+                else []
+            ),
             "    xhttp-opts:",
             f"      host: {json_scalar(host)}",
             f"      path: {json_scalar(state.vless_path)}",
