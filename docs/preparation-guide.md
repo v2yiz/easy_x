@@ -66,7 +66,7 @@
 模式 2 / 4 的 CDN 链路为 `VLESS + XHTTP`，由 Caddy 以 `h2c://` 回源。安装前请在目标 Zone 控制台确认：
 
 1. **SSL/TLS → Overview**：设为 **Full (strict)**（`easy_x` 安装与 `apply-cloud` 时会自动校验）。
-2. **Network → gRPC**：**必须开启**（请保持开启）。客户端当前默认 `packet-up`，保留 `stream-up` 作为回退路径，而 `stream-up` 过 Cloudflare 依赖 gRPC 伪装，需在控制台人工开启并确认。
+2. **Network → gRPC**：**必须开启**。XHTTP `stream-up` 上行走 HTTP/2 流，需在控制台人工开启并确认。
 3. **SSL/TLS → Edge Certificates → Encrypted ClientHello (ECH)**：确认处于**开启**状态（Free 套餐默认开启）。Cloudflare 链路下发动态 ECH（外层 SNI 为 `cloudflare-ech.com`），客户端需能解析该域名的 DNS HTTPS(65) 记录；报告异常时先用 `dig +short cloudflare-ech.com https` 或 DoH 查询确认返回含 `ech=` 的记录。
 4. **Security → WAF / Bot Fight Mode**（如已开启）：放行 `/__easy_x_404_check__`、`/subscribe` 与 `/sub`，保障公网探活与订阅鉴权正常通过。
 

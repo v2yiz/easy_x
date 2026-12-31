@@ -529,7 +529,7 @@ def test_xray_cdn_uris_and_mihomo_follow_transport() -> None:
     assert query["sni"] == "node.example.com"
     assert query["host"] == "node.example.com"
     assert query["path"] == "/edge"
-    assert query["mode"] == "packet-up"
+    assert query["mode"] == "stream-up"
     assert query["ech"] == "cloudflare-ech.com+https://223.5.5.5/dns-query"
     assert query["packetEncoding"] == "xudp"
     extra = json.loads(query["extra"])
@@ -560,7 +560,7 @@ def test_xray_cdn_uris_and_mihomo_follow_transport() -> None:
     assert "      enable: true" in xhttp_yaml
     assert '      query-server-name: "cloudflare-ech.com"' in xhttp_yaml
     assert "    xhttp-opts:" in xhttp_yaml
-    assert "      mode: packet-up" in xhttp_yaml
+    assert "      mode: stream-up" in xhttp_yaml
     assert "      reuse-settings:" in xhttp_yaml
     for setting in (
         '        max-concurrency: "8-16"',

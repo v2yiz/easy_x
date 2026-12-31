@@ -32,7 +32,7 @@ _CDN_TAG = "vless-cdn-in"
 _DIRECT_TAG = "easy_x-direct"
 _BLOCK_TAG = "easy_x-block"
 _PRIVATE_IP_CIDRS = (*PRIVATE_IPV4_CIDRS, *PRIVATE_IPV6_CIDRS)
-_XHTTP_MODE = "packet-up"
+_XHTTP_MODE = "stream-up"
 _CLOUDFLARE_ECH_PUBLIC_NAME = "cloudflare-ech.com"
 # Cloudflare 动态 ECH：外层 SNI 统一伪装为 cloudflare-ech.com，通过国内 DoH 动态拉取
 # HTTPS 记录中的 ECHConfigList（与 mihomo.yaml 的 proxy-server-nameserver 保持一致）。
@@ -634,11 +634,12 @@ def build_xray_cdn_uri(
     server_override: str | None = None,
     name_override: str | None = None,
 ) -> str:
-    """VLESS CDN share link: XHTTP (packet-up + h2 + XMUX + ECH) for modes 2/4, WS for mode 3."""
+    """VLESS CDN share link: XHTTP (stream-up + h2 + XMUX + ECH) for modes 2/4, WS for mode 3."""
     spec = _topology(state)
     host = _cdn_public_host(state, spec)
     if spec.cdn_transport == "xhttp":
-        # packet-up 走 H2 + XMUX，Cloudflare 链路开启 ECH 隐藏真实 SNI。
+        # stream-up 只能跑在 H2 上：alpn 钉死 h2，extra.xmux 让客户端按复用上限轮换连接；
+        # Cloudflare 链路另开启 ECH 隐藏真实 SNI。
         query = [
             ("encryption", "none"),
             ("security", "tls"),

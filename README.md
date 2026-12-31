@@ -38,7 +38,7 @@ Host *
 | **4. Reality + CloudFlare** | `4` | Xray · VLESS Reality + XHTTP | Cloudflare Token |
 
 > [!NOTE]
-> - **模式 2 / 模式 4**：通过 Cloudflare 橙云转发 `VLESS + XHTTP`（服务端 `mode: auto`、客户端 `packet-up` + 动态 ECH，外层 SNI 统一为 `cloudflare-ech.com`），Zone 设为 `Full (strict)`，内置 6 个固定边缘接入域；模式 2 仅需 1 个一级子域名，由 Caddy 监听 IPv4 `443` 并由 UFW 仅放行 15 条官方 Cloudflare IPv4 回源段。Caddy 以 `h2c://` 回源，需在 Cloudflare **Network → gRPC** 手动开启 gRPC（保留 `stream-up` 回退路径）。
+> - **模式 2 / 模式 4**：通过 Cloudflare 橙云转发 `VLESS + XHTTP`（服务端 `mode: auto`、客户端 `stream-up` + 动态 ECH，外层 SNI 统一为 `cloudflare-ech.com`），Zone 设为 `Full (strict)`，内置 6 个固定边缘接入域；模式 2 仅需 1 个一级子域名，由 Caddy 监听 IPv4 `443` 并由 UFW 仅放行 15 条官方 Cloudflare IPv4 回源段。Caddy 以 `h2c://` 回源，需在 Cloudflare **Network → gRPC** 手动开启 gRPC（`stream-up` 上行依赖）。
 > - **模式 3**：使用 AWS CloudFront **Flat-Rate Free 套餐**（固定 `$0/月`，含 100 GB/月基准流量与 100 万次请求，需标准付费计划 AWS 账号），自动安装官方 **AWS CLI v2**（≥ `2.36.12`，跟随官方最新版并经内嵌固定指纹公钥验签），并编排 ACM 证书、受管 AWS WAF Web ACL（默认 `Allow`）与全球分发；内置 6 个固定 AWS 边缘接入域，走 RFC 6455 `WebSocket`（`AllViewerExceptHostHeader`），并提供 `100 GiB`（约 `107.4 GB`）月度下行熔断保护。
 
 **<span style="color:red">模式推荐：</span>**
